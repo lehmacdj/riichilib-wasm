@@ -9,34 +9,37 @@ name = "riichi"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Always available (WASM-safe):
 anyhow = "1"
 log = "0.4"
-pyo3-log = "0.12"
 serde_json = "1"
-boomphf = "0.6"
+boomphf = { version = "0.6", default-features = false }
 byteorder = "1"
-rayon = "1"
-ndarray = "0.16"
-numpy = "0.25"
-serde_with = "3"
-rand = "0.9"
-rand_chacha = "0.9"
 flate2 = "1"
-sha3 = "0.10"
-glob = "0.3"
 derivative = "2"
 ahash = "0.8"
-parking_lot = "0.12"
-crossbeam = "0.8"
-pyo3 = { version = "0.25", features = ["auto-initialize", "multiple-pymethods", "anyhow"] }
-indicatif = { version = "0.17", features = ["rayon"] }
 tinyvec = { version = "1", features = ["alloc", "serde", "rustc_1_57"] }
 serde = { version = "1", features = ["derive"] }
+serde_with = "3"
 derive_more = { version = "2", features = ["add", "add_assign", "sum"] }
+
+# Optional, pymod-only:
+pyo3 = { version = "0.25", features = ["auto-initialize", "multiple-pymethods", "anyhow"], optional = true }
+pyo3-log = { version = "0.12", optional = true }
+numpy = { version = "0.25", optional = true }
+ndarray = { version = "0.16", optional = true }
+rayon = { version = "1", optional = true }
+crossbeam = { version = "0.8", optional = true }
+parking_lot = { version = "0.12", optional = true }
+indicatif = { version = "0.17", features = ["rayon"], optional = true }
+sha3 = { version = "0.10", optional = true }
+rand = { version = "0.9", optional = true }
+rand_chacha = { version = "0.9", optional = true }
+glob = { version = "0.3", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [build-dependencies]
-pyo3-build-config = "0.25"
+pyo3-build-config = { version = "0.25", optional = true }
 
 [dev-dependencies]
 criterion = "0.6"
@@ -45,9 +48,23 @@ criterion = "0.6"
 name = "bench"
 harness = false
 
+[[bin]]
+name = "stat"
+required-features = ["pymod"]
+
+[[bin]]
+name = "validate_logs"
+required-features = ["pymod"]
+
 [features]
 default = ["pymod", "mimalloc"]
 mimalloc = ["dep:mimalloc"]
-pymod = ["pyo3/extension-module"]
+pymod = [
+  "dep:pyo3", "pyo3/extension-module",
+  "dep:pyo3-log", "dep:numpy", "dep:ndarray",
+  "dep:rayon", "dep:crossbeam", "dep:parking_lot",
+  "dep:indicatif", "dep:sha3", "dep:rand",
+  "dep:rand_chacha", "dep:glob", "dep:pyo3-build-config",
+]
 abi3 = ["pyo3/abi3"]
 sp_reproduce_cpp_ver = []

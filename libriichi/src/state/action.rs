@@ -1,76 +1,54 @@
 use super::PlayerState;
-use crate::chi_type::ChiType;
 use crate::mjai::Event;
 use crate::tile::Tile;
 use crate::tuz;
 
 use anyhow::{Result, bail, ensure};
-use pyo3::prelude::*;
 use serde::Serialize;
 
-#[pyclass]
+#[cfg_attr(feature = "pymod", pyo3::prelude::pyclass(get_all))]
 #[derive(Debug, Default, Clone, Copy, Serialize)]
 pub struct ActionCandidate {
-    #[pyo3(get)]
     pub can_discard: bool,
-    #[pyo3(get)]
     pub can_chi_low: bool,
-    #[pyo3(get)]
     pub can_chi_mid: bool,
-    #[pyo3(get)]
     pub can_chi_high: bool,
-    #[pyo3(get)]
     pub can_pon: bool,
-    #[pyo3(get)]
     pub can_daiminkan: bool,
-    #[pyo3(get)]
     pub can_kakan: bool,
-    #[pyo3(get)]
     pub can_ankan: bool,
-    #[pyo3(get)]
     pub can_riichi: bool,
-    #[pyo3(get)]
     pub can_tsumo_agari: bool,
-    #[pyo3(get)]
     pub can_ron_agari: bool,
-    #[pyo3(get)]
     pub can_ryukyoku: bool,
-
-    #[pyo3(get)]
     pub target_actor: u8,
 }
 
-#[pymethods]
 impl ActionCandidate {
-    #[getter]
     #[inline]
     #[must_use]
     pub const fn can_chi(&self) -> bool {
         self.can_chi_low || self.can_chi_mid || self.can_chi_high
     }
 
-    #[getter]
     #[inline]
     #[must_use]
     pub const fn can_kan(&self) -> bool {
         self.can_daiminkan || self.can_kakan || self.can_ankan
     }
 
-    #[getter]
     #[inline]
     #[must_use]
     pub const fn can_agari(&self) -> bool {
         self.can_tsumo_agari || self.can_ron_agari
     }
 
-    #[getter]
     #[inline]
     #[must_use]
     pub const fn can_pass(&self) -> bool {
         self.can_chi() || self.can_pon || self.can_daiminkan || self.can_ron_agari
     }
 
-    #[getter]
     #[inline]
     #[must_use]
     pub const fn can_act(&self) -> bool {
@@ -81,6 +59,45 @@ impl ActionCandidate {
             || self.can_riichi
             || self.can_agari()
             || self.can_ryukyoku
+    }
+}
+
+#[cfg(feature = "pymod")]
+#[pyo3::prelude::pymethods]
+impl ActionCandidate {
+    #[getter]
+    #[inline]
+    #[must_use]
+    pub const fn py_can_chi(&self) -> bool {
+        self.can_chi()
+    }
+
+    #[getter]
+    #[inline]
+    #[must_use]
+    pub const fn py_can_kan(&self) -> bool {
+        self.can_kan()
+    }
+
+    #[getter]
+    #[inline]
+    #[must_use]
+    pub const fn py_can_agari(&self) -> bool {
+        self.can_agari()
+    }
+
+    #[getter]
+    #[inline]
+    #[must_use]
+    pub const fn py_can_pass(&self) -> bool {
+        self.can_pass()
+    }
+
+    #[getter]
+    #[inline]
+    #[must_use]
+    pub const fn py_can_act(&self) -> bool {
+        self.can_act()
     }
 
     fn __repr__(&self) -> String {
@@ -139,15 +156,25 @@ impl PlayerState {
             } => {
                 ensure!((target + 1) % 4 == actor, "chi from non-kamicha");
                 ensure!(
-                    matches!(self.last_kawa_tile, Some(tile) if tile == pai),
+                    matches!(
+                        self.last_kawa_tile,
+                        Some(tile) if tile == pai
+                    ),
                     "chi target is not the last kawa tile",
                 );
                 self.ensure_tiles_in_hand(&consumed)?;
 
+                use crate::chi_type::ChiType;
                 match ChiType::new(consumed, pai) {
-                    ChiType::Low => ensure!(cans.can_chi_low, "cannot chi low"),
-                    ChiType::Mid => ensure!(cans.can_chi_mid, "cannot chi mid"),
-                    ChiType::High => ensure!(cans.can_chi_high, "cannot chi high"),
+                    ChiType::Low => {
+                        ensure!(cans.can_chi_low, "cannot chi low")
+                    }
+                    ChiType::Mid => {
+                        ensure!(cans.can_chi_mid, "cannot chi mid")
+                    }
+                    ChiType::High => {
+                        ensure!(cans.can_chi_high, "cannot chi high")
+                    }
                 }
             }
             Event::Pon {
@@ -158,7 +185,10 @@ impl PlayerState {
             } => {
                 ensure!(target != actor, "pon from itself");
                 ensure!(
-                    matches!(self.last_kawa_tile, Some(tile) if tile == pai),
+                    matches!(
+                        self.last_kawa_tile,
+                        Some(tile) if tile == pai
+                    ),
                     "pon target is not the last kawa tile",
                 );
                 ensure!(cans.can_pon, "cannot pon");
@@ -173,7 +203,10 @@ impl PlayerState {
             } => {
                 ensure!(target != actor, "daiminkan from itself");
                 ensure!(
-                    matches!(self.last_kawa_tile, Some(tile) if tile == pai),
+                    matches!(
+                        self.last_kawa_tile,
+                        Some(tile) if tile == pai
+                    ),
                     "daiminkan target is not the last kawa tile",
                 );
                 ensure!(cans.can_daiminkan, "cannot daiminkan");

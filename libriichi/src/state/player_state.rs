@@ -8,7 +8,6 @@ use std::iter;
 
 use anyhow::Result;
 use derivative::Derivative;
-use pyo3::prelude::*;
 use serde_json as json;
 use tinyvec::{ArrayVec, TinyVec};
 
@@ -18,7 +17,7 @@ use tinyvec::{ArrayVec, TinyVec};
 /// mjai event, along with some helper functions to build an actual agent.
 /// Notably, `PlayerState` encodes observation features into numpy arrays which
 /// serve as inputs for deep learning model.
-#[pyclass]
+#[cfg_attr(feature = "pymod", pyo3::prelude::pyclass)]
 #[derive(Clone, Derivative)]
 #[derivative(Default)]
 pub struct PlayerState {
@@ -139,10 +138,8 @@ pub struct PlayerState {
     pub(super) has_next_shanten_discard: bool,
 }
 
-#[pymethods]
 impl PlayerState {
     /// Panics if `player_id` is outside of range [0, 3].
-    #[new]
     #[must_use]
     pub fn new(player_id: u8) -> Self {
         assert!(player_id < 4, "{player_id} is not in range [0, 3]");
@@ -153,15 +150,13 @@ impl PlayerState {
     }
 
     /// Returns an `ActionCandidate`.
-    #[pyo3(name = "update")]
-    pub(super) fn update_json(&mut self, mjai_json: &str) -> Result<ActionCandidate> {
+    pub fn update_json(&mut self, mjai_json: &str) -> Result<ActionCandidate> {
         let event = json::from_str(mjai_json)?;
         self.update(&event)
     }
 
     /// Raises an exception if the action is not valid.
-    #[pyo3(name = "validate_reaction")]
-    pub(super) fn validate_reaction_json(&self, mjai_json: &str) -> Result<()> {
+    pub fn validate_reaction_json(&self, mjai_json: &str) -> Result<()> {
         let action = json::from_str(mjai_json)?;
         self.validate_reaction(&action)
     }
@@ -260,5 +255,31 @@ single player table (max EV):
             self.last_kawa_tile,
             self.tiles_left,
         )
+    }
+}
+
+#[cfg(feature = "pymod")]
+#[pyo3::prelude::pymethods]
+impl PlayerState {
+    #[new]
+    #[must_use]
+    pub fn py_new(player_id: u8) -> Self {
+        Self::new(player_id)
+    }
+
+    #[pyo3(name = "update")]
+    pub(super) fn py_update_json(&mut self, mjai_json: &str) -> Result<ActionCandidate> {
+        self.update_json(mjai_json)
+    }
+
+    #[pyo3(name = "validate_reaction")]
+    pub(super) fn py_validate_reaction_json(&self, mjai_json: &str) -> Result<()> {
+        self.validate_reaction_json(mjai_json)
+    }
+
+    #[pyo3(name = "brief_info")]
+    #[must_use]
+    pub fn py_brief_info(&self) -> String {
+        self.brief_info()
     }
 }

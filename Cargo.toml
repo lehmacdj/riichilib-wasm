@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "libriichi",
+    "libriichi-wasm",
     "exe-wrapper",
 ]
 
