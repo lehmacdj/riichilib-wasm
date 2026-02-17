@@ -79,7 +79,7 @@ fn add_jihai(lhs: &mut [u8; 10], index: usize, m: usize) {
     lhs[j] = sht;
 }
 
-fn sum_tiles(tiles: &[u8]) -> usize {
+pub fn sum_tiles(tiles: &[u8]) -> usize {
     tiles.iter().fold(0, |acc, &x| acc * 5 + x as usize)
 }
 
@@ -146,6 +146,23 @@ pub fn calc_all(tiles: &[u8; 34], len_div3: u8) -> i8 {
         shanten.min(calc_kokushi(tiles))
     } else {
         shanten
+    }
+}
+
+/// Returns the raw cost table entry for a given suit.
+///
+/// `counts` must be length 9 (Suhai) or 7 (Jihai).
+/// Returns `[u8; 10]` where:
+/// - Indices 0-4: Cost to form 0..4 Mentsu (0 Pair)
+/// - Indices 5-9: Cost to form 0..4 Mentsu (1 Pair)
+pub fn get_suit_costs(counts: &[u8]) -> [u8; 10] {
+    let index = sum_tiles(counts);
+    if counts.len() == 9 {
+        SUHAI_TABLE.get(index).copied().unwrap_or([u8::MAX; 10])
+    } else if counts.len() == 7 {
+        JIHAI_TABLE.get(index).copied().unwrap_or([u8::MAX; 10])
+    } else {
+        [u8::MAX; 10]
     }
 }
 

@@ -5,3 +5,4 @@ pub mod agari;
 pub mod point;
 pub mod shanten;
 pub mod sp;
+pub mod structure;
