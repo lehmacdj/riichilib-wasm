@@ -4,8 +4,10 @@ use crate::py_helper::add_submodule;
 #[cfg(feature = "pymod")]
 use pyo3::prelude::*;
 
+#[cfg(any(feature = "pymod", test))]
 pub const MAX_VERSION: u32 = 4;
 
+#[cfg(feature = "pymod")]
 pub const ACTION_SPACE: usize = 37 // discard | kan (choice)
                               + 1  // riichi
                               + 3  // chi
@@ -15,9 +17,11 @@ pub const ACTION_SPACE: usize = 37 // discard | kan (choice)
                               + 1  // ryukyoku
                               + 1; // pass
 // = 46
+#[cfg(feature = "pymod")]
 pub const GRP_SIZE: usize = 7;
 
-#[cfg_attr(feature = "pymod", pyfunction)]
+#[cfg(feature = "pymod")]
+#[pyfunction]
 #[inline]
 pub const fn obs_shape(version: u32) -> (usize, usize) {
     match version {
@@ -29,7 +33,8 @@ pub const fn obs_shape(version: u32) -> (usize, usize) {
     }
 }
 
-#[cfg_attr(feature = "pymod", pyfunction)]
+#[cfg(feature = "pymod")]
+#[pyfunction]
 #[inline]
 pub const fn oracle_obs_shape(version: u32) -> (usize, usize) {
     match version {

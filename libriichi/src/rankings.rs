@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, Copy)]
 pub struct Rankings {
+    #[allow(dead_code)] // read by pymod-gated modules
     pub player_by_rank: [u8; 4],
     pub rank_by_player: [u8; 4],
 }
