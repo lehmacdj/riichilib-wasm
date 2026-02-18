@@ -1,6 +1,7 @@
 use riichi::algo::shanten;
 use riichi::algo::structure::{Block, analyze_hand};
 use riichi::hand::hand;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::env;
 
@@ -212,6 +213,39 @@ fn block_annotation_count(block: &Block, ukeire_count: usize) -> Option<usize> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlockProgressOrderingInput {
+    shape_shanten: u8,
+    ukeire_count: usize,
+    canonical_key: String,
+}
+
+impl BlockProgressOrderingInput {
+    fn sort_key(&self) -> (u8, Reverse<usize>, String) {
+        (
+            self.shape_shanten,
+            Reverse(self.ukeire_count),
+            self.canonical_key.clone(),
+        )
+    }
+}
+
+fn block_shape_shanten(block: &Block) -> u8 {
+    match block {
+        Block::Shuntsu(_) | Block::Kotsu(_) => 0,
+        Block::Pair(_) | Block::Ryanmen(_, _) | Block::Kanchan(_, _) | Block::Penchan(_, _) => 1,
+        Block::Isolated(_) => 2,
+    }
+}
+
+fn block_progress_ordering_input(block: &Block, suit_idx: u8) -> BlockProgressOrderingInput {
+    BlockProgressOrderingInput {
+        shape_shanten: block_shape_shanten(block),
+        ukeire_count: block_ukeire(block, suit_idx).len(),
+        canonical_key: format!("{}:{:?}", suit_idx, block),
+    }
+}
+
 fn to_sorted_vec(set: HashSet<u8>) -> Vec<u8> {
     let mut v: Vec<u8> = set.into_iter().collect();
     v.sort();
@@ -304,5 +338,38 @@ mod tests {
         assert!(header.contains("P=1/0"));
         assert!(header.contains("S=1/0"));
         assert!(header.contains("Z=0/1"));
+    }
+
+    #[test]
+    fn shape_shanten_inputs_follow_block_progress() {
+        assert_eq!(block_shape_shanten(&Block::Shuntsu(1)), 0);
+        assert_eq!(block_shape_shanten(&Block::Kotsu(1)), 0);
+        assert_eq!(block_shape_shanten(&Block::Pair(1)), 1);
+        assert_eq!(block_shape_shanten(&Block::Ryanmen(1, 2)), 1);
+        assert_eq!(block_shape_shanten(&Block::Kanchan(1, 3)), 1);
+        assert_eq!(block_shape_shanten(&Block::Penchan(0, 1)), 1);
+        assert_eq!(block_shape_shanten(&Block::Isolated(1)), 2);
+    }
+
+    #[test]
+    fn ordering_inputs_expose_progress_tiebreakers_and_canonical_key() {
+        let mut keys = vec![
+            block_progress_ordering_input(&Block::Pair(2), 0),
+            block_progress_ordering_input(&Block::Ryanmen(3, 4), 0),
+            block_progress_ordering_input(&Block::Pair(1), 0),
+            block_progress_ordering_input(&Block::Shuntsu(2), 0),
+            block_progress_ordering_input(&Block::Isolated(4), 0),
+        ];
+        keys.sort_by_key(|k| k.sort_key());
+
+        assert_eq!(keys[0].shape_shanten, 0);
+        assert_eq!(keys[1].shape_shanten, 1);
+        assert_eq!(keys[1].ukeire_count, 2);
+        assert_eq!(keys[2].shape_shanten, 1);
+        assert_eq!(keys[2].ukeire_count, 1);
+        assert_eq!(keys[3].shape_shanten, 1);
+        assert_eq!(keys[3].ukeire_count, 1);
+        assert!(keys[2].canonical_key < keys[3].canonical_key);
+        assert_eq!(keys[4].shape_shanten, 2);
     }
 }
