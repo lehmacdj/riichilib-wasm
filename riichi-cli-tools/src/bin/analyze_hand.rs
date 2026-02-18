@@ -565,6 +565,37 @@ fn format_block_token_colored(block: &Block, suit_idx: u8, style: ColorStyle) ->
 mod tests {
     use super::*;
 
+    fn strip_ansi_sgr(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for code_ch in chars.by_ref() {
+                    if code_ch == 'm' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+
+        out
+    }
+
+    fn flatten_rendered_tokens(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|line| {
+                line.split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     #[test]
     fn help_flag_detection_matches_short_and_long_forms() {
         assert!(is_help_flag(Some(&"-h".to_string())));
@@ -1009,5 +1040,40 @@ mod tests {
             ColorStyle::disabled(),
         );
         assert!(rendered.iter().all(|line| !line.contains("\x1b[")));
+    }
+
+    #[test]
+    fn ansi_stripped_colored_output_matches_plain_output_semantics() {
+        let tehai = hand("2344556m123p789s1z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+        assert!(!interpretations.is_empty());
+
+        for (idx, interp) in interpretations.iter().enumerate() {
+            let plain = format_interpretation_lines_colored(
+                idx + 1,
+                shanten,
+                yuukouda.len(),
+                interp,
+                ColorStyle::disabled(),
+            );
+            let colored = format_interpretation_lines_colored(
+                idx + 1,
+                shanten,
+                yuukouda.len(),
+                interp,
+                ColorStyle { enabled: true },
+            );
+
+            assert!(colored.iter().any(|line| line.contains("\x1b[")));
+            let stripped: Vec<String> = colored.iter().map(|line| strip_ansi_sgr(line)).collect();
+            assert_eq!(
+                flatten_rendered_tokens(&stripped),
+                flatten_rendered_tokens(&plain)
+            );
+        }
     }
 }
