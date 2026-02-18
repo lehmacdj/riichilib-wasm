@@ -12,6 +12,54 @@ pub enum Block {
     Isolated(u8),    // 0..8 or 0..6
 }
 
+impl Block {
+    pub fn ukeire(&self, is_jihai: bool) -> HashSet<u8> {
+        let mut res = HashSet::new();
+        match self {
+            Block::Shuntsu(_) | Block::Kotsu(_) => {}
+            Block::Pair(t) => {
+                res.insert(*t);
+            }
+            Block::Ryanmen(a, b) => {
+                if *a > 0 {
+                    res.insert(a - 1);
+                }
+                if *b < 8 {
+                    res.insert(b + 1);
+                }
+            }
+            Block::Kanchan(a, _) => {
+                res.insert(a + 1);
+            }
+            Block::Penchan(a, _) => {
+                if *a == 0 {
+                    res.insert(2);
+                } else {
+                    res.insert(6);
+                }
+            }
+            Block::Isolated(t) => {
+                res.insert(*t);
+                if !is_jihai {
+                    if *t > 0 {
+                        res.insert(t - 1);
+                    }
+                    if *t < 8 {
+                        res.insert(t + 1);
+                    }
+                    if *t > 1 {
+                        res.insert(t - 2);
+                    }
+                    if *t < 7 {
+                        res.insert(t + 2);
+                    }
+                }
+            }
+        }
+        res
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partition {
     pub blocks: Vec<Block>,

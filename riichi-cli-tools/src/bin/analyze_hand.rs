@@ -1,5 +1,7 @@
+use riichi::algo::shanten;
 use riichi::algo::structure::{Block, analyze_hand};
 use riichi::hand::hand;
+use std::collections::HashSet;
 use std::env;
 
 fn main() {
@@ -20,15 +22,32 @@ fn main() {
     // Determine len_div3 based on tile count
     let count: u8 = tehai.iter().sum();
     let len_div3 = count / 3;
+    let global_shanten = shanten::calc_all(&tehai, len_div3);
 
     let interpretations = analyze_hand(&tehai, len_div3);
+    let (good_draws, safe_discards) = get_tile_efficiency(&tehai, count, global_shanten);
 
     println!("Analyzing: {}", args[1]);
     println!("Total tiles: {}, Goal Mentsu: {}", count, len_div3);
+    println!("Hand shanten: {}", global_shanten);
+    println!(
+        "Good draws (advance shanten): {}",
+        format_tiles(&good_draws)
+    );
+    println!(
+        "Safe discards (do not worsen shanten): {}",
+        format_tiles(&safe_discards)
+    );
     println!("Found {} optimal interpretation(s):", interpretations.len());
 
     for (i, interp) in interpretations.iter().enumerate() {
         println!("--- Interpretation #{} ---", i + 1);
+        let total_ukeire = collect_interpretation_ukeire(interp);
+        println!(
+            "  Block-local ukeire total: {} [{}]",
+            total_ukeire.len(),
+            format_tiles(&to_sorted_vec(total_ukeire))
+        );
         for (s_idx, (mg, pg, partition)) in interp.suits.iter().enumerate() {
             if partition.blocks.is_empty() {
                 continue;
@@ -46,10 +65,156 @@ fn main() {
                     print!(", ");
                 }
                 print_block(block, s_idx as u8);
+                print!(
+                    " ukeire=[{}]",
+                    format_tiles(&block_ukeire(block, s_idx as u8))
+                );
             }
             println!("");
         }
     }
+}
+
+fn get_tile_efficiency(tiles: &[u8; 34], count: u8, shanten_now: i8) -> (Vec<u8>, Vec<u8>) {
+    if count == 14 {
+        return get_tile_efficiency_from_discard_states(tiles, count);
+    }
+
+    let mut good = vec![];
+    if count < 14 {
+        for t in 0..34usize {
+            if tiles[t] >= 4 {
+                continue;
+            }
+            let mut next = *tiles;
+            next[t] += 1;
+            let next_shanten = shanten::calc_all(&next, (count + 1) / 3);
+            if next_shanten < shanten_now {
+                good.push(t as u8);
+            }
+        }
+    }
+
+    let mut safe = vec![];
+    if count > 0 {
+        for t in 0..34usize {
+            if tiles[t] == 0 {
+                continue;
+            }
+            let mut next = *tiles;
+            next[t] -= 1;
+            let next_shanten = shanten::calc_all(&next, (count - 1) / 3);
+            if next_shanten <= shanten_now {
+                safe.push(t as u8);
+            }
+        }
+    }
+
+    (good, safe)
+}
+
+fn get_tile_efficiency_from_discard_states(tiles: &[u8; 34], count: u8) -> (Vec<u8>, Vec<u8>) {
+    let mut discard_states = vec![];
+    let mut best_shanten = i8::MAX;
+
+    for t in 0..34usize {
+        if tiles[t] == 0 {
+            continue;
+        }
+        let mut after_discard = *tiles;
+        after_discard[t] -= 1;
+        let discard_shanten = shanten::calc_all(&after_discard, (count - 1) / 3);
+        best_shanten = best_shanten.min(discard_shanten);
+        discard_states.push((t as u8, after_discard, discard_shanten));
+    }
+
+    let mut safe = vec![];
+    for (tile, _state, discard_shanten) in &discard_states {
+        if *discard_shanten == best_shanten {
+            safe.push(*tile);
+        }
+    }
+
+    let mut good = vec![];
+    for draw in 0..34usize {
+        if discard_states
+            .iter()
+            .filter(|(_, _, discard_shanten)| *discard_shanten == best_shanten)
+            .any(|(_, state, _)| {
+                if state[draw] >= 4 {
+                    return false;
+                }
+                let mut after_draw = *state;
+                after_draw[draw] += 1;
+                shanten::calc_all(&after_draw, count / 3) < best_shanten
+            })
+        {
+            good.push(draw as u8);
+        }
+    }
+
+    (good, safe)
+}
+
+fn collect_interpretation_ukeire(
+    interp: &riichi::algo::structure::HandInterpretation,
+) -> HashSet<u8> {
+    let mut all = HashSet::new();
+    for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
+        for block in &partition.blocks {
+            for t in block_ukeire(block, suit_idx as u8) {
+                all.insert(t);
+            }
+        }
+    }
+    all
+}
+
+fn block_ukeire(block: &Block, suit_idx: u8) -> Vec<u8> {
+    let offset = match suit_idx {
+        0 => 0,
+        1 => 9,
+        2 => 18,
+        3 => 27,
+        _ => 0,
+    };
+    let mut ukeire: Vec<u8> = block
+        .ukeire(suit_idx == 3)
+        .into_iter()
+        .map(|t| t + offset)
+        .collect();
+    ukeire.sort();
+    ukeire
+}
+
+fn to_sorted_vec(set: HashSet<u8>) -> Vec<u8> {
+    let mut v: Vec<u8> = set.into_iter().collect();
+    v.sort();
+    v
+}
+
+fn format_tiles(tiles: &[u8]) -> String {
+    if tiles.is_empty() {
+        return "-".to_string();
+    }
+    tiles
+        .iter()
+        .map(|t| tile_to_string(*t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tile_to_string(tile: u8) -> String {
+    let (num, suffix) = if tile < 9 {
+        (tile + 1, "m")
+    } else if tile < 18 {
+        (tile - 8, "p")
+    } else if tile < 27 {
+        (tile - 17, "s")
+    } else {
+        (tile - 26, "z")
+    };
+    format!("{}{}", num, suffix)
 }
 
 fn print_block(block: &Block, suit_idx: u8) {
