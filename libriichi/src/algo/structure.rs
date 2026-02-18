@@ -318,3 +318,441 @@ pub fn analyze_hand(tiles: &[u8; 34], len_div3: u8) -> Vec<HandInterpretation> {
 
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hand::hand;
+
+    // -------------------------------------------------------
+    // decompose_suit
+    // -------------------------------------------------------
+
+    #[test]
+    fn decompose_suit_2334m() {
+        // 2334m = counts [0,1,1,2,0,0,0,0,0]
+        let counts: [u8; 9] = [0, 1, 1, 2, 0, 0, 0, 0, 0];
+        let results = decompose_suit(&counts, false);
+
+        // Should find at least one decomposition
+        assert!(!results.is_empty());
+
+        // Should contain a shuntsu 234 interpretation
+        let has_shuntsu_234 = results
+            .iter()
+            .any(|(_, _, part)| part.blocks.contains(&Block::Shuntsu(1)));
+        assert!(
+            has_shuntsu_234,
+            "expected a decomposition with shuntsu(1) for 234m"
+        );
+
+        // Should contain a ryanmen 34 interpretation
+        let has_ryanmen_34 = results
+            .iter()
+            .any(|(_, _, part)| part.blocks.contains(&Block::Ryanmen(2, 3)));
+        assert!(
+            has_ryanmen_34,
+            "expected a decomposition with ryanmen(2,3) for 34m"
+        );
+    }
+
+    #[test]
+    fn decompose_suit_empty() {
+        let counts: [u8; 9] = [0; 9];
+        let results = decompose_suit(&counts, false);
+        // Empty suit produces one partition (empty blocks) but
+        // it appears for every valid (mg, pg) goal with cost 0,
+        // i.e. all 10 combos in the cost table.
+        assert!(!results.is_empty());
+        // Every result should reference the same empty partition
+        for (_, _, part) in &results {
+            assert!(part.blocks.is_empty());
+            assert_eq!(part.m, 0);
+            assert_eq!(part.p, 0);
+            assert_eq!(part.t, 0);
+            assert_eq!(part.i, 0);
+        }
+    }
+
+    #[test]
+    fn decompose_suit_single_tile() {
+        // A single 5m tile
+        let counts: [u8; 9] = [0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let results = decompose_suit(&counts, false);
+        assert!(!results.is_empty());
+        // Should have an Isolated(4) in some partition
+        let has_isolated = results
+            .iter()
+            .any(|(_, _, part)| part.blocks.contains(&Block::Isolated(4)));
+        assert!(has_isolated);
+    }
+
+    #[test]
+    fn decompose_suit_complete_mentsu() {
+        // 111m = [3,0,0,0,0,0,0,0,0]
+        let counts: [u8; 9] = [3, 0, 0, 0, 0, 0, 0, 0, 0];
+        let results = decompose_suit(&counts, false);
+        let has_kotsu = results
+            .iter()
+            .any(|(_, _, part)| part.blocks.contains(&Block::Kotsu(0)));
+        assert!(has_kotsu, "expected kotsu(0) for 111m");
+    }
+
+    #[test]
+    fn decompose_suit_jihai() {
+        // Two east tiles: pair
+        let counts: [u8; 7] = [2, 0, 0, 0, 0, 0, 0];
+        let results = decompose_suit(&counts, true);
+        let has_pair = results
+            .iter()
+            .any(|(_, _, part)| part.blocks.contains(&Block::Pair(0)));
+        assert!(has_pair, "expected pair(0) for 2x east");
+        // Jihai should never produce shuntsu/ryanmen/kanchan/penchan
+        for (_, _, part) in &results {
+            for b in &part.blocks {
+                match b {
+                    Block::Shuntsu(_)
+                    | Block::Ryanmen(_, _)
+                    | Block::Kanchan(_, _)
+                    | Block::Penchan(_, _) => {
+                        panic!("jihai should not have sequential blocks");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------
+    // cost_for_goal
+    // -------------------------------------------------------
+
+    #[test]
+    fn cost_for_goal_more_mentsu_than_needed() {
+        // Partition with 3 mentsu, 0 pairs, 0 tatsu, 0 isolated
+        let part = Partition {
+            blocks: vec![Block::Kotsu(0), Block::Shuntsu(1), Block::Shuntsu(4)],
+            m: 3,
+            p: 0,
+            t: 0,
+            i: 0,
+        };
+        // Ask for only 1 mentsu and 1 pair:
+        // m_needed = 1 - 3 = -2 (negative, tatsus ignored)
+        // p_needed = 1, no pairs available, no isolated ->
+        //   cost = 2 (need pair from scratch)
+        let cost = part.cost_for_goal(1, 1);
+        assert_eq!(cost, 2);
+
+        // Ask for 0 mentsu and 0 pairs: cost should be 0
+        let cost = part.cost_for_goal(0, 0);
+        assert_eq!(cost, 0);
+    }
+
+    #[test]
+    fn cost_for_goal_pg0_multiple_pairs() {
+        // Partition: 0 mentsu, 3 pairs, 0 tatsu, 0 isolated
+        let part = Partition {
+            blocks: vec![Block::Pair(0), Block::Pair(3), Block::Pair(6)],
+            m: 0,
+            p: 3,
+            t: 0,
+            i: 0,
+        };
+        // pg=0: all 3 pairs become tatsus (cost +3 for conversion)
+        // Then we need mg mentsu from these 3 tatsus
+        // mg=3: use 3 tatsus as mentsu, cost = 3 (conversion) +
+        //   3 (tatsu->mentsu) = 6
+        let cost = part.cost_for_goal(3, 0);
+        assert_eq!(cost, 6);
+
+        // mg=1: use 1 tatsu, cost = 3 (conversion) + 1 = 4
+        let cost = part.cost_for_goal(1, 0);
+        assert_eq!(cost, 4);
+    }
+
+    #[test]
+    fn cost_for_goal_no_blocks() {
+        let part = Partition {
+            blocks: vec![],
+            m: 0,
+            p: 0,
+            t: 0,
+            i: 0,
+        };
+        // Need 4 mentsu + 1 pair from scratch
+        // 4 * 3 + 2 = 14
+        let cost = part.cost_for_goal(4, 1);
+        assert_eq!(cost, 14);
+
+        // Need 0 mentsu + 0 pairs = 0
+        let cost = part.cost_for_goal(0, 0);
+        assert_eq!(cost, 0);
+
+        // Need 1 mentsu + 1 pair = 3 + 2 = 5
+        let cost = part.cost_for_goal(1, 1);
+        assert_eq!(cost, 5);
+    }
+
+    #[test]
+    fn cost_for_goal_tatsu_and_isolated() {
+        // 1 tatsu, 1 isolated, 0 mentsu, 0 pairs
+        let part = Partition {
+            blocks: vec![Block::Ryanmen(3, 4), Block::Isolated(7)],
+            m: 0,
+            p: 0,
+            t: 1,
+            i: 1,
+        };
+        // mg=2, pg=1: use tatsu for 1 mentsu (cost 1),
+        //   use isolated for pair (cost 1),
+        //   need 1 more mentsu from scratch (cost 3)
+        //   total = 1 + 1 + 3 = 5
+        let cost = part.cost_for_goal(2, 1);
+        assert_eq!(cost, 5);
+    }
+
+    #[test]
+    fn cost_for_goal_isolated_used_for_mentsu() {
+        // 2 isolated tiles, no other blocks
+        let part = Partition {
+            blocks: vec![Block::Isolated(0), Block::Isolated(5)],
+            m: 0,
+            p: 0,
+            t: 0,
+            i: 2,
+        };
+        // mg=1, pg=1: use 1 isolated for pair (cost 1),
+        //   use 1 isolated for mentsu (cost 2),
+        //   total = 3
+        let cost = part.cost_for_goal(1, 1);
+        assert_eq!(cost, 3);
+    }
+
+    // -------------------------------------------------------
+    // analyze_hand — standard hands
+    // -------------------------------------------------------
+
+    #[test]
+    fn analyze_hand_tenpai() {
+        // Tenpai hand: 123m 456p 789s 11z + waiting tile
+        // 123m 456p 789s 11z = 12 tiles + pair = tenpai
+        // Actually let's use a simpler tenpai: 1112345678999m
+        let tiles = hand("1112345678999m").unwrap();
+        let results = analyze_hand(&tiles, 4);
+        assert!(!results.is_empty(), "tenpai hand should have results");
+
+        // Verify shanten = -1 (tenpai) via calc_all
+        let shanten = shanten::calc_all(&tiles, 4);
+        assert_eq!(shanten, 0, "should be tenpai (shanten=0)");
+    }
+
+    #[test]
+    fn analyze_hand_agari() {
+        // 123m 456p 789s 11z = 11 tiles, len_div3=3
+        // 3 mentsu + pair = complete (agari), shanten=-1
+        let tiles = hand("123m456p789s11z").unwrap();
+        let tile_count: u8 = tiles.iter().sum();
+        let len_div3 = (tile_count - 1) / 3;
+        let shanten = shanten::calc_all(&tiles, len_div3);
+        assert_eq!(shanten, -1, "should be agari");
+        let results = analyze_hand(&tiles, len_div3);
+        assert!(!results.is_empty(), "agari hand should have results");
+    }
+
+    #[test]
+    fn analyze_hand_iishanten() {
+        // 123m 456p 3579s 112z = 13 tiles, len_div3=4
+        // 2 mentsu + 2 kanchan in souzu + pair + isolated
+        // Best: 2m + 2t + 1p, promote 2 tatsus (cost 2),
+        //   shanten = 2-1 = 1
+        let tiles = hand("123m456p3579s112z").unwrap();
+        let tile_count: u8 = tiles.iter().sum();
+        assert_eq!(tile_count, 13);
+        let len_div3 = (tile_count - 1) / 3;
+        let shanten = shanten::calc_all(&tiles, len_div3);
+        assert_eq!(shanten, 1, "should be iishanten");
+        let results = analyze_hand(&tiles, len_div3);
+        assert!(!results.is_empty(), "iishanten hand should have results");
+    }
+
+    #[test]
+    fn analyze_hand_ryanshanten() {
+        // 13m 14p 789s 112z = ryanshanten
+        let tiles = hand("13m14p789s112z").unwrap();
+        let tile_count: u8 = tiles.iter().sum();
+        let len_div3 = (tile_count - 1) / 3;
+        let shanten = shanten::calc_all(&tiles, len_div3);
+        assert_eq!(shanten, 2, "should be ryanshanten");
+        let results = analyze_hand(&tiles, len_div3);
+        assert!(!results.is_empty(), "ryanshanten hand should have results");
+    }
+
+    // -------------------------------------------------------
+    // Regression: all interpretations have correct cost
+    // -------------------------------------------------------
+
+    #[test]
+    fn all_interpretations_match_shanten() {
+        let test_hands = [
+            "123m456p789s11z",   // tenpai
+            "1112345678999m",    // tenpai junsei
+            "13m456p789s1123z",  // iishanten
+            "123456m123p12399s", // tenpai
+            "19m19p19s1234567z", // kokushi-like
+        ];
+
+        for hand_str in &test_hands {
+            let tiles = hand(hand_str).unwrap();
+            let tile_count: u8 = tiles.iter().sum();
+            let len_div3 = (tile_count - 1) / 3;
+            let shanten = shanten::calc_all(&tiles, len_div3);
+            let results = analyze_hand(&tiles, len_div3);
+
+            for interp in &results {
+                let total_cost: u8 = interp
+                    .suits
+                    .iter()
+                    .map(|(mg, pg, part)| part.cost_for_goal(*mg, *pg))
+                    .sum();
+                assert_eq!(
+                    (total_cost as i8) - 1,
+                    shanten,
+                    "interpretation cost mismatch for hand {}: \
+                     total_cost={}, shanten={}",
+                    hand_str,
+                    total_cost,
+                    shanten,
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------
+    // Completeness: no interpretations lost for small cases
+    // -------------------------------------------------------
+
+    #[test]
+    fn completeness_small_hands() {
+        // For small hands, verify that analyze_hand produces at
+        // least one result whenever shanten >= 0 (normal form)
+        let test_hands = [
+            ("11m", 0u8),       // just a pair
+            ("123m11z", 1),     // 1 mentsu + pair
+            ("123m456p11z", 2), // 2 mentsu + pair
+        ];
+
+        for (hand_str, len_div3) in &test_hands {
+            let tiles = hand(hand_str).unwrap();
+            let shanten = shanten::calc_all(&tiles, *len_div3);
+            let results = analyze_hand(&tiles, *len_div3);
+
+            // Normal-form shanten should always yield results
+            assert!(
+                !results.is_empty(),
+                "hand {} (len_div3={}) with shanten={} \
+                 should have at least one interpretation",
+                hand_str,
+                len_div3,
+                shanten,
+            );
+        }
+    }
+
+    #[test]
+    fn completeness_known_decomposition_count() {
+        // 12m = ryanmen(0,1) or penchan(0,1) — depends on
+        // position. Index 0,1 => penchan.
+        // Also: isolated(0) + isolated(1)
+        let counts: [u8; 9] = [1, 1, 0, 0, 0, 0, 0, 0, 0];
+        let results = decompose_suit(&counts, false);
+
+        // Collect unique partitions
+        let partitions: HashSet<_> = results.iter().map(|(_, _, p)| p.clone()).collect();
+
+        // Should have penchan(0,1) partition and
+        // isolated(0)+isolated(1) partition at minimum
+        let has_penchan = partitions
+            .iter()
+            .any(|p| p.blocks.contains(&Block::Penchan(0, 1)));
+        let has_two_isolated = partitions.iter().any(|p| {
+            p.blocks.contains(&Block::Isolated(0)) && p.blocks.contains(&Block::Isolated(1))
+        });
+        assert!(has_penchan, "should find penchan(0,1)");
+        assert!(has_two_isolated, "should find isolated(0)+isolated(1)");
+    }
+
+    // -------------------------------------------------------
+    // Block::ukeire
+    // -------------------------------------------------------
+
+    #[test]
+    fn ukeire_ryanmen() {
+        let block = Block::Ryanmen(3, 4);
+        let uke = block.ukeire(false);
+        assert!(uke.contains(&2));
+        assert!(uke.contains(&5));
+        assert_eq!(uke.len(), 2);
+    }
+
+    #[test]
+    fn ukeire_penchan_low() {
+        let block = Block::Penchan(0, 1);
+        let uke = block.ukeire(false);
+        assert!(uke.contains(&2));
+        assert_eq!(uke.len(), 1);
+    }
+
+    #[test]
+    fn ukeire_penchan_high() {
+        let block = Block::Penchan(7, 8);
+        let uke = block.ukeire(false);
+        assert!(uke.contains(&6));
+        assert_eq!(uke.len(), 1);
+    }
+
+    #[test]
+    fn ukeire_kanchan() {
+        let block = Block::Kanchan(2, 4);
+        let uke = block.ukeire(false);
+        assert!(uke.contains(&3));
+        assert_eq!(uke.len(), 1);
+    }
+
+    #[test]
+    fn ukeire_isolated_jihai() {
+        let block = Block::Isolated(3);
+        let uke = block.ukeire(true);
+        // Jihai isolated: only the tile itself
+        assert!(uke.contains(&3));
+        assert_eq!(uke.len(), 1);
+    }
+
+    #[test]
+    fn ukeire_isolated_suhai() {
+        let block = Block::Isolated(4);
+        let uke = block.ukeire(false);
+        // 4 itself, 3, 5, 2, 6
+        assert!(uke.contains(&4));
+        assert!(uke.contains(&3));
+        assert!(uke.contains(&5));
+        assert!(uke.contains(&2));
+        assert!(uke.contains(&6));
+        assert_eq!(uke.len(), 5);
+    }
+
+    #[test]
+    fn ukeire_pair() {
+        let block = Block::Pair(5);
+        let uke = block.ukeire(false);
+        assert!(uke.contains(&5));
+        assert_eq!(uke.len(), 1);
+    }
+
+    #[test]
+    fn ukeire_complete_blocks_empty() {
+        // Shuntsu and Kotsu have no ukeire
+        assert!(Block::Shuntsu(0).ukeire(false).is_empty());
+        assert!(Block::Kotsu(4).ukeire(false).is_empty());
+    }
+}
