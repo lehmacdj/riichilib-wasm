@@ -72,8 +72,8 @@ jobs:
 
       - name: Run build
         run: |
-          cargo build -p libriichi --lib
-          cargo build -p libriichi --bins --no-default-features
+          cargo build -p libriichi --lib --features pymod,mimalloc
+          cargo build -p libriichi --bins
           cargo build -p exe-wrapper
 
       - name: Check artifact

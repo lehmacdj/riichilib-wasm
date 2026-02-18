@@ -57,7 +57,7 @@ name = "validate_logs"
 required-features = ["pymod"]
 
 [features]
-default = ["pymod", "mimalloc"]
+default = []
 mimalloc = ["dep:mimalloc"]
 pymod = [
   "dep:pyo3", "pyo3/extension-module",

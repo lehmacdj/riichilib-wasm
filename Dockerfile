@@ -11,7 +11,7 @@ WORKDIR /
 COPY Cargo.toml Cargo.lock .
 COPY libriichi libriichi
 
-RUN cargo build -p libriichi --lib --release
+RUN cargo build -p libriichi --lib --features pymod,mimalloc --release
 
 # -----
 FROM archlinux:base
