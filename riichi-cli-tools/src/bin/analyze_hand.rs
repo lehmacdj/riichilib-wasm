@@ -158,6 +158,13 @@ fn format_interpretation_lines(
 }
 
 fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String> {
+    format_interpretation_detail_lines_with_width(interp, detail_wrap_width())
+}
+
+fn format_interpretation_detail_lines_with_width(
+    interp: &HandInterpretation,
+    max_line_width: usize,
+) -> Vec<String> {
     let mut block_tokens = Vec::new();
     for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
         for block in &partition.blocks {
@@ -169,7 +176,7 @@ fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String
         return vec![DETAIL_LINE_INDENT.to_string()];
     }
 
-    wrap_block_tokens(&block_tokens, detail_wrap_width())
+    wrap_block_tokens(&block_tokens, max_line_width)
         .into_iter()
         .map(|line| format!("{}{}", DETAIL_LINE_INDENT, line))
         .collect()
@@ -455,5 +462,39 @@ mod tests {
         let wrapped = wrap_block_tokens(&tokens, 14);
 
         assert_eq!(wrapped, tokens);
+    }
+
+    #[test]
+    fn narrow_terminal_detail_wrapping_preserves_atomic_tokens() {
+        let tehai = hand("2344556m123p789s1z").unwrap();
+        let len_div3 = tehai.iter().sum::<u8>() / 3;
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let expected_tokens: Vec<String> = interpretations[0]
+            .suits
+            .iter()
+            .enumerate()
+            .flat_map(|(suit_idx, (_mg, _pg, partition))| {
+                partition
+                    .blocks
+                    .iter()
+                    .map(move |block| format_block(block, suit_idx as u8))
+            })
+            .collect();
+
+        let detail_lines = format_interpretation_detail_lines_with_width(&interpretations[0], 20);
+        assert!(detail_lines.iter().all(|line| line.len() <= 20));
+        let observed_tokens: Vec<String> = detail_lines
+            .iter()
+            .flat_map(|line| {
+                line.strip_prefix(DETAIL_LINE_INDENT)
+                    .unwrap_or(line.as_str())
+                    .split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        assert_eq!(observed_tokens, expected_tokens);
     }
 }
