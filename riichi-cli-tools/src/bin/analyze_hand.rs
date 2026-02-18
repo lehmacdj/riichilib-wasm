@@ -8,6 +8,20 @@ use std::io::{self, IsTerminal};
 const DEFAULT_DETAIL_WRAP_WIDTH: usize = 100;
 const DETAIL_LINE_INDENT: &str = "  ";
 
+const HELP_TEXT: &str = "\
+Usage: analyze_hand <hand_string>
+Example: analyze_hand 234456m123p789s11z
+
+Legend:
+  Header: I# N-shanten yuukouda=<n> M=a/b P=c/d S=e/f Z=g/h
+    I#: interpretation index in optimal decomposition set.
+    N-shanten: hand-level shanten for this interpretation.
+    yuukouda=<n>: count of discard choices preserving best achievable shanten.
+    M/P/S/Z=a/b: suit goals (mentsu_goal/pair_goal) for man/pin/sou/honors.
+  Detail tokens: [block] or (block), optional {n}
+    {n}: block-local ukeire count for that block only.
+";
+
 #[derive(Debug, Clone, Copy)]
 struct ColorStyle {
     enabled: bool,
@@ -95,9 +109,8 @@ impl ColorStyle {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        println!("Usage: analyze_hand <hand_string>");
-        println!("Example: analyze_hand 234456m123p789s11z");
+    if args.len() < 2 || is_help_flag(args.get(1)) {
+        println!("{}", HELP_TEXT);
         return;
     }
 
@@ -138,6 +151,10 @@ fn main() {
             println!("{}", line);
         }
     }
+}
+
+fn is_help_flag(arg: Option<&String>) -> bool {
+    matches!(arg.map(String::as_str), Some("-h") | Some("--help"))
 }
 
 fn get_tile_efficiency(tiles: &[u8; 34], count: u8, shanten_now: i8) -> (Vec<u8>, Vec<u8>) {
@@ -543,6 +560,23 @@ fn format_block_token_colored(block: &Block, suit_idx: u8, style: ColorStyle) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_flag_detection_matches_short_and_long_forms() {
+        assert!(is_help_flag(Some(&"-h".to_string())));
+        assert!(is_help_flag(Some(&"--help".to_string())));
+        assert!(!is_help_flag(Some(&"234456m123p789s11z".to_string())));
+        assert!(!is_help_flag(None));
+    }
+
+    #[test]
+    fn help_text_includes_compact_legend_tokens() {
+        assert!(HELP_TEXT.contains("I#"));
+        assert!(HELP_TEXT.contains("N-shanten"));
+        assert!(HELP_TEXT.contains("yuukouda=<n>"));
+        assert!(HELP_TEXT.contains("M=a/b P=c/d S=e/f Z=g/h"));
+        assert!(HELP_TEXT.contains("{n}"));
+    }
 
     #[test]
     fn complete_block_detection_matches_mentsu_types() {
