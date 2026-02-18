@@ -61,11 +61,11 @@ impl Block {
             Block::Kanchan(a, _) => {
                 res.insert(a + 1);
             }
-            Block::Penchan(a, _) => {
+            Block::Penchan(a, b) => {
                 if *a == 0 {
-                    res.insert(2);
+                    res.insert(b + 1);
                 } else {
-                    res.insert(6);
+                    res.insert(a - 1);
                 }
             }
             Block::Isolated(t) => {
