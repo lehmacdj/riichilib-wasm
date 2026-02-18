@@ -165,12 +165,21 @@ fn format_interpretation_detail_lines_with_width(
     interp: &HandInterpretation,
     max_line_width: usize,
 ) -> Vec<String> {
-    let mut block_tokens = Vec::new();
+    let mut block_entries = Vec::new();
     for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
         for block in &partition.blocks {
-            block_tokens.push(format_block_token(block, suit_idx as u8));
+            let suit_idx = suit_idx as u8;
+            block_entries.push((
+                block_progress_ordering_input(block, suit_idx),
+                format_block_token(block, suit_idx),
+            ));
         }
     }
+    block_entries.sort_by_key(|(ordering, _token)| ordering.sort_key());
+    let block_tokens: Vec<String> = block_entries
+        .into_iter()
+        .map(|(_ordering, token)| token)
+        .collect();
 
     if block_tokens.is_empty() {
         return vec![DETAIL_LINE_INDENT.to_string()];
@@ -280,7 +289,7 @@ fn block_progress_ordering_input(block: &Block, suit_idx: u8) -> BlockProgressOr
     BlockProgressOrderingInput {
         shape_shanten: block_shape_shanten(block),
         ukeire_count: block_ukeire(block, suit_idx).len(),
-        canonical_key: format!("{}:{:?}", suit_idx, block),
+        canonical_key: format_block(block, suit_idx),
     }
 }
 
@@ -486,16 +495,24 @@ mod tests {
         let len_div3 = tehai.iter().sum::<u8>() / 3;
         let interpretations = analyze_hand(&tehai, len_div3);
 
-        let expected_tokens: Vec<String> = interpretations[0]
+        let mut expected_entries: Vec<(BlockProgressOrderingInput, String)> = interpretations[0]
             .suits
             .iter()
             .enumerate()
             .flat_map(|(suit_idx, (_mg, _pg, partition))| {
-                partition
-                    .blocks
-                    .iter()
-                    .map(move |block| format_block_token(block, suit_idx as u8))
+                partition.blocks.iter().map(move |block| {
+                    let suit_idx = suit_idx as u8;
+                    (
+                        block_progress_ordering_input(block, suit_idx),
+                        format_block_token(block, suit_idx),
+                    )
+                })
             })
+            .collect();
+        expected_entries.sort_by_key(|(ordering, _token)| ordering.sort_key());
+        let expected_tokens: Vec<String> = expected_entries
+            .into_iter()
+            .map(|(_ordering, token)| token)
             .collect();
 
         let detail_lines = format_interpretation_detail_lines_with_width(&interpretations[0], 20);
