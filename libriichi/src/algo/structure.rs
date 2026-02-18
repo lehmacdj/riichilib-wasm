@@ -272,7 +272,7 @@ fn backtrack(
     counts[first] += 1;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HandInterpretation {
     pub suits: [(u8, u8, Partition); 4],
 }
@@ -311,10 +311,7 @@ pub fn analyze_hand(tiles: &[u8; 34], len_div3: u8) -> Vec<HandInterpretation> {
     }
 
     let mut seen = HashSet::new();
-    results.retain(|item| {
-        let key = format!("{:?}", item);
-        seen.insert(key)
-    });
+    results.retain(|item| seen.insert(item.clone()));
 
     results
 }
