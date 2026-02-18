@@ -15,17 +15,60 @@ struct ColorStyle {
 
 impl ColorStyle {
     fn detect() -> Self {
-        let term_supported = env::var("TERM").map(|term| term != "dumb").unwrap_or(true);
+        let is_tty = io::stdout().is_terminal();
+        let term = env::var("TERM").ok();
+        let no_color = env::var_os("NO_COLOR").is_some();
+        let clicolor = env::var("CLICOLOR").ok();
+        let clicolor_force = env::var("CLICOLOR_FORCE").ok();
         Self {
-            enabled: io::stdout().is_terminal()
-                && env::var_os("NO_COLOR").is_none()
-                && term_supported,
+            enabled: Self::detect_enabled(
+                is_tty,
+                term.as_deref(),
+                no_color,
+                clicolor.as_deref(),
+                clicolor_force.as_deref(),
+            ),
         }
     }
 
     #[cfg(test)]
     fn disabled() -> Self {
         Self { enabled: false }
+    }
+
+    fn detect_enabled(
+        is_tty: bool,
+        term: Option<&str>,
+        no_color: bool,
+        clicolor: Option<&str>,
+        clicolor_force: Option<&str>,
+    ) -> bool {
+        if no_color {
+            return false;
+        }
+
+        let force_color = Self::is_forced(clicolor_force);
+        if force_color {
+            return true;
+        }
+
+        if !is_tty {
+            return false;
+        }
+
+        if Self::is_zero(clicolor) {
+            return false;
+        }
+
+        !matches!(term, Some("dumb") | Some(""))
+    }
+
+    fn is_zero(value: Option<&str>) -> bool {
+        matches!(value, Some("0"))
+    }
+
+    fn is_forced(value: Option<&str>) -> bool {
+        matches!(value, Some(v) if v != "0")
     }
 
     fn emphasis(&self, text: impl AsRef<str>) -> String {
@@ -713,5 +756,68 @@ mod tests {
         assert!(token.contains("\x1b[2;36m{\x1b[0m"));
         assert!(token.contains("\x1b[32m1\x1b[0m"));
         assert!(token.contains("\x1b[2;36m}\x1b[0m"));
+    }
+
+    #[test]
+    fn color_detection_disables_for_non_tty_without_force() {
+        assert!(!ColorStyle::detect_enabled(
+            false,
+            Some("xterm-256color"),
+            false,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn color_detection_disables_when_no_color_is_set() {
+        assert!(!ColorStyle::detect_enabled(
+            true,
+            Some("xterm-256color"),
+            true,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn color_detection_disables_when_clicolor_is_zero() {
+        assert!(!ColorStyle::detect_enabled(
+            true,
+            Some("xterm-256color"),
+            false,
+            Some("0"),
+            None
+        ));
+    }
+
+    #[test]
+    fn color_detection_force_overrides_non_tty_and_term() {
+        assert!(ColorStyle::detect_enabled(
+            false,
+            Some("dumb"),
+            false,
+            Some("0"),
+            Some("1")
+        ));
+    }
+
+    #[test]
+    fn disabled_style_output_has_no_ansi_sequences() {
+        let tehai = hand("234456m123p789s11z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let rendered = format_interpretation_lines_colored(
+            1,
+            shanten,
+            yuukouda.len(),
+            &interpretations[0],
+            ColorStyle::disabled(),
+        );
+        assert!(rendered.iter().all(|line| !line.contains("\x1b[")));
     }
 }
