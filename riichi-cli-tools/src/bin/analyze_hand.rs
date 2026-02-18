@@ -62,10 +62,10 @@ fn main() {
                     print!(", ");
                 }
                 print_block(block, s_idx as u8);
-                print!(
-                    " ukeire=[{}]",
-                    format_tiles(&block_ukeire(block, s_idx as u8))
-                );
+                let ukeire = block_ukeire(block, s_idx as u8);
+                if block_annotation_count(block, ukeire.len()).is_some() {
+                    print!(" ukeire=[{}]", format_tiles(&ukeire));
+                }
             }
             println!("");
         }
@@ -184,6 +184,18 @@ fn block_ukeire(block: &Block, suit_idx: u8) -> Vec<u8> {
     ukeire
 }
 
+fn is_complete_block(block: &Block) -> bool {
+    matches!(block, Block::Shuntsu(_) | Block::Kotsu(_))
+}
+
+fn block_annotation_count(block: &Block, ukeire_count: usize) -> Option<usize> {
+    if is_complete_block(block) && ukeire_count == 0 {
+        None
+    } else {
+        Some(ukeire_count)
+    }
+}
+
 fn to_sorted_vec(set: HashSet<u8>) -> Vec<u8> {
     let mut v: Vec<u8> = set.into_iter().collect();
     v.sort();
@@ -230,5 +242,32 @@ fn print_block(block: &Block, suit_idx: u8) {
         Block::Kanchan(a, b) => print!("({}{}{})", a + 1, b + 1, suffix),
         Block::Penchan(a, b) => print!("({}{}{})", a + 1, b + 1, suffix),
         Block::Isolated(i) => print!("({})", i + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_block_detection_matches_mentsu_types() {
+        assert!(is_complete_block(&Block::Shuntsu(1)));
+        assert!(is_complete_block(&Block::Kotsu(4)));
+        assert!(!is_complete_block(&Block::Pair(2)));
+        assert!(!is_complete_block(&Block::Ryanmen(3, 4)));
+    }
+
+    #[test]
+    fn complete_zero_ukeire_blocks_suppress_annotation() {
+        let shuntsu_ukeire = block_ukeire(&Block::Shuntsu(2), 0);
+        assert_eq!(shuntsu_ukeire.len(), 0);
+        assert_eq!(block_annotation_count(&Block::Shuntsu(2), 0), None);
+    }
+
+    #[test]
+    fn incomplete_blocks_keep_annotation_even_when_zero() {
+        assert_eq!(block_annotation_count(&Block::Pair(1), 1), Some(1));
+        assert_eq!(block_annotation_count(&Block::Isolated(0), 5), Some(5));
+        assert_eq!(block_annotation_count(&Block::Ryanmen(2, 3), 2), Some(2));
     }
 }

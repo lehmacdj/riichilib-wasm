@@ -2,7 +2,7 @@
 
 - [ ] 1.1 Replace current header metric naming/usages with `yuukouda` semantics (count of discards preserving best achievable shanten).
 - [ ] 1.2 Ensure interpretation header data includes `I#`, `N-shanten`, `yuukouda=<n>`, and per-suit goals `M=a/b P=c/d S=e/f Z=g/h`.
-- [ ] 1.3 Add/adjust helper logic to identify complete blocks in an interpretation so zero ukeire annotations can be omitted.
+- [x] 1.3 Add/adjust helper logic to identify complete blocks in an interpretation so zero ukeire annotations can be omitted.
 - [ ] 1.4 Add/adjust helper logic to compute per-block progress ordering inputs (shape shanten / tie-break values).
 
 ## 2. Interpretation Rendering Refactor
