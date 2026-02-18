@@ -316,7 +316,7 @@ fn format_block(block: &Block, suit_idx: u8) -> String {
         Block::Ryanmen(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
         Block::Kanchan(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
         Block::Penchan(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
-        Block::Isolated(i) => format!("({})", i + 1),
+        Block::Isolated(i) => format!("({}{})", i + 1, suffix),
     }
 }
 
@@ -433,6 +433,14 @@ mod tests {
         assert_eq!(keys[3].ukeire_count, 1);
         assert!(keys[2].canonical_key < keys[3].canonical_key);
         assert_eq!(keys[4].shape_shanten, 2);
+    }
+
+    #[test]
+    fn isolated_block_includes_suit_suffix() {
+        assert_eq!(format_block(&Block::Isolated(0), 0), "(1m)");
+        assert_eq!(format_block(&Block::Isolated(0), 1), "(1p)");
+        assert_eq!(format_block(&Block::Isolated(0), 2), "(1s)");
+        assert_eq!(format_block(&Block::Isolated(0), 3), "(1z)");
     }
 
     #[test]
