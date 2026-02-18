@@ -741,6 +741,78 @@ mod tests {
     }
 
     #[test]
+    fn single_interpretation_sample_enforces_compact_layout_contract() {
+        let tehai = hand("234456m123p789s11z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        assert_eq!(interpretations.len(), 1);
+
+        let interp = &interpretations[0];
+        let header = format_interpretation_header(1, shanten, yuukouda.len(), interp);
+        assert!(header.contains("I1 "));
+        assert!(header.contains("-shanten"));
+        assert!(header.contains("yuukouda="));
+        assert!(header.contains("M="));
+        assert!(header.contains("P="));
+        assert!(header.contains("S="));
+        assert!(header.contains("Z="));
+
+        let default_width_lines = format_interpretation_detail_lines(interp);
+        assert!(!default_width_lines.is_empty());
+        assert!(
+            default_width_lines
+                .iter()
+                .all(|line| line.starts_with(DETAIL_LINE_INDENT))
+        );
+        assert!(default_width_lines.iter().all(|line| {
+            !line.contains("Man")
+                && !line.contains("Pin")
+                && !line.contains("Sou")
+                && !line.contains("Jihai")
+                && !line.contains("{0}")
+        }));
+
+        let wrapped_lines = format_interpretation_detail_lines_with_width(interp, 20);
+        assert!(wrapped_lines.iter().all(|line| line.len() <= 20));
+        let wrapped_tokens: Vec<String> = wrapped_lines
+            .iter()
+            .flat_map(|line| {
+                line.strip_prefix(DETAIL_LINE_INDENT)
+                    .unwrap_or(line.as_str())
+                    .split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let mut expected_entries: Vec<(BlockProgressOrderingInput, String)> = interp
+            .suits
+            .iter()
+            .enumerate()
+            .flat_map(|(suit_idx, (_mg, _pg, partition))| {
+                partition.blocks.iter().map(move |block| {
+                    let suit_idx = suit_idx as u8;
+                    (
+                        block_progress_ordering_input(block, suit_idx),
+                        format_block_token(block, suit_idx),
+                    )
+                })
+            })
+            .collect();
+        expected_entries.sort_by_key(|(ordering, _token)| ordering.sort_key());
+        let expected_tokens: Vec<String> = expected_entries
+            .into_iter()
+            .map(|(_ordering, token)| token)
+            .collect();
+
+        assert_eq!(wrapped_tokens, expected_tokens);
+    }
+
+    #[test]
     fn shape_shanten_inputs_follow_block_progress() {
         assert_eq!(block_shape_shanten(&Block::Shuntsu(1)), 0);
         assert_eq!(block_shape_shanten(&Block::Kotsu(1)), 0);
