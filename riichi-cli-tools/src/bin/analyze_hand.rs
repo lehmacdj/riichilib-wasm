@@ -25,18 +25,15 @@ fn main() {
     let global_shanten = shanten::calc_all(&tehai, len_div3);
 
     let interpretations = analyze_hand(&tehai, len_div3);
-    let (good_draws, safe_discards) = get_tile_efficiency(&tehai, count, global_shanten);
+    let (yuukouhai, yuukouda) = get_tile_efficiency(&tehai, count, global_shanten);
 
     println!("Analyzing: {}", args[1]);
     println!("Total tiles: {}, Goal Mentsu: {}", count, len_div3);
     println!("Hand shanten: {}", global_shanten);
+    println!("Yuukouhai (advance shanten): {}", format_tiles(&yuukouhai));
     println!(
-        "Good draws (advance shanten): {}",
-        format_tiles(&good_draws)
-    );
-    println!(
-        "Safe discards (do not worsen shanten): {}",
-        format_tiles(&safe_discards)
+        "Yuukouda (discard choices preserving best achievable shanten): {}",
+        format_tiles(&yuukouda)
     );
     println!("Found {} optimal interpretation(s):", interpretations.len());
 
