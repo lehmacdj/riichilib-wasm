@@ -168,7 +168,7 @@ fn format_interpretation_detail_lines_with_width(
     let mut block_tokens = Vec::new();
     for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
         for block in &partition.blocks {
-            block_tokens.push(format_block(block, suit_idx as u8));
+            block_tokens.push(format_block_token(block, suit_idx as u8));
         }
     }
 
@@ -327,6 +327,15 @@ fn format_block(block: &Block, suit_idx: u8) -> String {
     }
 }
 
+fn format_block_token(block: &Block, suit_idx: u8) -> String {
+    let block_text = format_block(block, suit_idx);
+    let ukeire_count = block_ukeire(block, suit_idx).len();
+    match block_annotation_count(block, ukeire_count) {
+        Some(count) => format!("{}{{{}}}", block_text, count),
+        None => block_text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +460,13 @@ mod tests {
     }
 
     #[test]
+    fn block_tokens_render_compact_ukeire_annotations() {
+        assert_eq!(format_block_token(&Block::Shuntsu(1), 0), "[234m]");
+        assert_eq!(format_block_token(&Block::Pair(4), 0), "[55m]{1}");
+        assert_eq!(format_block_token(&Block::Isolated(0), 3), "(1z){1}");
+    }
+
+    #[test]
     fn wrapping_keeps_tokens_atomic_for_narrow_widths() {
         let tokens = vec![
             "(46m){1}".to_string(),
@@ -478,7 +494,7 @@ mod tests {
                 partition
                     .blocks
                     .iter()
-                    .map(move |block| format_block(block, suit_idx as u8))
+                    .map(move |block| format_block_token(block, suit_idx as u8))
             })
             .collect();
 
