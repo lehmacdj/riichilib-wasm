@@ -38,7 +38,10 @@ fn main() {
     println!("Found {} optimal interpretation(s):", interpretations.len());
 
     for (i, interp) in interpretations.iter().enumerate() {
-        println!("--- Interpretation #{} ---", i + 1);
+        println!(
+            "{}",
+            format_interpretation_header(i + 1, global_shanten, yuukouda.len(), interp)
+        );
         let total_ukeire = collect_interpretation_ukeire(interp);
         println!(
             "  Block-local ukeire total: {} [{}]",
@@ -151,6 +154,19 @@ fn get_tile_efficiency_from_discard_states(tiles: &[u8; 34], count: u8) -> (Vec<
     }
 
     (good, safe)
+}
+
+fn format_interpretation_header(
+    interpretation_idx: usize,
+    shanten: i8,
+    yuukouda_count: usize,
+    interp: &riichi::algo::structure::HandInterpretation,
+) -> String {
+    let [(m_m, m_p, _), (p_m, p_p, _), (s_m, s_p, _), (z_m, z_p, _)] = interp.suits;
+    format!(
+        "I{} {}-shanten yuukouda={} M={}/{} P={}/{} S={}/{} Z={}/{}",
+        interpretation_idx, shanten, yuukouda_count, m_m, m_p, p_m, p_p, s_m, s_p, z_m, z_p
+    )
 }
 
 fn collect_interpretation_ukeire(
@@ -269,5 +285,24 @@ mod tests {
         assert_eq!(block_annotation_count(&Block::Pair(1), 1), Some(1));
         assert_eq!(block_annotation_count(&Block::Isolated(0), 5), Some(5));
         assert_eq!(block_annotation_count(&Block::Ryanmen(2, 3), 2), Some(2));
+    }
+
+    #[test]
+    fn interpretation_header_includes_shanten_yuukouda_and_suit_goals() {
+        let tehai = hand("234456m123p789s11z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let header = format_interpretation_header(1, shanten, yuukouda.len(), &interpretations[0]);
+        assert!(header.contains("I1 "));
+        assert!(header.contains("-shanten"));
+        assert!(header.contains("yuukouda="));
+        assert!(header.contains("M=2/0"));
+        assert!(header.contains("P=1/0"));
+        assert!(header.contains("S=1/0"));
+        assert!(header.contains("Z=0/1"));
     }
 }
