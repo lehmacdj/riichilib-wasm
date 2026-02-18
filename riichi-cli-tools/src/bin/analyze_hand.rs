@@ -4,7 +4,7 @@ use riichi::hand::hand;
 use std::cmp::Reverse;
 use std::env;
 
-const DETAIL_WRAP_WIDTH: usize = 100;
+const DEFAULT_DETAIL_WRAP_WIDTH: usize = 100;
 const DETAIL_LINE_INDENT: &str = "  ";
 
 fn main() {
@@ -169,10 +169,19 @@ fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String
         return vec![DETAIL_LINE_INDENT.to_string()];
     }
 
-    wrap_block_tokens(&block_tokens, DETAIL_WRAP_WIDTH)
+    wrap_block_tokens(&block_tokens, detail_wrap_width())
         .into_iter()
         .map(|line| format!("{}{}", DETAIL_LINE_INDENT, line))
         .collect()
+}
+
+fn detail_wrap_width() -> usize {
+    let min_width = DETAIL_LINE_INDENT.len() + 1;
+    env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|width| *width >= min_width)
+        .unwrap_or(DEFAULT_DETAIL_WRAP_WIDTH)
 }
 
 fn wrap_block_tokens(tokens: &[String], max_line_width: usize) -> Vec<String> {
@@ -424,5 +433,19 @@ mod tests {
         assert_eq!(keys[3].ukeire_count, 1);
         assert!(keys[2].canonical_key < keys[3].canonical_key);
         assert_eq!(keys[4].shape_shanten, 2);
+    }
+
+    #[test]
+    fn wrapping_keeps_tokens_atomic_for_narrow_widths() {
+        let tokens = vec![
+            "(46m){1}".to_string(),
+            "[55m]{1}".to_string(),
+            "(1z){1}".to_string(),
+            "[234m]".to_string(),
+        ];
+
+        let wrapped = wrap_block_tokens(&tokens, 14);
+
+        assert_eq!(wrapped, tokens);
     }
 }
