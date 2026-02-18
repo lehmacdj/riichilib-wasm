@@ -3,9 +3,52 @@ use riichi::algo::structure::{Block, HandInterpretation, analyze_hand};
 use riichi::hand::hand;
 use std::cmp::Reverse;
 use std::env;
+use std::io::{self, IsTerminal};
 
 const DEFAULT_DETAIL_WRAP_WIDTH: usize = 100;
 const DETAIL_LINE_INDENT: &str = "  ";
+
+#[derive(Debug, Clone, Copy)]
+struct ColorStyle {
+    enabled: bool,
+}
+
+impl ColorStyle {
+    fn detect() -> Self {
+        let term_supported = env::var("TERM").map(|term| term != "dumb").unwrap_or(true);
+        Self {
+            enabled: io::stdout().is_terminal()
+                && env::var_os("NO_COLOR").is_none()
+                && term_supported,
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self { enabled: false }
+    }
+
+    fn emphasis(&self, text: impl AsRef<str>) -> String {
+        self.paint("1", text)
+    }
+
+    fn positive(&self, text: impl AsRef<str>) -> String {
+        self.paint("32", text)
+    }
+
+    fn neutral(&self, text: impl AsRef<str>) -> String {
+        self.paint("2;36", text)
+    }
+
+    fn paint(&self, code: &str, text: impl AsRef<str>) -> String {
+        let text = text.as_ref();
+        if self.enabled {
+            format!("\x1b[{}m{}\x1b[0m", code, text)
+        } else {
+            text.to_owned()
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -40,8 +83,15 @@ fn main() {
     );
     println!("Found {} optimal interpretation(s):", interpretations.len());
 
+    let color_style = ColorStyle::detect();
     for (i, interp) in interpretations.iter().enumerate() {
-        for line in format_interpretation_lines(i + 1, global_shanten, yuukouda.len(), interp) {
+        for line in format_interpretation_lines_colored(
+            i + 1,
+            global_shanten,
+            yuukouda.len(),
+            interp,
+            color_style,
+        ) {
             println!("{}", line);
         }
     }
@@ -128,42 +178,126 @@ fn get_tile_efficiency_from_discard_states(tiles: &[u8; 34], count: u8) -> (Vec<
     (good, safe)
 }
 
+#[cfg(test)]
 fn format_interpretation_header(
     interpretation_idx: usize,
     shanten: i8,
     yuukouda_count: usize,
     interp: &riichi::algo::structure::HandInterpretation,
 ) -> String {
-    let [(m_m, m_p, _), (p_m, p_p, _), (s_m, s_p, _), (z_m, z_p, _)] = interp.suits;
-    format!(
-        "I{} {}-shanten yuukouda={} M={}/{} P={}/{} S={}/{} Z={}/{}",
-        interpretation_idx, shanten, yuukouda_count, m_m, m_p, p_m, p_p, s_m, s_p, z_m, z_p
+    format_interpretation_header_colored(
+        interpretation_idx,
+        shanten,
+        yuukouda_count,
+        interp,
+        ColorStyle::disabled(),
     )
 }
 
+fn format_interpretation_header_colored(
+    interpretation_idx: usize,
+    shanten: i8,
+    yuukouda_count: usize,
+    interp: &riichi::algo::structure::HandInterpretation,
+    style: ColorStyle,
+) -> String {
+    let [(m_m, m_p, _), (p_m, p_p, _), (s_m, s_p, _), (z_m, z_p, _)] = interp.suits;
+    let yuukouda_count_text = if yuukouda_count > 0 {
+        style.positive(yuukouda_count.to_string())
+    } else {
+        yuukouda_count.to_string()
+    };
+    format!(
+        "{} {} {}{}{} {} {} {} {}",
+        style.emphasis(format!("I{}", interpretation_idx)),
+        style.emphasis(format!("{}-shanten", shanten)),
+        style.neutral("yuukouda"),
+        style.neutral("="),
+        yuukouda_count_text,
+        format_goal_assignment(style, "M", m_m, m_p),
+        format_goal_assignment(style, "P", p_m, p_p),
+        format_goal_assignment(style, "S", s_m, s_p),
+        format_goal_assignment(style, "Z", z_m, z_p),
+    )
+}
+
+fn format_goal_assignment(style: ColorStyle, label: &str, mentsu: u8, pair: u8) -> String {
+    format!(
+        "{}{}{}{}{}",
+        style.neutral(label),
+        style.neutral("="),
+        mentsu,
+        style.neutral("/"),
+        pair
+    )
+}
+
+#[cfg(test)]
 fn format_interpretation_lines(
     interpretation_idx: usize,
     shanten: i8,
     yuukouda_count: usize,
     interp: &HandInterpretation,
 ) -> Vec<String> {
-    let mut lines = vec![format_interpretation_header(
+    format_interpretation_lines_colored(
         interpretation_idx,
         shanten,
         yuukouda_count,
         interp,
+        ColorStyle::disabled(),
+    )
+}
+
+fn format_interpretation_lines_colored(
+    interpretation_idx: usize,
+    shanten: i8,
+    yuukouda_count: usize,
+    interp: &HandInterpretation,
+    style: ColorStyle,
+) -> Vec<String> {
+    let mut lines = vec![format_interpretation_header_colored(
+        interpretation_idx,
+        shanten,
+        yuukouda_count,
+        interp,
+        style,
     )];
-    lines.extend(format_interpretation_detail_lines(interp));
+    lines.extend(format_interpretation_detail_lines_colored(interp, style));
     lines
 }
 
+#[cfg(test)]
 fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String> {
-    format_interpretation_detail_lines_with_width(interp, detail_wrap_width())
+    format_interpretation_detail_lines_with_width_colored(
+        interp,
+        detail_wrap_width(),
+        ColorStyle::disabled(),
+    )
 }
 
+fn format_interpretation_detail_lines_colored(
+    interp: &HandInterpretation,
+    style: ColorStyle,
+) -> Vec<String> {
+    format_interpretation_detail_lines_with_width_colored(interp, detail_wrap_width(), style)
+}
+
+#[cfg(test)]
 fn format_interpretation_detail_lines_with_width(
     interp: &HandInterpretation,
     max_line_width: usize,
+) -> Vec<String> {
+    format_interpretation_detail_lines_with_width_colored(
+        interp,
+        max_line_width,
+        ColorStyle::disabled(),
+    )
+}
+
+fn format_interpretation_detail_lines_with_width_colored(
+    interp: &HandInterpretation,
+    max_line_width: usize,
+    style: ColorStyle,
 ) -> Vec<String> {
     let mut block_entries = Vec::new();
     for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
@@ -171,7 +305,7 @@ fn format_interpretation_detail_lines_with_width(
             let suit_idx = suit_idx as u8;
             block_entries.push((
                 block_progress_ordering_input(block, suit_idx),
-                format_block_token(block, suit_idx),
+                format_block_token_colored(block, suit_idx, style),
             ));
         }
     }
@@ -336,11 +470,29 @@ fn format_block(block: &Block, suit_idx: u8) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_block_token(block: &Block, suit_idx: u8) -> String {
+    format_block_token_colored(block, suit_idx, ColorStyle::disabled())
+}
+
+fn format_block_token_colored(block: &Block, suit_idx: u8, style: ColorStyle) -> String {
     let block_text = format_block(block, suit_idx);
     let ukeire_count = block_ukeire(block, suit_idx).len();
     match block_annotation_count(block, ukeire_count) {
-        Some(count) => format!("{}{{{}}}", block_text, count),
+        Some(count) => {
+            let count_text = if count > 0 {
+                style.positive(count.to_string())
+            } else {
+                count.to_string()
+            };
+            format!(
+                "{}{}{}{}",
+                block_text,
+                style.neutral("{"),
+                count_text,
+                style.neutral("}")
+            )
+        }
         None => block_text,
     }
 }
@@ -529,5 +681,37 @@ mod tests {
             .collect();
 
         assert_eq!(observed_tokens, expected_tokens);
+    }
+
+    #[test]
+    fn colored_header_highlights_emphasis_positive_and_neutral_segments() {
+        let tehai = hand("234456m123p789s11z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let colored = format_interpretation_header_colored(
+            1,
+            shanten,
+            yuukouda.len(),
+            &interpretations[0],
+            ColorStyle { enabled: true },
+        );
+        assert!(colored.contains("\x1b[1mI1\x1b[0m"));
+        assert!(colored.contains(&format!("\x1b[1m{}-shanten\x1b[0m", shanten)));
+        assert!(colored.contains("\x1b[2;36myuukouda\x1b[0m"));
+        assert!(colored.contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn colored_block_token_styles_annotation_braces_and_positive_count() {
+        let token =
+            format_block_token_colored(&Block::Isolated(0), 3, ColorStyle { enabled: true });
+        assert!(token.starts_with("(1z)"));
+        assert!(token.contains("\x1b[2;36m{\x1b[0m"));
+        assert!(token.contains("\x1b[32m1\x1b[0m"));
+        assert!(token.contains("\x1b[2;36m}\x1b[0m"));
     }
 }
