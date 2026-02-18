@@ -41,11 +41,7 @@ fn main() {
     println!("Found {} optimal interpretation(s):", interpretations.len());
 
     for (i, interp) in interpretations.iter().enumerate() {
-        println!(
-            "{}",
-            format_interpretation_header(i + 1, global_shanten, yuukouda.len(), interp)
-        );
-        for line in format_interpretation_detail_lines(interp) {
+        for line in format_interpretation_lines(i + 1, global_shanten, yuukouda.len(), interp) {
             println!("{}", line);
         }
     }
@@ -143,6 +139,22 @@ fn format_interpretation_header(
         "I{} {}-shanten yuukouda={} M={}/{} P={}/{} S={}/{} Z={}/{}",
         interpretation_idx, shanten, yuukouda_count, m_m, m_p, p_m, p_p, s_m, s_p, z_m, z_p
     )
+}
+
+fn format_interpretation_lines(
+    interpretation_idx: usize,
+    shanten: i8,
+    yuukouda_count: usize,
+    interp: &HandInterpretation,
+) -> Vec<String> {
+    let mut lines = vec![format_interpretation_header(
+        interpretation_idx,
+        shanten,
+        yuukouda_count,
+        interp,
+    )];
+    lines.extend(format_interpretation_detail_lines(interp));
+    lines
 }
 
 fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String> {
@@ -342,6 +354,23 @@ mod tests {
         assert!(header.contains("P=1/0"));
         assert!(header.contains("S=1/0"));
         assert!(header.contains("Z=0/1"));
+    }
+
+    #[test]
+    fn interpretation_output_excludes_deprecated_local_ukeire_total_line() {
+        let tehai = hand("234456m123p789s11z").unwrap();
+        let count: u8 = tehai.iter().sum();
+        let len_div3 = count / 3;
+        let shanten = shanten::calc_all(&tehai, len_div3);
+        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let rendered = format_interpretation_lines(1, shanten, yuukouda.len(), &interpretations[0]);
+        assert!(
+            rendered
+                .iter()
+                .all(|line| !line.contains("Block-local ukeire total"))
+        );
     }
 
     #[test]
