@@ -1,4 +1,5 @@
 use crate::algo::shanten;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -12,7 +13,36 @@ pub enum Block {
     Isolated(u8),    // 0..8 or 0..6
 }
 
+impl Ord for Block {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for Block {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Block {
+    /// Returns (first_tile, type_rank) for canonical ordering.
+    ///
+    /// Blocks are ordered by first tile index, then by block type:
+    /// complete blocks (Shuntsu, Kotsu) before partial blocks
+    /// (Pair, Ryanmen, Kanchan, Penchan, Isolated).
+    const fn sort_key(&self) -> (u8, u8) {
+        match self {
+            Self::Shuntsu(t) => (*t, 0),
+            Self::Kotsu(t) => (*t, 1),
+            Self::Pair(t) => (*t, 2),
+            Self::Ryanmen(t, _) => (*t, 3),
+            Self::Kanchan(t, _) => (*t, 4),
+            Self::Penchan(t, _) => (*t, 5),
+            Self::Isolated(t) => (*t, 6),
+        }
+    }
+
     pub fn ukeire(&self, is_jihai: bool) -> HashSet<u8> {
         let mut res = HashSet::new();
         match self {
@@ -165,7 +195,7 @@ fn backtrack(
     let first = (0..counts.len()).find(|&idx| counts[idx] > 0);
     if first.is_none() {
         let mut blocks = current_blocks.clone();
-        blocks.sort_by_key(|b| format!("{:?}", b)); // Canonical order
+        blocks.sort(); // Canonical order: by first tile, then block type
         results.insert(Partition { blocks, m, p, t, i });
         return;
     }
