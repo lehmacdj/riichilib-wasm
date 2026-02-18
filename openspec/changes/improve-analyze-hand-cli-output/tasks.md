@@ -19,7 +19,7 @@
 - [ ] 3.1 Add semantic ANSI color styling for interpretation id/shanten emphasis, positive indicators, and neutral structure markers.
 - [ ] 3.2 Implement robust no-color fallback for non-TTY/disabled-color contexts with identical information content.
 - [ ] 3.3 Expand `analyze_hand --help` output with a compact legend for token format (`I#`, `N-shanten`, `yuukouda`, goals, `{n}`).
-- [ ] 3.4 Document color meaning and local-vs-hand-level metric distinction in help legend text.
+- [x] 3.4 Document color meaning and local-vs-hand-level metric distinction in help legend text.
 
 ## 4. Verification And Regression Checks
 

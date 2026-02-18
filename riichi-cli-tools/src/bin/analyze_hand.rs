@@ -15,11 +15,15 @@ Example: analyze_hand 234456m123p789s11z
 Legend:
   Header: I# N-shanten yuukouda=<n> M=a/b P=c/d S=e/f Z=g/h
     I#: interpretation index in optimal decomposition set.
-    N-shanten: hand-level shanten for this interpretation.
-    yuukouda=<n>: count of discard choices preserving best achievable shanten.
+    N-shanten: hand-level shanten for this interpretation/hand state.
+    yuukouda=<n>: hand-level count of discards preserving best achievable shanten.
     M/P/S/Z=a/b: suit goals (mentsu_goal/pair_goal) for man/pin/sou/honors.
   Detail tokens: [block] or (block), optional {n}
-    {n}: block-local ukeire count for that block only.
+    {n}: block-local ukeire count for that block only (not a hand total).
+  Color (TTY default only):
+    emphasis (bold): interpretation id and N-shanten.
+    positive (green): yuukouda and nonzero {n}.
+    neutral (dim/cyan): labels and separators (=, /, braces).
 ";
 
 #[derive(Debug, Clone, Copy)]
@@ -576,6 +580,16 @@ mod tests {
         assert!(HELP_TEXT.contains("yuukouda=<n>"));
         assert!(HELP_TEXT.contains("M=a/b P=c/d S=e/f Z=g/h"));
         assert!(HELP_TEXT.contains("{n}"));
+    }
+
+    #[test]
+    fn help_text_documents_color_and_metric_scope_semantics() {
+        assert!(HELP_TEXT.contains("Color (TTY default only):"));
+        assert!(HELP_TEXT.contains("emphasis (bold)"));
+        assert!(HELP_TEXT.contains("positive (green)"));
+        assert!(HELP_TEXT.contains("neutral (dim/cyan)"));
+        assert!(HELP_TEXT.contains("hand-level"));
+        assert!(HELP_TEXT.contains("block-local"));
     }
 
     #[test]
