@@ -49,25 +49,6 @@ fn main() {
             }
             println!("");
         }
-
-        let bridges = interp.get_all_bridges();
-        if !bridges.is_empty() {
-            println!("  Bridges:");
-            for (suit_idx, b1, b2, tiles) in bridges {
-                print!("    ");
-                print_block(&b1, suit_idx as u8);
-                print!(" <-> ");
-                print_block(&b2, suit_idx as u8);
-                print!(" bridged by [");
-                for (t_idx, t) in tiles.iter().enumerate() {
-                    if t_idx > 0 {
-                        print!(",");
-                    }
-                    print!("{}", *t + 1);
-                }
-                println!("]");
-            }
-        }
     }
 }
 
