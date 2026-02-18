@@ -7,7 +7,7 @@
 
 ## 2. Interpretation Rendering Refactor
 
-- [ ] 2.1 Refactor interpretation rendering to one compact header line plus wrapped block-token detail lines.
+- [x] 2.1 Refactor interpretation rendering to one compact header line plus wrapped block-token detail lines.
 - [ ] 2.2 Implement width-aware wrapping that never splits a single block token across lines.
 - [ ] 2.3 Remove suit section headings from detail lines and rely on suit suffixes in block tokens.
 - [ ] 2.4 Render block annotations as `{n}` only for non-complete/nonzero local ukeire blocks, omitting `{0}` for complete blocks.

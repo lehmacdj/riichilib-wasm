@@ -1,9 +1,11 @@
 use riichi::algo::shanten;
-use riichi::algo::structure::{Block, analyze_hand};
+use riichi::algo::structure::{Block, HandInterpretation, analyze_hand};
 use riichi::hand::hand;
 use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::env;
+
+const DETAIL_WRAP_WIDTH: usize = 100;
+const DETAIL_LINE_INDENT: &str = "  ";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -43,35 +45,8 @@ fn main() {
             "{}",
             format_interpretation_header(i + 1, global_shanten, yuukouda.len(), interp)
         );
-        let total_ukeire = collect_interpretation_ukeire(interp);
-        println!(
-            "  Block-local ukeire total: {} [{}]",
-            total_ukeire.len(),
-            format_tiles(&to_sorted_vec(total_ukeire))
-        );
-        for (s_idx, (mg, pg, partition)) in interp.suits.iter().enumerate() {
-            if partition.blocks.is_empty() {
-                continue;
-            }
-            let suit_name = match s_idx {
-                0 => "Man",
-                1 => "Pin",
-                2 => "Sou",
-                3 => "Jihai",
-                _ => "",
-            };
-            print!("  {} [Goal M={}, P={}] : ", suit_name, mg, pg);
-            for (b_idx, block) in partition.blocks.iter().enumerate() {
-                if b_idx > 0 {
-                    print!(", ");
-                }
-                print_block(block, s_idx as u8);
-                let ukeire = block_ukeire(block, s_idx as u8);
-                if block_annotation_count(block, ukeire.len()).is_some() {
-                    print!(" ukeire=[{}]", format_tiles(&ukeire));
-                }
-            }
-            println!("");
+        for line in format_interpretation_detail_lines(interp) {
+            println!("{}", line);
         }
     }
 }
@@ -170,18 +145,53 @@ fn format_interpretation_header(
     )
 }
 
-fn collect_interpretation_ukeire(
-    interp: &riichi::algo::structure::HandInterpretation,
-) -> HashSet<u8> {
-    let mut all = HashSet::new();
+fn format_interpretation_detail_lines(interp: &HandInterpretation) -> Vec<String> {
+    let mut block_tokens = Vec::new();
     for (suit_idx, (_mg, _pg, partition)) in interp.suits.iter().enumerate() {
         for block in &partition.blocks {
-            for t in block_ukeire(block, suit_idx as u8) {
-                all.insert(t);
-            }
+            block_tokens.push(format_block(block, suit_idx as u8));
         }
     }
-    all
+
+    if block_tokens.is_empty() {
+        return vec![DETAIL_LINE_INDENT.to_string()];
+    }
+
+    wrap_block_tokens(&block_tokens, DETAIL_WRAP_WIDTH)
+        .into_iter()
+        .map(|line| format!("{}{}", DETAIL_LINE_INDENT, line))
+        .collect()
+}
+
+fn wrap_block_tokens(tokens: &[String], max_line_width: usize) -> Vec<String> {
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let available_width = max_line_width.saturating_sub(DETAIL_LINE_INDENT.len());
+    let mut lines = Vec::new();
+    let mut current = String::new();
+
+    for token in tokens {
+        if current.is_empty() {
+            current.push_str(token);
+            continue;
+        }
+
+        if current.len() + 1 + token.len() <= available_width {
+            current.push(' ');
+            current.push_str(token);
+        } else {
+            lines.push(current);
+            current = token.clone();
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines
 }
 
 fn block_ukeire(block: &Block, suit_idx: u8) -> Vec<u8> {
@@ -246,12 +256,6 @@ fn block_progress_ordering_input(block: &Block, suit_idx: u8) -> BlockProgressOr
     }
 }
 
-fn to_sorted_vec(set: HashSet<u8>) -> Vec<u8> {
-    let mut v: Vec<u8> = set.into_iter().collect();
-    v.sort();
-    v
-}
-
 fn format_tiles(tiles: &[u8]) -> String {
     if tiles.is_empty() {
         return "-".to_string();
@@ -276,7 +280,7 @@ fn tile_to_string(tile: u8) -> String {
     format!("{}{}", num, suffix)
 }
 
-fn print_block(block: &Block, suit_idx: u8) {
+fn format_block(block: &Block, suit_idx: u8) -> String {
     let suffix = match suit_idx {
         0 => "m",
         1 => "p",
@@ -285,13 +289,13 @@ fn print_block(block: &Block, suit_idx: u8) {
         _ => "",
     };
     match block {
-        Block::Shuntsu(i) => print!("[{}{}{}{}]", i + 1, i + 2, i + 3, suffix),
-        Block::Kotsu(i) => print!("[{}{}{}{}]", i + 1, i + 1, i + 1, suffix),
-        Block::Pair(i) => print!("[{}{}{}]", i + 1, i + 1, suffix),
-        Block::Ryanmen(a, b) => print!("({}{}{})", a + 1, b + 1, suffix),
-        Block::Kanchan(a, b) => print!("({}{}{})", a + 1, b + 1, suffix),
-        Block::Penchan(a, b) => print!("({}{}{})", a + 1, b + 1, suffix),
-        Block::Isolated(i) => print!("({})", i + 1),
+        Block::Shuntsu(i) => format!("[{}{}{}{}]", i + 1, i + 2, i + 3, suffix),
+        Block::Kotsu(i) => format!("[{}{}{}{}]", i + 1, i + 1, i + 1, suffix),
+        Block::Pair(i) => format!("[{}{}{}]", i + 1, i + 1, suffix),
+        Block::Ryanmen(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
+        Block::Kanchan(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
+        Block::Penchan(a, b) => format!("({}{}{})", a + 1, b + 1, suffix),
+        Block::Isolated(i) => format!("({})", i + 1),
     }
 }
 
@@ -338,6 +342,26 @@ mod tests {
         assert!(header.contains("P=1/0"));
         assert!(header.contains("S=1/0"));
         assert!(header.contains("Z=0/1"));
+    }
+
+    #[test]
+    fn detail_lines_render_as_compact_wrapped_block_tokens() {
+        let tehai = hand("2344556m123p789s1z").unwrap();
+        let len_div3 = tehai.iter().sum::<u8>() / 3;
+        let interpretations = analyze_hand(&tehai, len_div3);
+
+        let detail_lines = format_interpretation_detail_lines(&interpretations[0]);
+
+        assert!(!detail_lines.is_empty());
+        assert!(
+            detail_lines
+                .iter()
+                .all(|line| line.starts_with(DETAIL_LINE_INDENT))
+        );
+        assert!(detail_lines.iter().all(|line| !line.contains("Man")
+            && !line.contains("Pin")
+            && !line.contains("Sou")
+            && !line.contains("Jihai")));
     }
 
     #[test]
