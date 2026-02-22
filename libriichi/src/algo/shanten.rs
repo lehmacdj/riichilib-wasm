@@ -100,6 +100,21 @@ pub fn calc_normal(tiles: &[u8; 34], len_div3: u8) -> i8 {
 }
 
 #[must_use]
+pub fn calc_best_for_goal(tiles: &[u8; 34], mg: u8, pg: u8) -> i8 {
+    let mg = mg as usize;
+    let mut ret = SUHAI_TABLE
+        .get(sum_tiles(&tiles[..9]))
+        .copied()
+        .unwrap_or_default();
+    add_suhai(&mut ret, sum_tiles(&tiles[9..2 * 9]), mg);
+    add_suhai(&mut ret, sum_tiles(&tiles[2 * 9..3 * 9]), mg);
+    add_jihai(&mut ret, sum_tiles(&tiles[3 * 9..]), mg);
+
+    let offset = if pg > 0 { 5 } else { 0 };
+    (ret[offset + mg] as i8) - 1
+}
+
+#[must_use]
 pub fn calc_chitoi(tiles: &[u8; 34]) -> i8 {
     let mut pairs = 0;
     let mut kinds = 0;

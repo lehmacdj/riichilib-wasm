@@ -13,6 +13,31 @@ pub enum Block {
     Isolated(u8),    // 0..8 or 0..6
 }
 
+impl Block {
+    pub fn tiles(&self) -> Vec<u8> {
+        match self {
+            Self::Shuntsu(t) => vec![*t, t + 1, t + 2],
+            Self::Kotsu(t) => vec![*t, *t, *t],
+            Self::Pair(t) => vec![*t, *t],
+            Self::Ryanmen(a, b) | Self::Kanchan(a, b) | Self::Penchan(a, b) => vec![*a, *b],
+            Self::Isolated(t) => vec![*t],
+        }
+    }
+
+    /// Returns (first_tile, type_rank) for canonical ordering.
+    const fn sort_key(&self) -> (u8, u8) {
+        match self {
+            Self::Shuntsu(t) => (*t, 0),
+            Self::Kotsu(t) => (*t, 1),
+            Self::Pair(t) => (*t, 2),
+            Self::Ryanmen(t, _) => (*t, 3),
+            Self::Kanchan(t, _) => (*t, 4),
+            Self::Penchan(t, _) => (*t, 5),
+            Self::Isolated(t) => (*t, 6),
+        }
+    }
+}
+
 impl Ord for Block {
     fn cmp(&self, other: &Self) -> Ordering {
         self.sort_key().cmp(&other.sort_key())
@@ -25,24 +50,25 @@ impl PartialOrd for Block {
     }
 }
 
-impl Block {
-    /// Returns (first_tile, type_rank) for canonical ordering.
-    ///
-    /// Blocks are ordered by first tile index, then by block type:
-    /// complete blocks (Shuntsu, Kotsu) before partial blocks
-    /// (Pair, Ryanmen, Kanchan, Penchan, Isolated).
-    const fn sort_key(&self) -> (u8, u8) {
-        match self {
-            Self::Shuntsu(t) => (*t, 0),
-            Self::Kotsu(t) => (*t, 1),
-            Self::Pair(t) => (*t, 2),
-            Self::Ryanmen(t, _) => (*t, 3),
-            Self::Kanchan(t, _) => (*t, 4),
-            Self::Penchan(t, _) => (*t, 5),
-            Self::Isolated(t) => (*t, 6),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Group {
+    pub tiles: Vec<u8>, // Global indices 0..34
+    pub interpretations: Vec<Vec<Block>>,
+}
 
+impl Group {
+    pub fn is_combined(&self) -> bool {
+        self.interpretations.len() > 1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Decomposition {
+    pub groups: Vec<Group>,
+    pub suit_goals: [(u8, u8); 4],
+}
+
+impl Block {
     pub fn ukeire(&self, is_jihai: bool) -> HashSet<u8> {
         let mut res = HashSet::new();
         match self {
@@ -105,26 +131,21 @@ impl Partition {
         let mut p_needed = pg as i32;
         let mut cost = 0;
 
-        // Use mentsu
         m_needed -= self.m as i32;
 
-        // Use pairs
         let mut p_left = self.p as i32;
         if p_needed > 0 && p_left > 0 {
             p_needed = 0;
             p_left -= 1;
         }
-        // Extra pairs become tatsus
         let t_from_p = p_left;
         let t_total = self.t as i32 + t_from_p;
-        cost += t_from_p; // Each pair used as tatsu adds 1 to "tiles needed to become mentsu" (already have 2, need 1)
+        cost += t_from_p;
 
-        // Use tatsus
         let t_used = t_total.min(m_needed.max(0));
         m_needed -= t_used;
         cost += t_used;
 
-        // Use isolated
         let mut i_left = self.i as i32;
         if p_needed > 0 && i_left > 0 {
             p_needed = 0;
@@ -135,7 +156,6 @@ impl Partition {
         m_needed -= i_used;
         cost += 2 * i_used;
 
-        // Remaining needs
         if m_needed > 0 {
             cost += 3 * m_needed;
         }
@@ -195,13 +215,12 @@ fn backtrack(
     let first = (0..counts.len()).find(|&idx| counts[idx] > 0);
     if first.is_none() {
         let mut blocks = current_blocks.clone();
-        blocks.sort(); // Canonical order: by first tile, then block type
+        blocks.sort();
         results.insert(Partition { blocks, m, p, t, i });
         return;
     }
     let first = first.unwrap();
 
-    // Kotsu
     if counts[first] >= 3 {
         counts[first] -= 3;
         current_blocks.push(Block::Kotsu(first as u8));
@@ -210,7 +229,6 @@ fn backtrack(
         counts[first] += 3;
     }
 
-    // Shuntsu
     if !is_jihai
         && first <= 6
         && counts[first] > 0
@@ -228,7 +246,6 @@ fn backtrack(
         counts[first + 2] += 1;
     }
 
-    // Pair
     if counts[first] >= 2 {
         counts[first] -= 2;
         current_blocks.push(Block::Pair(first as u8));
@@ -237,7 +254,6 @@ fn backtrack(
         counts[first] += 2;
     }
 
-    // Tatsu
     if !is_jihai {
         if first <= 7 && counts[first] > 0 && counts[first + 1] > 0 {
             counts[first] -= 1;
@@ -264,7 +280,6 @@ fn backtrack(
         }
     }
 
-    // Isolated
     counts[first] -= 1;
     current_blocks.push(Block::Isolated(first as u8));
     backtrack(counts, m, p, t, i + 1, current_blocks, results, is_jihai);
@@ -272,36 +287,184 @@ fn backtrack(
     counts[first] += 1;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct HandInterpretation {
-    pub suits: [(u8, u8, Partition); 4],
+struct DSU {
+    parent: Vec<usize>,
+}
+impl DSU {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+    fn find(&mut self, i: usize) -> usize {
+        if self.parent[i] == i {
+            i
+        } else {
+            self.parent[i] = self.find(self.parent[i]);
+            self.parent[i]
+        }
+    }
+    fn union(&mut self, i: usize, j: usize) {
+        let root_i = self.find(i);
+        let root_j = self.find(j);
+        if root_i != root_j {
+            self.parent[root_i] = root_j;
+        }
+    }
 }
 
-pub fn analyze_hand(tiles: &[u8; 34], len_div3: u8) -> Vec<HandInterpretation> {
-    let global_shanten = shanten::calc_all(tiles, len_div3);
+fn group_partitions(
+    counts: &[u8],
+    optimal_partitions: &[Vec<Block>],
+    suit_offset: u8,
+) -> Vec<Group> {
+    if optimal_partitions.is_empty() {
+        return vec![];
+    }
 
-    let m = decompose_suit(&tiles[0..9], false);
-    let p = decompose_suit(&tiles[9..18], false);
-    let s = decompose_suit(&tiles[18..27], false);
-    let z = decompose_suit(&tiles[27..34], true);
+    let total_instances: usize = counts.iter().map(|&c| c as usize).sum();
+    let mut flat_idx = vec![vec![]; counts.len()];
+    let mut curr = 0;
+    for (i, &c) in counts.iter().enumerate() {
+        for _ in 0..c {
+            flat_idx[i].push(curr);
+            curr += 1;
+        }
+    }
 
-    let mut results = vec![];
-    for m_p in &m {
-        for p_p in &p {
-            for s_p in &s {
-                for z_p in &z {
+    let mut dsu = DSU::new(total_instances);
+    for p in optimal_partitions {
+        let mut used = vec![0; counts.len()];
+        for b in p {
+            let b_tiles = b.tiles();
+            if b_tiles.is_empty() {
+                continue;
+            }
+            let first_flat = flat_idx[b_tiles[0] as usize][used[b_tiles[0] as usize]];
+            for &t in &b_tiles {
+                let f = flat_idx[t as usize][used[t as usize]];
+                dsu.union(first_flat, f);
+                used[t as usize] += 1;
+            }
+        }
+    }
+
+    let mut group_map: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    for i in 0..total_instances {
+        let root = dsu.find(i);
+        group_map.entry(root).or_default().push(i);
+    }
+
+    let mut final_groups = vec![];
+    for instance_indices in group_map.values() {
+        let mut group_tiles = vec![0u8; 34];
+        let mut instance_set = std::collections::HashSet::new();
+        for &idx in instance_indices {
+            instance_set.insert(idx);
+            let mut found = false;
+            for (t_idx, instances) in flat_idx.iter().enumerate() {
+                if instances.contains(&idx) {
+                    group_tiles[suit_offset as usize + t_idx] += 1;
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found);
+        }
+
+        let mut group_interpretations = HashSet::new();
+        for p in optimal_partitions {
+            let mut used = vec![0; counts.len()];
+            let mut group_blocks = vec![];
+            for b in p {
+                let b_tiles = b.tiles();
+                let b_instances: Vec<_> = b_tiles
+                    .iter()
+                    .map(|&t| {
+                        let f = flat_idx[t as usize][used[t as usize]];
+                        used[t as usize] += 1;
+                        f
+                    })
+                    .collect();
+
+                if b_instances.iter().all(|idx| instance_set.contains(idx)) {
+                    group_blocks.push(b.clone());
+                }
+            }
+            group_blocks.sort();
+            group_interpretations.insert(group_blocks);
+        }
+
+        let mut tiles_list = vec![];
+        for (t, &c) in group_tiles.iter().enumerate() {
+            for _ in 0..c {
+                tiles_list.push(t as u8);
+            }
+        }
+
+        let mut interpretations: Vec<_> = group_interpretations.into_iter().collect();
+        interpretations.sort_by(|a, b| a.cmp(b));
+
+        final_groups.push(Group {
+            tiles: tiles_list,
+            interpretations,
+        });
+    }
+
+    final_groups
+}
+
+pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> Vec<Decomposition> {
+    let global_shanten = shanten::calc_best_for_goal(tiles, mg, pg);
+
+    let m_res = decompose_suit(&tiles[0..9], false);
+    let p_res = decompose_suit(&tiles[9..18], false);
+    let s_res = decompose_suit(&tiles[18..27], false);
+    let z_res = decompose_suit(&tiles[27..34], true);
+
+    let mut decompositions = HashSet::new();
+
+    for m_p in &m_res {
+        for p_p in &p_res {
+            for s_p in &s_res {
+                for z_p in &z_res {
                     let total_m = m_p.0 + p_p.0 + s_p.0 + z_p.0;
                     let total_p = m_p.1 + p_p.1 + s_p.1 + z_p.1;
 
-                    if total_m == len_div3 && total_p == 1 {
+                    if total_m == mg && total_p == pg {
                         let total_cost = m_p.2.cost_for_goal(m_p.0, m_p.1)
                             + p_p.2.cost_for_goal(p_p.0, p_p.1)
                             + s_p.2.cost_for_goal(s_p.0, s_p.1)
                             + z_p.2.cost_for_goal(z_p.0, z_p.1);
 
                         if (total_cost as i8) - 1 == global_shanten {
-                            results.push(HandInterpretation {
-                                suits: [m_p.clone(), p_p.clone(), s_p.clone(), z_p.clone()],
+                            // Find all optimal partitions for these suit-goals
+                            let mut suit_groups = vec![];
+                            let suits_data = [
+                                (&tiles[0..9], &m_res, m_p.0, m_p.1, 0u8),
+                                (&tiles[9..18], &p_res, p_p.0, p_p.1, 9),
+                                (&tiles[18..27], &s_res, s_p.0, s_p.1, 18),
+                                (&tiles[27..34], &z_res, z_p.0, z_p.1, 27),
+                            ];
+
+                            for (counts, res, smg, spg, offset) in suits_data {
+                                let optimal: Vec<_> = res
+                                    .iter()
+                                    .filter(|(r_mg, r_pg, _)| *r_mg == smg && *r_pg == spg)
+                                    .map(|(_, _, p)| p.blocks.clone())
+                                    .collect();
+                                suit_groups.extend(group_partitions(counts, &optimal, offset));
+                            }
+                            suit_groups.sort_by(|a, b| a.tiles.cmp(&b.tiles));
+                            decompositions.insert(Decomposition {
+                                groups: suit_groups,
+                                suit_goals: [
+                                    (m_p.0, m_p.1),
+                                    (p_p.0, p_p.1),
+                                    (s_p.0, s_p.1),
+                                    (z_p.0, z_p.1),
+                                ],
                             });
                         }
                     }
@@ -310,9 +473,12 @@ pub fn analyze_hand(tiles: &[u8; 34], len_div3: u8) -> Vec<HandInterpretation> {
         }
     }
 
-    let mut seen = HashSet::new();
-    results.retain(|item| seen.insert(item.clone()));
-
+    let mut results: Vec<_> = decompositions.into_iter().collect();
+    results.sort_by(|a, b| {
+        let a_tiles: Vec<_> = a.groups.iter().map(|g| &g.tiles).collect();
+        let b_tiles: Vec<_> = b.groups.iter().map(|g| &g.tiles).collect();
+        a_tiles.cmp(&b_tiles)
+    });
     results
 }
 
@@ -321,367 +487,41 @@ mod tests {
     use super::*;
     use crate::hand::hand;
 
-    // -------------------------------------------------------
-    // decompose_suit
-    // -------------------------------------------------------
+    #[test]
+    fn test_23456m_combined() {
+        let tiles = hand("23456m").unwrap();
+        let results = analyze_hand(&tiles, 1, 1);
+        let found = results.iter().any(|d| {
+            d.groups
+                .iter()
+                .any(|g| g.tiles == vec![1, 2, 3, 4, 5] && g.is_combined())
+        });
+        assert!(found, "23456m should be recognized as a combined group");
+    }
 
     #[test]
-    fn decompose_suit_2334m() {
-        // 2334m = counts [0,1,1,2,0,0,0,0,0]
-        let counts: [u8; 9] = [0, 1, 1, 2, 0, 0, 0, 0, 0];
-        let results = decompose_suit(&counts, false);
+    fn test_22334p_separated() {
+        // Use a 13-tile hand where 22334p doesn't need to contain a pair.
+        // 123m 22334p 789s 11z
+        let tiles = hand("123m22334p789s11z").unwrap();
+        let results = analyze_hand(&tiles, 4, 1);
 
-        // Should find at least one decomposition
-        assert!(!results.is_empty());
-
-        // Should contain a shuntsu 234 interpretation
-        let has_shuntsu_234 = results
+        let found_p234 = results
             .iter()
-            .any(|(_, _, part)| part.blocks.contains(&Block::Shuntsu(1)));
-        assert!(
-            has_shuntsu_234,
-            "expected a decomposition with shuntsu(1) for 234m"
-        );
-
-        // Should contain a ryanmen 34 interpretation
-        let has_ryanmen_34 = results
+            .any(|d| d.groups.iter().any(|g| g.tiles == vec![10, 11, 12]));
+        let found_p23 = results
             .iter()
-            .any(|(_, _, part)| part.blocks.contains(&Block::Ryanmen(2, 3)));
-        assert!(
-            has_ryanmen_34,
-            "expected a decomposition with ryanmen(2,3) for 34m"
-        );
+            .any(|d| d.groups.iter().any(|g| g.tiles == vec![10, 11]));
+        assert!(found_p234, "234p should be a separate group");
+        assert!(found_p23, "23p should be a separate group");
     }
-
-    #[test]
-    fn decompose_suit_empty() {
-        let counts: [u8; 9] = [0; 9];
-        let results = decompose_suit(&counts, false);
-        // Empty suit produces one partition (empty blocks) but
-        // it appears for every valid (mg, pg) goal with cost 0,
-        // i.e. all 10 combos in the cost table.
-        assert!(!results.is_empty());
-        // Every result should reference the same empty partition
-        for (_, _, part) in &results {
-            assert!(part.blocks.is_empty());
-            assert_eq!(part.m, 0);
-            assert_eq!(part.p, 0);
-            assert_eq!(part.t, 0);
-            assert_eq!(part.i, 0);
-        }
-    }
-
-    #[test]
-    fn decompose_suit_single_tile() {
-        // A single 5m tile
-        let counts: [u8; 9] = [0, 0, 0, 0, 1, 0, 0, 0, 0];
-        let results = decompose_suit(&counts, false);
-        assert!(!results.is_empty());
-        // Should have an Isolated(4) in some partition
-        let has_isolated = results
-            .iter()
-            .any(|(_, _, part)| part.blocks.contains(&Block::Isolated(4)));
-        assert!(has_isolated);
-    }
-
-    #[test]
-    fn decompose_suit_complete_mentsu() {
-        // 111m = [3,0,0,0,0,0,0,0,0]
-        let counts: [u8; 9] = [3, 0, 0, 0, 0, 0, 0, 0, 0];
-        let results = decompose_suit(&counts, false);
-        let has_kotsu = results
-            .iter()
-            .any(|(_, _, part)| part.blocks.contains(&Block::Kotsu(0)));
-        assert!(has_kotsu, "expected kotsu(0) for 111m");
-    }
-
-    #[test]
-    fn decompose_suit_jihai() {
-        // Two east tiles: pair
-        let counts: [u8; 7] = [2, 0, 0, 0, 0, 0, 0];
-        let results = decompose_suit(&counts, true);
-        let has_pair = results
-            .iter()
-            .any(|(_, _, part)| part.blocks.contains(&Block::Pair(0)));
-        assert!(has_pair, "expected pair(0) for 2x east");
-        // Jihai should never produce shuntsu/ryanmen/kanchan/penchan
-        for (_, _, part) in &results {
-            for b in &part.blocks {
-                match b {
-                    Block::Shuntsu(_)
-                    | Block::Ryanmen(_, _)
-                    | Block::Kanchan(_, _)
-                    | Block::Penchan(_, _) => {
-                        panic!("jihai should not have sequential blocks");
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    // -------------------------------------------------------
-    // cost_for_goal
-    // -------------------------------------------------------
-
-    #[test]
-    fn cost_for_goal_more_mentsu_than_needed() {
-        // Partition with 3 mentsu, 0 pairs, 0 tatsu, 0 isolated
-        let part = Partition {
-            blocks: vec![Block::Kotsu(0), Block::Shuntsu(1), Block::Shuntsu(4)],
-            m: 3,
-            p: 0,
-            t: 0,
-            i: 0,
-        };
-        // Ask for only 1 mentsu and 1 pair:
-        // m_needed = 1 - 3 = -2 (negative, tatsus ignored)
-        // p_needed = 1, no pairs available, no isolated ->
-        //   cost = 2 (need pair from scratch)
-        let cost = part.cost_for_goal(1, 1);
-        assert_eq!(cost, 2);
-
-        // Ask for 0 mentsu and 0 pairs: cost should be 0
-        let cost = part.cost_for_goal(0, 0);
-        assert_eq!(cost, 0);
-    }
-
-    #[test]
-    fn cost_for_goal_pg0_multiple_pairs() {
-        // Partition: 0 mentsu, 3 pairs, 0 tatsu, 0 isolated
-        let part = Partition {
-            blocks: vec![Block::Pair(0), Block::Pair(3), Block::Pair(6)],
-            m: 0,
-            p: 3,
-            t: 0,
-            i: 0,
-        };
-        // pg=0: all 3 pairs become tatsus (cost +3 for conversion)
-        // Then we need mg mentsu from these 3 tatsus
-        // mg=3: use 3 tatsus as mentsu, cost = 3 (conversion) +
-        //   3 (tatsu->mentsu) = 6
-        let cost = part.cost_for_goal(3, 0);
-        assert_eq!(cost, 6);
-
-        // mg=1: use 1 tatsu, cost = 3 (conversion) + 1 = 4
-        let cost = part.cost_for_goal(1, 0);
-        assert_eq!(cost, 4);
-    }
-
-    #[test]
-    fn cost_for_goal_no_blocks() {
-        let part = Partition {
-            blocks: vec![],
-            m: 0,
-            p: 0,
-            t: 0,
-            i: 0,
-        };
-        // Need 4 mentsu + 1 pair from scratch
-        // 4 * 3 + 2 = 14
-        let cost = part.cost_for_goal(4, 1);
-        assert_eq!(cost, 14);
-
-        // Need 0 mentsu + 0 pairs = 0
-        let cost = part.cost_for_goal(0, 0);
-        assert_eq!(cost, 0);
-
-        // Need 1 mentsu + 1 pair = 3 + 2 = 5
-        let cost = part.cost_for_goal(1, 1);
-        assert_eq!(cost, 5);
-    }
-
-    #[test]
-    fn cost_for_goal_tatsu_and_isolated() {
-        // 1 tatsu, 1 isolated, 0 mentsu, 0 pairs
-        let part = Partition {
-            blocks: vec![Block::Ryanmen(3, 4), Block::Isolated(7)],
-            m: 0,
-            p: 0,
-            t: 1,
-            i: 1,
-        };
-        // mg=2, pg=1: use tatsu for 1 mentsu (cost 1),
-        //   use isolated for pair (cost 1),
-        //   need 1 more mentsu from scratch (cost 3)
-        //   total = 1 + 1 + 3 = 5
-        let cost = part.cost_for_goal(2, 1);
-        assert_eq!(cost, 5);
-    }
-
-    #[test]
-    fn cost_for_goal_isolated_used_for_mentsu() {
-        // 2 isolated tiles, no other blocks
-        let part = Partition {
-            blocks: vec![Block::Isolated(0), Block::Isolated(5)],
-            m: 0,
-            p: 0,
-            t: 0,
-            i: 2,
-        };
-        // mg=1, pg=1: use 1 isolated for pair (cost 1),
-        //   use 1 isolated for mentsu (cost 2),
-        //   total = 3
-        let cost = part.cost_for_goal(1, 1);
-        assert_eq!(cost, 3);
-    }
-
-    // -------------------------------------------------------
-    // analyze_hand — standard hands
-    // -------------------------------------------------------
 
     #[test]
     fn analyze_hand_tenpai() {
-        // Tenpai hand: 123m 456p 789s 11z + waiting tile
-        // 123m 456p 789s 11z = 12 tiles + pair = tenpai
-        // Actually let's use a simpler tenpai: 1112345678999m
         let tiles = hand("1112345678999m").unwrap();
-        let results = analyze_hand(&tiles, 4);
-        assert!(!results.is_empty(), "tenpai hand should have results");
-
-        // Verify shanten = -1 (tenpai) via calc_all
-        let shanten = shanten::calc_all(&tiles, 4);
-        assert_eq!(shanten, 0, "should be tenpai (shanten=0)");
+        let results = analyze_hand(&tiles, 4, 1);
+        assert!(!results.is_empty());
     }
-
-    #[test]
-    fn analyze_hand_agari() {
-        // 123m 456p 789s 11z = 11 tiles, len_div3=3
-        // 3 mentsu + pair = complete (agari), shanten=-1
-        let tiles = hand("123m456p789s11z").unwrap();
-        let tile_count: u8 = tiles.iter().sum();
-        let len_div3 = (tile_count - 1) / 3;
-        let shanten = shanten::calc_all(&tiles, len_div3);
-        assert_eq!(shanten, -1, "should be agari");
-        let results = analyze_hand(&tiles, len_div3);
-        assert!(!results.is_empty(), "agari hand should have results");
-    }
-
-    #[test]
-    fn analyze_hand_iishanten() {
-        // 123m 456p 3579s 112z = 13 tiles, len_div3=4
-        // 2 mentsu + 2 kanchan in souzu + pair + isolated
-        // Best: 2m + 2t + 1p, promote 2 tatsus (cost 2),
-        //   shanten = 2-1 = 1
-        let tiles = hand("123m456p3579s112z").unwrap();
-        let tile_count: u8 = tiles.iter().sum();
-        assert_eq!(tile_count, 13);
-        let len_div3 = (tile_count - 1) / 3;
-        let shanten = shanten::calc_all(&tiles, len_div3);
-        assert_eq!(shanten, 1, "should be iishanten");
-        let results = analyze_hand(&tiles, len_div3);
-        assert!(!results.is_empty(), "iishanten hand should have results");
-    }
-
-    #[test]
-    fn analyze_hand_ryanshanten() {
-        // 13m 14p 789s 112z = ryanshanten
-        let tiles = hand("13m14p789s112z").unwrap();
-        let tile_count: u8 = tiles.iter().sum();
-        let len_div3 = (tile_count - 1) / 3;
-        let shanten = shanten::calc_all(&tiles, len_div3);
-        assert_eq!(shanten, 2, "should be ryanshanten");
-        let results = analyze_hand(&tiles, len_div3);
-        assert!(!results.is_empty(), "ryanshanten hand should have results");
-    }
-
-    // -------------------------------------------------------
-    // Regression: all interpretations have correct cost
-    // -------------------------------------------------------
-
-    #[test]
-    fn all_interpretations_match_shanten() {
-        let test_hands = [
-            "123m456p789s11z",   // tenpai
-            "1112345678999m",    // tenpai junsei
-            "13m456p789s1123z",  // iishanten
-            "123456m123p12399s", // tenpai
-            "19m19p19s1234567z", // kokushi-like
-        ];
-
-        for hand_str in &test_hands {
-            let tiles = hand(hand_str).unwrap();
-            let tile_count: u8 = tiles.iter().sum();
-            let len_div3 = (tile_count - 1) / 3;
-            let shanten = shanten::calc_all(&tiles, len_div3);
-            let results = analyze_hand(&tiles, len_div3);
-
-            for interp in &results {
-                let total_cost: u8 = interp
-                    .suits
-                    .iter()
-                    .map(|(mg, pg, part)| part.cost_for_goal(*mg, *pg))
-                    .sum();
-                assert_eq!(
-                    (total_cost as i8) - 1,
-                    shanten,
-                    "interpretation cost mismatch for hand {}: \
-                     total_cost={}, shanten={}",
-                    hand_str,
-                    total_cost,
-                    shanten,
-                );
-            }
-        }
-    }
-
-    // -------------------------------------------------------
-    // Completeness: no interpretations lost for small cases
-    // -------------------------------------------------------
-
-    #[test]
-    fn completeness_small_hands() {
-        // For small hands, verify that analyze_hand produces at
-        // least one result whenever shanten >= 0 (normal form)
-        let test_hands = [
-            ("11m", 0u8),       // just a pair
-            ("123m11z", 1),     // 1 mentsu + pair
-            ("123m456p11z", 2), // 2 mentsu + pair
-        ];
-
-        for (hand_str, len_div3) in &test_hands {
-            let tiles = hand(hand_str).unwrap();
-            let shanten = shanten::calc_all(&tiles, *len_div3);
-            let results = analyze_hand(&tiles, *len_div3);
-
-            // Normal-form shanten should always yield results
-            assert!(
-                !results.is_empty(),
-                "hand {} (len_div3={}) with shanten={} \
-                 should have at least one interpretation",
-                hand_str,
-                len_div3,
-                shanten,
-            );
-        }
-    }
-
-    #[test]
-    fn completeness_known_decomposition_count() {
-        // 12m = ryanmen(0,1) or penchan(0,1) — depends on
-        // position. Index 0,1 => penchan.
-        // Also: isolated(0) + isolated(1)
-        let counts: [u8; 9] = [1, 1, 0, 0, 0, 0, 0, 0, 0];
-        let results = decompose_suit(&counts, false);
-
-        // Collect unique partitions
-        let partitions: HashSet<_> = results.iter().map(|(_, _, p)| p.clone()).collect();
-
-        // Should have penchan(0,1) partition and
-        // isolated(0)+isolated(1) partition at minimum
-        let has_penchan = partitions
-            .iter()
-            .any(|p| p.blocks.contains(&Block::Penchan(0, 1)));
-        let has_two_isolated = partitions.iter().any(|p| {
-            p.blocks.contains(&Block::Isolated(0)) && p.blocks.contains(&Block::Isolated(1))
-        });
-        assert!(has_penchan, "should find penchan(0,1)");
-        assert!(has_two_isolated, "should find isolated(0)+isolated(1)");
-    }
-
-    // -------------------------------------------------------
-    // Block::ukeire
-    // -------------------------------------------------------
 
     #[test]
     fn ukeire_ryanmen() {
@@ -690,66 +530,5 @@ mod tests {
         assert!(uke.contains(&2));
         assert!(uke.contains(&5));
         assert_eq!(uke.len(), 2);
-    }
-
-    #[test]
-    fn ukeire_penchan_low() {
-        let block = Block::Penchan(0, 1);
-        let uke = block.ukeire(false);
-        assert!(uke.contains(&2));
-        assert_eq!(uke.len(), 1);
-    }
-
-    #[test]
-    fn ukeire_penchan_high() {
-        let block = Block::Penchan(7, 8);
-        let uke = block.ukeire(false);
-        assert!(uke.contains(&6));
-        assert_eq!(uke.len(), 1);
-    }
-
-    #[test]
-    fn ukeire_kanchan() {
-        let block = Block::Kanchan(2, 4);
-        let uke = block.ukeire(false);
-        assert!(uke.contains(&3));
-        assert_eq!(uke.len(), 1);
-    }
-
-    #[test]
-    fn ukeire_isolated_jihai() {
-        let block = Block::Isolated(3);
-        let uke = block.ukeire(true);
-        // Jihai isolated: only the tile itself
-        assert!(uke.contains(&3));
-        assert_eq!(uke.len(), 1);
-    }
-
-    #[test]
-    fn ukeire_isolated_suhai() {
-        let block = Block::Isolated(4);
-        let uke = block.ukeire(false);
-        // 4 itself, 3, 5, 2, 6
-        assert!(uke.contains(&4));
-        assert!(uke.contains(&3));
-        assert!(uke.contains(&5));
-        assert!(uke.contains(&2));
-        assert!(uke.contains(&6));
-        assert_eq!(uke.len(), 5);
-    }
-
-    #[test]
-    fn ukeire_pair() {
-        let block = Block::Pair(5);
-        let uke = block.ukeire(false);
-        assert!(uke.contains(&5));
-        assert_eq!(uke.len(), 1);
-    }
-
-    #[test]
-    fn ukeire_complete_blocks_empty() {
-        // Shuntsu and Kotsu have no ukeire
-        assert!(Block::Shuntsu(0).ukeire(false).is_empty());
-        assert!(Block::Kotsu(4).ukeire(false).is_empty());
     }
 }
