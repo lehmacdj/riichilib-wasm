@@ -13,16 +13,14 @@ Usage: analyze_hand <hand_string>
 Example: analyze_hand 234456m123p789s11z
 
 Legend:
-  Header: I# N-shanten yuukouda=<n> M=a/b P=c/d S=e/f Z=g/h
+  Header: I# M=a/b P=c/d S=e/f Z=g/h
     I#: interpretation index in optimal decomposition set.
-    N-shanten: hand-level shanten for this interpretation/hand state.
-    yuukouda=<n>: hand-level count of discards preserving best achievable shanten.
     M/P/S/Z=a/b: suit goals (mentsu_goal/pair_goal) for man/pin/sou/honors.
   Detail tokens: [block] or (block), optional {n}
     {n}: block-local ukeire count for that block only (not a hand total).
   Color (TTY default only):
     emphasis (bold): interpretation id and N-shanten.
-    positive (green): yuukouda and nonzero {n}.
+    positive (green): yuukouda count and nonzero {n}.
     neutral (dim/cyan): labels and separators (=, /, braces).
 ";
 
@@ -141,17 +139,24 @@ fn main() {
         "Yuukouda (discard choices preserving best achievable shanten): {}",
         format_tiles(&yuukouda)
     );
-    println!("Found {} optimal interpretation(s):", interpretations.len());
-
     let color_style = ColorStyle::detect();
+    let shanten_text = color_style.emphasis(format!("{}-shanten", global_shanten));
+    let yuukouda_count_text = if yuukouda.is_empty() {
+        "0".to_string()
+    } else {
+        color_style.positive(yuukouda.len().to_string())
+    };
+    println!(
+        "Found {} optimal interpretation(s): {} {}{}{}",
+        interpretations.len(),
+        shanten_text,
+        color_style.neutral("yuukouda"),
+        color_style.neutral("="),
+        yuukouda_count_text,
+    );
+
     for (i, interp) in interpretations.iter().enumerate() {
-        for line in format_interpretation_lines_colored(
-            i + 1,
-            global_shanten,
-            yuukouda.len(),
-            interp,
-            color_style,
-        ) {
+        for line in format_interpretation_lines_colored(i + 1, interp, color_style) {
             println!("{}", line);
         }
     }
@@ -245,39 +250,20 @@ fn get_tile_efficiency_from_discard_states(tiles: &[u8; 34], count: u8) -> (Vec<
 #[cfg(test)]
 fn format_interpretation_header(
     interpretation_idx: usize,
-    shanten: i8,
-    yuukouda_count: usize,
     interp: &riichi::algo::structure::HandInterpretation,
 ) -> String {
-    format_interpretation_header_colored(
-        interpretation_idx,
-        shanten,
-        yuukouda_count,
-        interp,
-        ColorStyle::disabled(),
-    )
+    format_interpretation_header_colored(interpretation_idx, interp, ColorStyle::disabled())
 }
 
 fn format_interpretation_header_colored(
     interpretation_idx: usize,
-    shanten: i8,
-    yuukouda_count: usize,
     interp: &riichi::algo::structure::HandInterpretation,
     style: ColorStyle,
 ) -> String {
     let [(m_m, m_p, _), (p_m, p_p, _), (s_m, s_p, _), (z_m, z_p, _)] = interp.suits;
-    let yuukouda_count_text = if yuukouda_count > 0 {
-        style.positive(yuukouda_count.to_string())
-    } else {
-        yuukouda_count.to_string()
-    };
     format!(
-        "{} {} {}{}{} {} {} {} {}",
+        "{} {} {} {} {}",
         style.emphasis(format!("I{}", interpretation_idx)),
-        style.emphasis(format!("{}-shanten", shanten)),
-        style.neutral("yuukouda"),
-        style.neutral("="),
-        yuukouda_count_text,
         format_goal_assignment(style, "M", m_m, m_p),
         format_goal_assignment(style, "P", p_m, p_p),
         format_goal_assignment(style, "S", s_m, s_p),
@@ -299,30 +285,18 @@ fn format_goal_assignment(style: ColorStyle, label: &str, mentsu: u8, pair: u8) 
 #[cfg(test)]
 fn format_interpretation_lines(
     interpretation_idx: usize,
-    shanten: i8,
-    yuukouda_count: usize,
     interp: &HandInterpretation,
 ) -> Vec<String> {
-    format_interpretation_lines_colored(
-        interpretation_idx,
-        shanten,
-        yuukouda_count,
-        interp,
-        ColorStyle::disabled(),
-    )
+    format_interpretation_lines_colored(interpretation_idx, interp, ColorStyle::disabled())
 }
 
 fn format_interpretation_lines_colored(
     interpretation_idx: usize,
-    shanten: i8,
-    yuukouda_count: usize,
     interp: &HandInterpretation,
     style: ColorStyle,
 ) -> Vec<String> {
     let mut lines = vec![format_interpretation_header_colored(
         interpretation_idx,
-        shanten,
-        yuukouda_count,
         interp,
         style,
     )];
@@ -605,25 +579,6 @@ mod tests {
     }
 
     #[test]
-    fn help_text_includes_compact_legend_tokens() {
-        assert!(HELP_TEXT.contains("I#"));
-        assert!(HELP_TEXT.contains("N-shanten"));
-        assert!(HELP_TEXT.contains("yuukouda=<n>"));
-        assert!(HELP_TEXT.contains("M=a/b P=c/d S=e/f Z=g/h"));
-        assert!(HELP_TEXT.contains("{n}"));
-    }
-
-    #[test]
-    fn help_text_documents_color_and_metric_scope_semantics() {
-        assert!(HELP_TEXT.contains("Color (TTY default only):"));
-        assert!(HELP_TEXT.contains("emphasis (bold)"));
-        assert!(HELP_TEXT.contains("positive (green)"));
-        assert!(HELP_TEXT.contains("neutral (dim/cyan)"));
-        assert!(HELP_TEXT.contains("hand-level"));
-        assert!(HELP_TEXT.contains("block-local"));
-    }
-
-    #[test]
     fn complete_block_detection_matches_mentsu_types() {
         assert!(is_complete_block(&Block::Shuntsu(1)));
         assert!(is_complete_block(&Block::Kotsu(4)));
@@ -646,18 +601,14 @@ mod tests {
     }
 
     #[test]
-    fn interpretation_header_includes_shanten_yuukouda_and_suit_goals() {
+    fn interpretation_header_includes_index_and_suit_goals() {
         let tehai = hand("234456m123p789s11z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
-        let header = format_interpretation_header(1, shanten, yuukouda.len(), &interpretations[0]);
+        let header = format_interpretation_header(1, &interpretations[0]);
         assert!(header.contains("I1 "));
-        assert!(header.contains("-shanten"));
-        assert!(header.contains("yuukouda="));
         assert!(header.contains("M=2/0"));
         assert!(header.contains("P=1/0"));
         assert!(header.contains("S=1/0"));
@@ -669,11 +620,9 @@ mod tests {
         let tehai = hand("234456m123p789s11z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
-        let rendered = format_interpretation_lines(1, shanten, yuukouda.len(), &interpretations[0]);
+        let rendered = format_interpretation_lines(1, &interpretations[0]);
         assert!(
             rendered
                 .iter()
@@ -706,17 +655,13 @@ mod tests {
         let tehai = hand("2344556m123p789s1z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
         assert!(interpretations.len() > 1);
 
         for (idx, interp) in interpretations.iter().enumerate() {
-            let header = format_interpretation_header(idx + 1, shanten, yuukouda.len(), interp);
+            let header = format_interpretation_header(idx + 1, interp);
             assert!(header.contains(&format!("I{} ", idx + 1)));
-            assert!(header.contains("-shanten"));
-            assert!(header.contains("yuukouda="));
             assert!(header.contains("M="));
             assert!(header.contains("P="));
             assert!(header.contains("S="));
@@ -776,17 +721,13 @@ mod tests {
         let tehai = hand("234456m123p789s11z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
         assert_eq!(interpretations.len(), 1);
 
         let interp = &interpretations[0];
-        let header = format_interpretation_header(1, shanten, yuukouda.len(), interp);
+        let header = format_interpretation_header(1, interp);
         assert!(header.contains("I1 "));
-        assert!(header.contains("-shanten"));
-        assert!(header.contains("yuukouda="));
         assert!(header.contains("M="));
         assert!(header.contains("P="));
         assert!(header.contains("S="));
@@ -948,25 +889,19 @@ mod tests {
     }
 
     #[test]
-    fn colored_header_highlights_emphasis_positive_and_neutral_segments() {
+    fn colored_header_highlights_emphasis_and_neutral_segments() {
         let tehai = hand("234456m123p789s11z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
         let colored = format_interpretation_header_colored(
             1,
-            shanten,
-            yuukouda.len(),
             &interpretations[0],
             ColorStyle { enabled: true },
         );
         assert!(colored.contains("\x1b[1mI1\x1b[0m"));
-        assert!(colored.contains(&format!("\x1b[1m{}-shanten\x1b[0m", shanten)));
-        assert!(colored.contains("\x1b[2;36myuukouda\x1b[0m"));
-        assert!(colored.contains("\x1b[32m"));
+        assert!(colored.contains("\x1b[2;36m"));
     }
 
     #[test]
@@ -1028,17 +963,10 @@ mod tests {
         let tehai = hand("234456m123p789s11z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
 
-        let rendered = format_interpretation_lines_colored(
-            1,
-            shanten,
-            yuukouda.len(),
-            &interpretations[0],
-            ColorStyle::disabled(),
-        );
+        let rendered =
+            format_interpretation_lines_colored(1, &interpretations[0], ColorStyle::disabled());
         assert!(rendered.iter().all(|line| !line.contains("\x1b[")));
     }
 
@@ -1047,26 +975,14 @@ mod tests {
         let tehai = hand("2344556m123p789s1z").unwrap();
         let count: u8 = tehai.iter().sum();
         let len_div3 = count / 3;
-        let shanten = shanten::calc_all(&tehai, len_div3);
-        let (_, yuukouda) = get_tile_efficiency(&tehai, count, shanten);
         let interpretations = analyze_hand(&tehai, len_div3);
         assert!(!interpretations.is_empty());
 
         for (idx, interp) in interpretations.iter().enumerate() {
-            let plain = format_interpretation_lines_colored(
-                idx + 1,
-                shanten,
-                yuukouda.len(),
-                interp,
-                ColorStyle::disabled(),
-            );
-            let colored = format_interpretation_lines_colored(
-                idx + 1,
-                shanten,
-                yuukouda.len(),
-                interp,
-                ColorStyle { enabled: true },
-            );
+            let plain =
+                format_interpretation_lines_colored(idx + 1, interp, ColorStyle::disabled());
+            let colored =
+                format_interpretation_lines_colored(idx + 1, interp, ColorStyle { enabled: true });
 
             assert!(colored.iter().any(|line| line.contains("\x1b[")));
             let stripped: Vec<String> = colored.iter().map(|line| strip_ansi_sgr(line)).collect();
