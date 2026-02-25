@@ -1,15 +1,15 @@
 ## ADDED Requirements
 
-### Requirement: Independent component partitioning
-Within a single `view`, the system SHALL partition the set of `Block`s into maximal connected components. Two blocks are connected if choosing one affects the validity, count, or cost of the other (e.g., they overlap or share a tile index).
+### Requirement: Structural Interaction Partitioning
+Within a single `view`, the system SHALL partition the set of `Block`s into maximal connected components based on structural interaction. Two blocks interact if they share a tile index or if choosing one changes the optimal shanten contribution of the other.
 
 #### Scenario: Disjoint suit components
 - **WHEN** a suit has `123m` and `789m`
-- **THEN** they are placed into separate `Node`s because they do not structurally interact
+- **THEN** they are placed into separate `Node`s because they do not interact structurally
 
-### Requirement: Branching at disagreement points
-The system SHALL create alternative `views` at the highest possible level where interpretations disagree on the partitioning of tiles into connected components.
+### Requirement: Goal Dependency Partitioning
+The system SHALL keep disjoint sets of tiles in the same `TileGroup` if they are goal-dependent. Two sets are goal-dependent if the optimal shanten for the whole group is only achieved by coordinated distributions of the (mg, pg) goal that vary across interpretations.
 
-#### Scenario: Disagreeing partition points
-- **WHEN** one interpretation sees `234+56` and another sees `23+456`
-- **THEN** the parent `TileGroup` creates two views because the connected components (`{2,3,4}` vs `{4,5,6}`) overlap and thus disagree on the independent boundaries
+#### Scenario: Cross-suit pair selection
+- **WHEN** a hand has `45666p` and `77z` and needs 1 pair
+- **THEN** they are kept in the same `TileGroup` because the pair can be assigned to either the Pinzu or the Honors, and splitting them would lose this dependency

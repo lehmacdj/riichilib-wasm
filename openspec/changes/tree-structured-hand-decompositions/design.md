@@ -8,7 +8,7 @@ The current `analyze_hand` implementation returns a flat list of `Decomposition`
 - Unify 'hand' and 'group' into a single recursive `TileGroup` structure.
 - Represent ambiguity as multiple `views` of a `TileGroup`.
 - Each `view` is a collection of `Node`s, which are either sub-groups or primitive `Block`s.
-- Maintain synergistic grouping by only splitting tiles into sub-groups if they are structurally independent.
+- Maintain synergistic grouping by only splitting tiles into sub-groups if they are both structurally and goal-independent.
 
 ## Decisions
 
@@ -31,22 +31,24 @@ pub enum Node {
 - **Input**: A set of tiles and a structural goal (mg, pg).
 - **Process**:
     1. **Bottom-Up Discovery**: Find all sets of `Block`s that achieve the goal with optimal shanten.
-    2. **Synergistic Partitioning**: For each shanten-optimal set of blocks, partition them into **Maximal Independent Components**.
-        - Two blocks are connected if choosing one affects the validity, count, or cost of the other (e.g., they overlap or share a tile index).
-        - If multiple interpretations disagree on the partitioning boundaries (e.g., `234+56` vs `23+456`), they are kept together in a single `TileGroup` that branches into different `views`.
-    3. **Node Construction**:
-        - Each independent component of blocks forms a `Node`.
-        - If a component has only one block, it's a `Node::Block`.
-        - If it has multiple blocks, it's a `Node::Group` containing those tiles.
-    4. **Structural Canonicalization**: Group interpretations that result in the same partitioning of tiles into `Node`s. This allows the parent `view` to be stable while the child `TileGroup` contains the interpretation-specific ambiguity.
+    2. **Dependency Analysis**: Identify "Independent Components". Two sets of tiles are dependent if:
+        - **Overlap**: An interpretation uses a block that spans both sets (e.g., `23456m`).
+        - **Goal Interaction**: The optimal shanten requires a specific distribution of the (mg, pg) goals between the sets that varies across interpretations (e.g., `45666p77z` where the pair can be in either suit).
+    3. **Recursive Partitioning**:
+        - Partition the tiles into the largest possible independent components.
+        - If all interpretations agree on a partition, the `TileGroup` has a single `view`.
+        - If interpretations disagree on how to partition (e.g., `234+56` vs `23+456`), the `TileGroup` branches into multiple `views`.
+    4. **Node Construction**:
+        - Each component in a view forms a `Node`.
+        - If a component has only one possible interpretation and it's a single block, it's a `Node::Block`.
+        - Otherwise, it's a `Node::Group` containing the subset of tiles and its local goals.
 - **Output**: A `TileGroup` representing the entire hand.
 
 ### 3. Global Decomposition Logic
-The top-level `TileGroup` represents the entire hand. It is decomposed into its largest possible independent components.
-- Usually, this corresponds to suits, but if an interpretation creates a dependency across suits (e.g., `45666p77z` where either `66p` or `77z` could be the pair), they are kept in the same `Node::Group` to represent that synergy.
-- Conversely, a single suit like `123789m` will be split into two `Node::Block`s (`123m` and `789m`) at the root level because they are structurally disjoint.
+The root `TileGroup` partitions the hand into its "Goal-Independent Synergistic Clusters". 
+- This prevents the "interpretation explosion" where a hand with many ambiguous suits creates a massive flat list. 
+- Instead, each suit/cluster contains its own ambiguity locally.
 
 ## Risks / Trade-offs
 
-- **[Risk] Tree Depth** → Mitigation: Naturally limited by Mahjong rules (max 14 tiles).
-- **[Risk] Redundancy** → Mitigation: The recursive structure prevents "explosion" of global interpretations. If a hand splits into $\{A, B\}$, and $A$ has 3 interpretations while $B$ has 2, a flat structure would show $3 \times 2 = 6$ interpretations. The tree structure shows 1 view with two nodes, where node $A$ contains 3 views and node $B$ contains 2.
+- **[Risk] Redundancy** → Mitigation: By partitioning into *maximal* independent components, we ensure that ambiguity is contained at the lowest possible level in the tree.
