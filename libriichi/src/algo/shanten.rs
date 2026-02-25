@@ -49,6 +49,7 @@ pub fn ensure_init() {
 }
 
 fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
+    let m = m.min(4);
     let tab = SUHAI_TABLE.get(index).copied().unwrap_or_default();
 
     for j in (5..=(5 + m)).rev() {
@@ -69,6 +70,7 @@ fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
 }
 
 fn add_jihai(lhs: &mut [u8; 10], index: usize, m: usize) {
+    let m = m.min(4);
     let tab = JIHAI_TABLE.get(index).copied().unwrap_or_default();
 
     let j = m + 5;
