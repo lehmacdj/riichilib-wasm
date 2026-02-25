@@ -1,13 +1,11 @@
 ## ADDED Requirements
 
-### Requirement: Connected component partitioning
-Within a single `view`, the system SHALL partition the set of `Block`s into maximal connected components. Two blocks are connected if they share a tile index or represent tiles within a distance of 2.
-
-COMMENT: I would like to avoid hard coding a definition of connected components as being tiles that are connected by a distance of 2.
+### Requirement: Independent component partitioning
+Within a single `view`, the system SHALL partition the set of `Block`s into maximal connected components. Two blocks are connected if choosing one affects the validity, count, or cost of the other (e.g., they overlap or share a tile index).
 
 #### Scenario: Disjoint suit components
 - **WHEN** a suit has `123m` and `789m`
-- **THEN** they are placed into separate `Node`s because they are not connected
+- **THEN** they are placed into separate `Node`s because they do not structurally interact
 
 ### Requirement: Branching at disagreement points
 The system SHALL create alternative `views` at the highest possible level where interpretations disagree on the partitioning of tiles into connected components.

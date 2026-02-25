@@ -5,9 +5,7 @@ The system SHALL represent hand analysis as a `TileGroup` containing one or more
 
 #### Scenario: Hand as root
 - **WHEN** `analyze_hand` is called
-- **THEN** it returns a `TileGroup` where the first level of views typically partitions the hand into suits
-
-COMMENT: we should be careful that make sure that partitioning into suits isn't a requirement. Additionally, I think the first level of views should partition into smaller groups than suits if there are shapes that don't interact e.g. a hand containing 123789m would just have 123m + 789m at the root level I think
+- **THEN** it returns a `TileGroup` where the first level of views partitions the hand into its largest independent components, regardless of suit boundaries
 
 ### Requirement: Branching through alternative views
 A `TileGroup` SHALL support multiple alternative `views` when the tiles can be partitioned or interpreted in different shanten-optimal ways.
