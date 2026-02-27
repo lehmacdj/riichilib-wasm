@@ -1,0 +1,12 @@
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "cargo"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "./target/debug/analyze_hand"
+decision = "allow"
+priority = 100
+

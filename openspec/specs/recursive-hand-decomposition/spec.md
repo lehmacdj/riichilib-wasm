@@ -6,11 +6,17 @@ The system SHALL represent hand analysis as a recursive `TileGroup` structure to
 ## Requirements
 
 ### Requirement: Recursive TileGroup with Views
-The system SHALL represent hand analysis as a `TileGroup` containing one or more `views`. Each `view` SHALL be a partition of the TileGroup's tiles — the union of all Node tile-type multisets in a view SHALL equal the TileGroup's tile-type multiset, and they SHALL be pairwise disjoint (no tile instance appears in more than one Node).
+The system SHALL represent hand analysis as a recursive `TileGroup` structure. Each `view` SHALL be a partition of the TileGroup's tiles — the union of all Node tile-type multisets in a view SHALL equal the TileGroup's tile-type multiset, and they SHALL be pairwise disjoint (no tile instance appears in more than one Node).
+
+To prevent redundancy, a `TileGroup` SHALL only exist if it contains multiple alternative `views`. If a set of tiles has only a single shanten-optimal interpretation (partitioning into blocks), its constituent `Node`s SHALL be returned directly to the parent's `view`.
 
 #### Scenario: Hand as root
 - **WHEN** `analyze_hand(tiles, mg, pg)` is called
 - **THEN** it returns a `TileGroup` where the first level of views partitions the hand into its largest independent components, regardless of suit boundaries
+
+#### Scenario: Redundancy avoidance
+- **WHEN** a group like `123789m` is analyzed
+- **THEN** it does NOT produce a `Node::Group` for the suit, but instead returns two `Node::Block`s (`123m` and `789m`) directly to the root view
 
 ### Requirement: Branching through alternative views
 A `TileGroup` SHALL support multiple alternative `views` when the tiles can be partitioned or interpreted in different shanten-optimal ways.

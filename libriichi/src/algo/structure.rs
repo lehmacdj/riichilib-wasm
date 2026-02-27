@@ -99,13 +99,8 @@ impl TileGroup {
 impl Block {
     pub fn ukeire(&self, is_jihai: bool) -> HashSet<u8> {
         let mut res = HashSet::new();
-        // Since indices are now global, we need to handle wrapping/offsets correctly
-        // but ukeire is mostly used within a suit.
-        // For simplicity, we assume the caller knows if it's jihai.
-        // We need to translate global index to local for sequential logic.
         let offset = (*self.tiles().first().unwrap() / 9) * 9;
         let local = |t: u8| t - offset;
-        let _global = |t: u8| t + offset;
 
         match self {
             Block::Shuntsu(_) | Block::Kotsu(_) => {}
@@ -459,7 +454,6 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
         }
     }
 
-    // Identify goal-dependent suits
     let mut dsu = DSU::new(4);
     for i in 0..4 {
         for j in i + 1..4 {
@@ -495,7 +489,7 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
     }
 
     let mut clusters: Vec<_> = clusters_map.into_values().collect();
-    clusters.sort_by_key(|c| c[0]); // Sort by first suit index
+    clusters.sort_by_key(|c| c[0]);
 
     let mut global_tiles = Vec::new();
     for (t, &c) in tiles.iter().enumerate() {
@@ -525,7 +519,6 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
         }
         cluster_tiles.sort();
 
-        // Project interpretations onto this cluster
         let mut cluster_interpretations = HashSet::new();
         for dist in &optimal_distributions {
             let mut mg_c = 0;
@@ -545,35 +538,44 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
             .map(|(m, p, _)| (*m, *p))
             .collect();
 
-        if distinct_goals.len() == 1 {
-            let (mg_c, pg_c) = distinct_goals.into_iter().next().unwrap();
+        let mut cluster_views = Vec::new();
+        let mut goals: Vec<_> = distinct_goals.into_iter().collect();
+        goals.sort();
+        for (mg_c, pg_c) in goals {
             let interpretations: Vec<_> = cluster_interpretations
-                .into_iter()
-                .map(|(_, _, b)| b)
+                .iter()
+                .filter(|(m, p, _)| *m == mg_c && *p == pg_c)
+                .map(|(_, _, b)| b.clone())
                 .collect();
-            root_nodes.push(build_tile_group(cluster_tiles, mg_c, pg_c, interpretations));
+            cluster_views.push((mg_c, pg_c, interpretations));
+        }
+
+        if cluster_views.len() == 1 {
+            let (mg_c, pg_c, interpretations) = cluster_views.into_iter().next().unwrap();
+            root_nodes.extend(build_tile_group(cluster_tiles, mg_c, pg_c, interpretations));
         } else {
             let mut views = Vec::new();
-            let mut goals: Vec<_> = distinct_goals.into_iter().collect();
-            goals.sort();
-            for (mg_c, pg_c) in goals {
-                let interpretations: Vec<_> = cluster_interpretations
-                    .iter()
-                    .filter(|(m, p, _)| *m == mg_c && *p == pg_c)
-                    .map(|(_, _, b)| b.clone())
-                    .collect();
-                views.push(vec![build_tile_group(
+            for (mg_c, pg_c, interpretations) in cluster_views {
+                views.push(build_tile_group(
                     cluster_tiles.clone(),
                     mg_c,
                     pg_c,
                     interpretations,
-                )]);
+                ));
             }
             root_nodes.push(Node::Group(Box::new(TileGroup {
                 tiles: cluster_tiles,
-                goal: (0, 0), // Collective goal is variable
+                goal: (mg, pg),
                 views,
             })));
+        }
+    }
+
+    if root_nodes.len() == 1 {
+        if let Node::Group(_) = &root_nodes[0] {
+            if let Node::Group(tg) = root_nodes.pop().unwrap() {
+                return *tg;
+            }
         }
     }
 
@@ -584,9 +586,9 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
     }
 }
 
-fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Block>>) -> Node {
+fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Block>>) -> Vec<Node> {
     if interpretations.len() == 1 && interpretations[0].len() == 1 {
-        return Node::Block(interpretations[0][0].clone());
+        return vec![Node::Block(interpretations[0][0].clone())];
     }
 
     let total_instances = tiles.len();
@@ -682,18 +684,14 @@ fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Blo
                     comp_blocks.sort();
                     comp_interpretations.insert(comp_blocks);
                 }
-                nodes.push(build_tile_group(
+                nodes.extend(build_tile_group(
                     comp_tiles,
                     mg_c,
                     pg_c,
                     comp_interpretations.into_iter().collect(),
                 ));
             }
-            return Node::Group(Box::new(TileGroup {
-                tiles,
-                goal: (mg, pg),
-                views: vec![nodes],
-            }));
+            return nodes;
         }
     }
 
@@ -740,7 +738,7 @@ fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Blo
                     comp_blocks.sort();
                     comp_interpretations.insert(comp_blocks);
                 }
-                view_nodes.push(build_tile_group(
+                view_nodes.extend(build_tile_group(
                     comp_tiles,
                     mg_c,
                     pg_c,
@@ -748,7 +746,6 @@ fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Blo
                 ));
             }
         } else {
-            // Leaf level but multiple interpretations
             for p in cluster {
                 let mut view_node = Vec::new();
                 for b in p {
@@ -765,11 +762,15 @@ fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Blo
         views.push(view_nodes);
     }
 
-    Node::Group(Box::new(TileGroup {
+    if views.len() == 1 {
+        return views.into_iter().next().unwrap();
+    }
+
+    vec![Node::Group(Box::new(TileGroup {
         tiles,
         goal: (mg, pg),
         views,
-    }))
+    }))]
 }
 
 #[cfg(test)]
@@ -781,9 +782,7 @@ mod tests {
     fn test_23456m_combined() {
         let tiles = hand("23456m").unwrap();
         let root = analyze_hand(&tiles, 2, 0);
-        // The root has one view containing the suit cluster
         if let Node::Group(ref tg) = root.views[0][0] {
-            // The suit group should have multiple views because it branches
             assert!(tg.views.len() > 1);
         } else {
             panic!("Expected Group node");
@@ -794,16 +793,11 @@ mod tests {
     fn test_cross_suit_dependency() {
         let tiles = hand("45666p77z").unwrap();
         let root = analyze_hand(&tiles, 1, 1);
-
-        // Should be a single group at the root level because P and Z are goal-dependent
         assert_eq!(root.views.len(), 1);
         let nodes = &root.views[0];
         assert_eq!(nodes.len(), 1);
-
         if let Node::Group(ref tg) = nodes[0] {
-            // This group contains both P and Z tiles
             assert_eq!(tg.tiles.len(), 7);
-            // It should have multiple views (e.g. P takes pair vs Z takes pair)
             assert!(tg.views.len() > 1);
         } else {
             panic!("Expected Group node for cross-suit dependency");
@@ -814,43 +808,12 @@ mod tests {
     fn test_structural_split() {
         let tiles = hand("123789m").unwrap();
         let root = analyze_hand(&tiles, 2, 0);
-
-        // Should split into two independent blocks at the root of the suit
-        // But since analyze_hand groups by suit first, we expect one root node (Manzu)
-        // which then splits into two blocks.
         assert_eq!(root.views.len(), 1);
-        if let Node::Group(ref tg) = root.views[0][0] {
-            // Manzu group
-            assert_eq!(tg.views.len(), 1);
-            let view = &tg.views[0];
-            assert_eq!(view.len(), 2); // 123m and 789m
-            match (&view[0], &view[1]) {
-                (Node::Block(_), Node::Block(_)) => {}
-                _ => panic!("Expected two blocks"),
-            }
-        } else {
-            panic!("Expected Manzu group");
-        }
-    }
-
-    #[test]
-    fn test_nested_splits() {
-        // 12345678m: 123 456 78 (tatsu) OR 12 345 678
-        // Should have depth
-        let tiles = hand("12345678m").unwrap();
-        let root = analyze_hand(&tiles, 2, 1); // 2 mentsu + 1 pair
-
-        if let Node::Group(ref tg) = root.views[0][0] {
-            assert!(tg.views.len() > 1);
-            // Check for recursion
-            let has_recursive_group = tg
-                .views
-                .iter()
-                .any(|v| v.iter().any(|n| matches!(n, Node::Group(_))));
-            // Actually 123 456 78 -> Block, Block, Block (if 78 is considered a block)
-            // But if 78 is a Tatsu, it's a Block.
-            // Wait, standard decomposition might be flat if they are just Blocks.
-            // Let's try 2234m (pair+ryanmen entangled) vs 22 + 34 (if valid)
+        let view = &root.views[0];
+        assert_eq!(view.len(), 2);
+        match (&view[0], &view[1]) {
+            (Node::Block(_), Node::Block(_)) => {}
+            _ => panic!("Expected two blocks"),
         }
     }
 }
