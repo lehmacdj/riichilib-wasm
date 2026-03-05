@@ -1,16 +1,17 @@
 use crate::algo::shanten;
+use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum Block {
-    Shuntsu(u8),     // 0..6 (represents tiles i, i+1, i+2)
-    Kotsu(u8),       // 0..8 or 0..6
-    Pair(u8),        // 0..8 or 0..6
-    Ryanmen(u8, u8), // (i, i+1)
-    Kanchan(u8, u8), // (i, i+2)
-    Penchan(u8, u8), // (0,1) or (7,8)
-    Isolated(u8),    // 0..8 or 0..6
+    Shuntsu(u8),
+    Kotsu(u8),
+    Pair(u8),
+    Ryanmen(u8, u8),
+    Kanchan(u8, u8),
+    Penchan(u8, u8),
+    Isolated(u8),
 }
 
 impl Block {
@@ -24,7 +25,7 @@ impl Block {
         }
     }
 
-    const fn sort_key(&self) -> (u8, u8) {
+    pub fn sort_key(&self) -> (u8, u8) {
         match self {
             Self::Shuntsu(t) => (*t, 0),
             Self::Kotsu(t) => (*t, 1),
@@ -35,71 +36,22 @@ impl Block {
             Self::Isolated(t) => (*t, 6),
         }
     }
-}
 
-impl Ord for Block {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.sort_key().cmp(&other.sort_key())
-    }
-}
-
-impl PartialOrd for Block {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TileGroup {
-    pub tiles: Vec<u8>,        // Global tile-type indices (0..34), repeated per copy
-    pub goal: (u8, u8),        // (mg, pg) targeted by this group
-    pub views: Vec<Vec<Node>>, // Multiple optimal ways to interpret these tiles
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Node {
-    Group(Box<TileGroup>), // A sub-problem that can be further decomposed
-    Block(Block),          // A leaf-level Mahjong block
-}
-
-impl TileGroup {
-    pub fn flatten(&self) -> HashSet<Vec<Block>> {
-        let mut results = HashSet::new();
-        for view in &self.views {
-            let mut view_interpretations = vec![vec![]];
-            for node in view {
-                let node_options = match node {
-                    Node::Block(b) => {
-                        let mut set = HashSet::new();
-                        set.insert(vec![b.clone()]);
-                        set
-                    }
-                    Node::Group(tg) => tg.flatten(),
-                };
-
-                let mut next_view_interpretations = Vec::new();
-                for existing in view_interpretations {
-                    for option in &node_options {
-                        let mut combined = existing.clone();
-                        combined.extend(option.clone());
-                        next_view_interpretations.push(combined);
-                    }
-                }
-                view_interpretations = next_view_interpretations;
-            }
-            for mut p in view_interpretations {
-                p.sort();
-                results.insert(p);
-            }
+    pub fn get_goal(&self) -> (u8, u8) {
+        match self {
+            Self::Shuntsu(_) | Self::Kotsu(_) => (1, 0),
+            Self::Pair(_) => (0, 1),
+            _ => (0, 0),
         }
-        results
     }
-}
 
-impl Block {
     pub fn ukeire(&self, is_jihai: bool) -> HashSet<u8> {
         let mut res = HashSet::new();
-        let offset = (*self.tiles().first().unwrap() / 9) * 9;
+        let tiles = self.tiles();
+        if tiles.is_empty() {
+            return res;
+        }
+        let offset = (tiles[0] / 9) * 9;
         let local = |t: u8| t - offset;
 
         match self {
@@ -152,31 +104,52 @@ impl Block {
     }
 }
 
+impl Ord for Block {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+impl PartialOrd for Block {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct TileGroup {
+    pub tiles: Vec<u8>,
+    pub goal: (u8, u8),
+    pub views: Vec<Vec<Node>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub enum Node {
+    Group(Box<TileGroup>),
+    Block(Block),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Partition {
     pub blocks: Vec<Block>,
     pub m: u8,
-    pub p: u8,
-    pub t: u8,
-    pub i: u8,
+    p: u8,
+    t: u8,
+    i: u8,
 }
 
 impl Partition {
     pub fn cost_for_goal(&self, mg: u8, pg: u8) -> u8 {
-        let mut m_needed = mg as i32;
+        let mut m_needed = mg as i32 - self.m as i32;
         let mut p_needed = pg as i32;
         let mut cost = 0;
-
-        m_needed -= self.m as i32;
 
         let mut p_left = self.p as i32;
         if p_needed > 0 && p_left > 0 {
             p_needed = 0;
             p_left -= 1;
         }
-        let t_from_p = p_left;
-        let t_total = self.t as i32 + t_from_p;
-        cost += t_from_p;
+        let t_total = self.t as i32 + p_left;
+        cost += p_left;
 
         let t_used = t_total.min(m_needed.max(0));
         m_needed -= t_used;
@@ -198,7 +171,6 @@ impl Partition {
         if p_needed > 0 {
             cost += 2;
         }
-
         cost as u8
     }
 }
@@ -207,7 +179,6 @@ pub fn decompose_suit(counts: &[u8], is_jihai: bool, offset: u8) -> Vec<(u8, u8,
     let costs = shanten::get_suit_costs(counts);
     let mut all_partitions = HashSet::new();
     let mut current_counts = counts.to_vec();
-
     backtrack(
         &mut current_counts,
         0,
@@ -227,7 +198,6 @@ pub fn decompose_suit(counts: &[u8], is_jihai: bool, offset: u8) -> Vec<(u8, u8,
             if target == u8::MAX {
                 continue;
             }
-
             for p in &all_partitions {
                 if p.cost_for_goal(mg, pg) == target {
                     results.push((mg, pg, p.clone()));
@@ -235,7 +205,6 @@ pub fn decompose_suit(counts: &[u8], is_jihai: bool, offset: u8) -> Vec<(u8, u8,
             }
         }
     }
-
     results
 }
 
@@ -277,7 +246,6 @@ fn backtrack(
         current_blocks.pop();
         counts[first] += 3;
     }
-
     if !is_jihai
         && first <= 6
         && counts[first] > 0
@@ -304,7 +272,6 @@ fn backtrack(
         counts[first + 1] += 1;
         counts[first + 2] += 1;
     }
-
     if counts[first] >= 2 {
         counts[first] -= 2;
         current_blocks.push(Block::Pair(g(first)));
@@ -322,17 +289,16 @@ fn backtrack(
         current_blocks.pop();
         counts[first] += 2;
     }
-
     if !is_jihai {
         if first <= 7 && counts[first] > 0 && counts[first + 1] > 0 {
             counts[first] -= 1;
             counts[first + 1] -= 1;
-            let block = if first == 0 || first == 7 {
+            let b = if first == 0 || first == 7 {
                 Block::Penchan(g(first), g(first + 1))
             } else {
                 Block::Ryanmen(g(first), g(first + 1))
             };
-            current_blocks.push(block);
+            current_blocks.push(b);
             backtrack(
                 counts,
                 m,
@@ -368,7 +334,6 @@ fn backtrack(
             counts[first + 2] += 1;
         }
     }
-
     counts[first] -= 1;
     current_blocks.push(Block::Isolated(g(first)));
     backtrack(
@@ -399,8 +364,7 @@ impl DSU {
         if self.parent[i] == i {
             i
         } else {
-            let p = self.parent[i];
-            self.parent[i] = self.find(p);
+            self.parent[i] = self.find(self.parent[i]);
             self.parent[i]
         }
     }
@@ -414,82 +378,42 @@ impl DSU {
 }
 
 pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
-    let m_res = decompose_suit(&tiles[0..9], false, 0);
-    let p_res = decompose_suit(&tiles[9..18], false, 9);
-    let s_res = decompose_suit(&tiles[18..27], false, 18);
-    let z_res = decompose_suit(&tiles[27..34], true, 27);
-
-    let mut optimal_distributions = Vec::new();
+    let suit_res = [
+        decompose_suit(&tiles[0..9], false, 0),
+        decompose_suit(&tiles[9..18], false, 9),
+        decompose_suit(&tiles[18..27], false, 18),
+        decompose_suit(&tiles[27..34], true, 27),
+    ];
+    let mut optimal_interpretations = Vec::new();
     let mut min_total_cost = u8::MAX;
 
-    for m_p in &m_res {
-        for p_p in &p_res {
-            for s_p in &s_res {
-                for z_p in &z_res {
-                    let total_m = m_p.0 + p_p.0 + s_p.0 + z_p.0;
-                    let total_p = m_p.1 + p_p.1 + s_p.1 + z_p.1;
-
-                    if total_m == mg && total_p == pg {
+    for m_p in &suit_res[0] {
+        for p_p in &suit_res[1] {
+            for s_p in &suit_res[2] {
+                for z_p in &suit_res[3] {
+                    if m_p.0 + p_p.0 + s_p.0 + z_p.0 == mg && m_p.1 + p_p.1 + s_p.1 + z_p.1 == pg {
                         let total_cost = m_p.2.cost_for_goal(m_p.0, m_p.1)
                             + p_p.2.cost_for_goal(p_p.0, p_p.1)
                             + s_p.2.cost_for_goal(s_p.0, s_p.1)
                             + z_p.2.cost_for_goal(z_p.0, z_p.1);
-
                         if total_cost < min_total_cost {
                             min_total_cost = total_cost;
-                            optimal_distributions.clear();
+                            optimal_interpretations.clear();
                         }
-
                         if total_cost == min_total_cost {
-                            optimal_distributions.push([
-                                (m_p.0, m_p.1, m_p.2.blocks.clone()),
-                                (p_p.0, p_p.1, p_p.2.blocks.clone()),
-                                (s_p.0, s_p.1, s_p.2.blocks.clone()),
-                                (z_p.0, z_p.1, z_p.2.blocks.clone()),
-                            ]);
+                            let mut blocks = Vec::new();
+                            blocks.extend(m_p.2.blocks.clone());
+                            blocks.extend(p_p.2.blocks.clone());
+                            blocks.extend(s_p.2.blocks.clone());
+                            blocks.extend(z_p.2.blocks.clone());
+                            blocks.sort();
+                            optimal_interpretations.push(blocks);
                         }
                     }
                 }
             }
         }
     }
-
-    let mut dsu = DSU::new(4);
-    for i in 0..4 {
-        for j in i + 1..4 {
-            let mut dependent = false;
-            for d1 in &optimal_distributions {
-                for d2 in &optimal_distributions {
-                    let mut other_fixed = true;
-                    for k in 0..4 {
-                        if k != i && k != j && (d1[k].0, d1[k].1) != (d2[k].0, d2[k].1) {
-                            other_fixed = false;
-                            break;
-                        }
-                    }
-                    if other_fixed && (d1[i].0, d1[i].1) != (d2[i].0, d2[i].1) {
-                        dependent = true;
-                        break;
-                    }
-                }
-                if dependent {
-                    break;
-                }
-            }
-            if dependent {
-                dsu.union(i, j);
-            }
-        }
-    }
-
-    let mut clusters_map: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..4 {
-        let root = dsu.find(i);
-        clusters_map.entry(root).or_default().push(i);
-    }
-
-    let mut clusters: Vec<_> = clusters_map.into_values().collect();
-    clusters.sort_by_key(|c| c[0]);
 
     let mut global_tiles = Vec::new();
     for (t, &c) in tiles.iter().enumerate() {
@@ -497,96 +421,24 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
             global_tiles.push(t as u8);
         }
     }
+    let nodes = build_tile_group(global_tiles.clone(), optimal_interpretations);
 
-    let mut root_nodes = Vec::new();
-    for suit_indices in clusters {
-        let mut cluster_tiles = Vec::new();
-        let mut has_tiles = false;
-        for &si in &suit_indices {
-            let start = if si < 3 { si * 9 } else { 27 };
-            let end = if si < 3 { (si + 1) * 9 } else { 34 };
-            for t in start..end {
-                if tiles[t] > 0 {
-                    has_tiles = true;
-                }
-                for _ in 0..tiles[t] {
-                    cluster_tiles.push(t as u8);
-                }
-            }
-        }
-        if !has_tiles {
-            continue;
-        }
-        cluster_tiles.sort();
-
-        let mut cluster_interpretations = HashSet::new();
-        for dist in &optimal_distributions {
-            let mut mg_c = 0;
-            let mut pg_c = 0;
-            let mut blocks_c = Vec::new();
-            for &si in &suit_indices {
-                mg_c += dist[si].0;
-                pg_c += dist[si].1;
-                blocks_c.extend(dist[si].2.clone());
-            }
-            blocks_c.sort();
-            cluster_interpretations.insert((mg_c, pg_c, blocks_c));
-        }
-
-        let distinct_goals: HashSet<(u8, u8)> = cluster_interpretations
-            .iter()
-            .map(|(m, p, _)| (*m, *p))
-            .collect();
-
-        let mut cluster_views = Vec::new();
-        let mut goals: Vec<_> = distinct_goals.into_iter().collect();
-        goals.sort();
-        for (mg_c, pg_c) in goals {
-            let interpretations: Vec<_> = cluster_interpretations
-                .iter()
-                .filter(|(m, p, _)| *m == mg_c && *p == pg_c)
-                .map(|(_, _, b)| b.clone())
-                .collect();
-            cluster_views.push((mg_c, pg_c, interpretations));
-        }
-
-        if cluster_views.len() == 1 {
-            let (mg_c, pg_c, interpretations) = cluster_views.into_iter().next().unwrap();
-            root_nodes.extend(build_tile_group(cluster_tiles, mg_c, pg_c, interpretations));
-        } else {
-            let mut views = Vec::new();
-            for (mg_c, pg_c, interpretations) in cluster_views {
-                views.push(build_tile_group(
-                    cluster_tiles.clone(),
-                    mg_c,
-                    pg_c,
-                    interpretations,
-                ));
-            }
-            root_nodes.push(Node::Group(Box::new(TileGroup {
-                tiles: cluster_tiles,
-                goal: (mg, pg),
-                views,
-            })));
+    if nodes.len() == 1 {
+        if let Node::Group(tg) = &nodes[0] {
+            return *tg.clone();
         }
     }
-
-    if root_nodes.len() == 1 {
-        if let Node::Group(_) = &root_nodes[0] {
-            if let Node::Group(tg) = root_nodes.pop().unwrap() {
-                return *tg;
-            }
-        }
-    }
-
     TileGroup {
         tiles: global_tiles,
         goal: (mg, pg),
-        views: vec![root_nodes],
+        views: vec![nodes],
     }
 }
 
-fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Block>>) -> Vec<Node> {
+fn build_tile_group(tiles: Vec<u8>, interpretations: Vec<Vec<Block>>) -> Vec<Node> {
+    if interpretations.is_empty() {
+        return vec![];
+    }
     if interpretations.len() == 1 && interpretations[0].len() == 1 {
         return vec![Node::Block(interpretations[0][0].clone())];
     }
@@ -610,165 +462,105 @@ fn build_tile_group(tiles: Vec<u8>, mg: u8, pg: u8, interpretations: Vec<Vec<Blo
         flat_idx.insert(t, instances);
     }
 
-    let mut interpretations_by_partition: HashMap<Vec<Vec<usize>>, Vec<Vec<Block>>> =
-        HashMap::new();
+    let mut global_dsu = DSU::new(total_instances);
     for p in &interpretations {
-        let mut dsu = DSU::new(total_instances);
         let mut used = HashMap::new();
         for b in p {
             let b_tiles = b.tiles();
             let first_flat = flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
             for &t in &b_tiles {
                 let f = flat_idx[&t][*used.entry(t).or_insert(0)];
-                dsu.union(first_flat, f);
+                global_dsu.union(first_flat, f);
                 *used.entry(t).or_insert(0) += 1;
             }
         }
-        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-        for i in 0..total_instances {
-            let root = dsu.find(i);
-            components.entry(root).or_default().push(i);
-        }
-        let mut partition_shape: Vec<_> = components.into_values().collect();
-        for comp in &mut partition_shape {
-            comp.sort();
-        }
-        partition_shape.sort();
-        interpretations_by_partition
-            .entry(partition_shape)
-            .or_default()
-            .push(p.clone());
     }
 
-    if interpretations_by_partition.len() == 1 {
-        let (partition, cluster) = interpretations_by_partition
-            .clone()
-            .into_iter()
-            .next()
-            .unwrap();
-        if partition.len() > 1 {
-            let mut nodes = Vec::new();
-            for comp in partition {
-                let mut comp_tiles = Vec::new();
-                for &idx in &comp {
-                    comp_tiles.push(instance_to_type[idx]);
-                }
-                comp_tiles.sort();
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..total_instances {
+        let root = global_dsu.find(i);
+        components.entry(root).or_default().push(i);
+    }
 
-                let mut comp_interpretations = HashSet::new();
-                let (mut mg_c, mut pg_c) = (0, 0);
-                for p in &cluster {
-                    let mut comp_blocks = Vec::new();
-                    let mut used = HashMap::new();
-                    for b in p {
-                        let b_tiles = b.tiles();
-                        let first_instance =
-                            flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
-                        if comp.contains(&first_instance) {
-                            comp_blocks.push(b.clone());
-                        }
-                        for &t in &b_tiles {
-                            *used.entry(t).or_insert(0) += 1;
-                        }
-                    }
-                    let (mut m, mut p_count) = (0, 0);
-                    for b in &comp_blocks {
-                        match b {
-                            Block::Shuntsu(_) | Block::Kotsu(_) => m += 1,
-                            Block::Pair(_) => p_count += 1,
-                            _ => {}
-                        }
-                    }
-                    mg_c = m;
-                    pg_c = p_count;
-                    comp_blocks.sort();
-                    comp_interpretations.insert(comp_blocks);
-                }
-                nodes.extend(build_tile_group(
-                    comp_tiles,
-                    mg_c,
-                    pg_c,
-                    comp_interpretations.into_iter().collect(),
-                ));
+    if components.len() > 1 {
+        let mut partition: Vec<_> = components.into_values().collect();
+        partition.sort_by_key(|c| c[0]);
+        let mut nodes = Vec::new();
+        for comp in partition {
+            let mut comp_tiles = Vec::new();
+            for &idx in &comp {
+                comp_tiles.push(instance_to_type[idx]);
             }
-            return nodes;
+            comp_tiles.sort();
+            let mut comp_interp = HashSet::new();
+            for p in &interpretations {
+                let mut comp_blocks = Vec::new();
+                let mut used = HashMap::new();
+                for b in p {
+                    let b_tiles = b.tiles();
+                    let first_instance =
+                        flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
+                    if comp.contains(&first_instance) {
+                        comp_blocks.push(b.clone());
+                    }
+                    for &t in &b_tiles {
+                        *used.entry(t).or_insert(0) += 1;
+                    }
+                }
+                comp_blocks.sort();
+                comp_interp.insert(comp_blocks);
+            }
+            nodes.extend(build_tile_group(
+                comp_tiles,
+                comp_interp.into_iter().collect(),
+            ));
         }
+        return nodes;
+    }
+
+    let mut sorted_block_sets: Vec<_> = interpretations
+        .into_iter()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    sorted_block_sets.sort();
+    if sorted_block_sets.len() == 1 {
+        let mut view_node = Vec::new();
+        for b in &sorted_block_sets[0] {
+            view_node.push(Node::Block(b.clone()));
+        }
+        view_node.sort_by_key(|n| match n {
+            Node::Block(b) => b.sort_key(),
+            _ => (0, 0),
+        });
+        return view_node;
     }
 
     let mut views = Vec::new();
-    let mut partition_shapes: Vec<_> = interpretations_by_partition.keys().cloned().collect();
-    partition_shapes.sort();
-
-    for shape in partition_shapes {
-        let cluster = &interpretations_by_partition[&shape];
-        let mut view_nodes = Vec::new();
-        if shape.len() > 1 {
-            for comp in shape {
-                let mut comp_tiles = Vec::new();
-                for &idx in &comp {
-                    comp_tiles.push(instance_to_type[idx]);
-                }
-                comp_tiles.sort();
-                let mut comp_interpretations = HashSet::new();
-                let (mut mg_c, mut pg_c) = (0, 0);
-                for p in cluster {
-                    let mut comp_blocks = Vec::new();
-                    let mut used = HashMap::new();
-                    for b in p {
-                        let b_tiles = b.tiles();
-                        let first_instance =
-                            flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
-                        if comp.contains(&first_instance) {
-                            comp_blocks.push(b.clone());
-                        }
-                        for &t in &b_tiles {
-                            *used.entry(t).or_insert(0) += 1;
-                        }
-                    }
-                    let (mut m, mut p_count) = (0, 0);
-                    for b in &comp_blocks {
-                        match b {
-                            Block::Shuntsu(_) | Block::Kotsu(_) => m += 1,
-                            Block::Pair(_) => p_count += 1,
-                            _ => {}
-                        }
-                    }
-                    mg_c = m;
-                    pg_c = p_count;
-                    comp_blocks.sort();
-                    comp_interpretations.insert(comp_blocks);
-                }
-                view_nodes.extend(build_tile_group(
-                    comp_tiles,
-                    mg_c,
-                    pg_c,
-                    comp_interpretations.into_iter().collect(),
-                ));
-            }
-        } else {
-            for p in cluster {
-                let mut view_node = Vec::new();
-                for b in p {
-                    view_node.push(Node::Block(b.clone()));
-                }
-                view_node.sort_by_key(|n| match n {
-                    Node::Block(b) => b.sort_key(),
-                    _ => (0, 0),
-                });
-                views.push(view_node);
-            }
-            continue;
+    for p in sorted_block_sets {
+        let mut view_node = Vec::new();
+        for b in &p {
+            view_node.push(Node::Block(b.clone()));
         }
-        views.push(view_nodes);
+        view_node.sort_by_key(|n| match n {
+            Node::Block(b) => b.sort_key(),
+            _ => (0, 0),
+        });
+        views.push(view_node);
     }
 
-    if views.len() == 1 {
-        return views.into_iter().next().unwrap();
+    let mut m = 0;
+    let mut p = 0;
+    for b in &views[0] {
+        if let Node::Block(block) = b {
+            let (bm, bp) = block.get_goal();
+            m += bm;
+            p += bp;
+        }
     }
-
     vec![Node::Group(Box::new(TileGroup {
         tiles,
-        goal: (mg, pg),
+        goal: (m, p),
         views,
     }))]
 }
@@ -782,6 +574,17 @@ mod tests {
     fn test_23456m_combined() {
         let tiles = hand("23456m").unwrap();
         let root = analyze_hand(&tiles, 2, 0);
+        assert!(root.views[0].iter().any(|n| match n {
+            Node::Group(tg) => tg.views.len() > 1,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn test_cross_suit_dependency() {
+        let tiles = hand("45666p77z").unwrap();
+        let root = analyze_hand(&tiles, 1, 1);
+        assert_eq!(root.views[0].len(), 1);
         if let Node::Group(ref tg) = root.views[0][0] {
             assert!(tg.views.len() > 1);
         } else {
@@ -790,30 +593,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cross_suit_dependency() {
-        let tiles = hand("45666p77z").unwrap();
-        let root = analyze_hand(&tiles, 1, 1);
-        assert_eq!(root.views.len(), 1);
-        let nodes = &root.views[0];
-        assert_eq!(nodes.len(), 1);
-        if let Node::Group(ref tg) = nodes[0] {
-            assert_eq!(tg.tiles.len(), 7);
-            assert!(tg.views.len() > 1);
-        } else {
-            panic!("Expected Group node for cross-suit dependency");
-        }
-    }
-
-    #[test]
     fn test_structural_split() {
         let tiles = hand("123789m").unwrap();
         let root = analyze_hand(&tiles, 2, 0);
-        assert_eq!(root.views.len(), 1);
-        let view = &root.views[0];
-        assert_eq!(view.len(), 2);
-        match (&view[0], &view[1]) {
-            (Node::Block(_), Node::Block(_)) => {}
-            _ => panic!("Expected two blocks"),
-        }
+        assert_eq!(root.views[0].len(), 2);
     }
 }

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Riichi Analyze Hand WASM Demo</title>
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <div id="app">
+        <h1>Riichi Analyze Hand</h1>
+        <div class="input-section">
+            <input type="text" id="handInput" placeholder="Enter hand (e.g., 23456m123p789s11z)" value="23456m123p789s11z">
+            <div class="goals">
+                <label>MG: <input type="number" id="mgInput" value="4" min="0" max="6"></label>
+                <label>PG: <input type="number" id="pgInput" value="1" min="0" max="1"></label>
+            </div>
+            <button id="analyzeBtn">Analyze</button>
+        </div>
+        <div id="output" class="output-section">
+            <!-- Results will be rendered here -->
+        </div>
+    </div>
+    <script type="module" src="./main.js"></script>
+</body>
+</html>

@@ -2,6 +2,7 @@ use wasm_bindgen::prelude::*;
 
 use riichi::algo::point::Point;
 use riichi::algo::shanten;
+use riichi::algo::structure::analyze_hand;
 use riichi::hand::hand;
 use riichi::state::{ActionCandidate, PlayerState};
 
@@ -14,6 +15,14 @@ pub fn init() {
     console_error_panic_hook::set_once();
     shanten::ensure_init();
     riichi::algo::agari::ensure_init();
+}
+
+/// Analyze a hand and return a recursive `TileGroup` structure.
+#[wasm_bindgen(js_name = "analyzeHand")]
+pub fn wasm_analyze_hand(hand_str: &str, mg: u8, pg: u8) -> Result<JsValue, JsError> {
+    let tiles = hand(hand_str).map_err(|e| JsError::new(&e.to_string()))?;
+    let root = analyze_hand(&tiles, mg, pg);
+    serde_wasm_bindgen::to_value(&root).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Calculate shanten from a tenhou-format hand string
