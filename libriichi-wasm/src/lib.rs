@@ -2,7 +2,7 @@ use wasm_bindgen::prelude::*;
 
 use riichi::algo::point::Point;
 use riichi::algo::shanten;
-use riichi::algo::structure::{analyze_hand, shape_stats};
+use riichi::algo::structure::{ViewStyle, analyze_hand_styled, shape_stats};
 use riichi::hand::hand;
 use riichi::state::{ActionCandidate, PlayerState};
 
@@ -18,10 +18,24 @@ pub fn init() {
 }
 
 /// Analyze a hand and return a recursive `TileGroup` structure.
+/// Pass `refined = true` to cluster interpretations that agree
+/// on sub-shape boundaries, factoring shared blocks out and
+/// nesting disagreements as sub-groups (greedy tie-breaking);
+/// omit it or pass `false` for one flat view per interpretation.
 #[wasm_bindgen(js_name = "analyzeHand")]
-pub fn wasm_analyze_hand(hand_str: &str, mg: u8, pg: u8) -> Result<JsValue, JsError> {
+pub fn wasm_analyze_hand(
+    hand_str: &str,
+    mg: u8,
+    pg: u8,
+    refined: Option<bool>,
+) -> Result<JsValue, JsError> {
     let tiles = hand(hand_str).map_err(|e| JsError::new(&e.to_string()))?;
-    let root = analyze_hand(&tiles, mg, pg);
+    let style = if refined.unwrap_or(false) {
+        ViewStyle::Refined
+    } else {
+        ViewStyle::Flat
+    };
+    let root = analyze_hand_styled(&tiles, mg, pg, style);
     serde_wasm_bindgen::to_value(&root).map_err(|e| JsError::new(&e.to_string()))
 }
 

@@ -614,7 +614,30 @@ fn counts_of(tiles: &[u8]) -> [u8; 34] {
     counts
 }
 
+/// How multi-interpretation (entangled) groups present their
+/// views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewStyle {
+    /// One view per shanten-optimal interpretation. Canonical:
+    /// no heuristic choices are involved.
+    #[default]
+    Flat,
+    /// Cluster interpretations that agree on sub-shape
+    /// boundaries and factor the agreement out, so common
+    /// blocks appear once and disagreements become nested
+    /// groups. Ties between equally valid clusterings are
+    /// broken by a greedy heuristic (see `greedy_clustering`);
+    /// clients that want to choose their own tie-break can stay
+    /// on `Flat` and use `enumerate_clusterings` +
+    /// `apply_clustering` instead.
+    Refined,
+}
+
 pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
+    analyze_hand_styled(tiles, mg, pg, ViewStyle::Flat)
+}
+
+pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -> TileGroup {
     let suit_res = [
         decompose_suit(&tiles[0..9], false, 0),
         decompose_suit(&tiles[9..18], false, 9),
@@ -666,6 +689,7 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
         optimal_interpretations.into_iter().collect(),
         &goals,
         &live,
+        style,
     );
 
     if nodes.len() == 1
@@ -742,87 +766,130 @@ fn interpretation_acceptance(
     (acc, count)
 }
 
+/// Maps tile-type multiset to concrete tile instances so blocks
+/// from different interpretations can be compared by which
+/// copies they consume. Instance assignment is canonical:
+/// interpretations keep their blocks sorted and copies are
+/// handed out greedily in that order.
+struct InstanceMap {
+    flat_idx: HashMap<u8, Vec<usize>>,
+    instance_to_type: Vec<u8>,
+}
+
+impl InstanceMap {
+    fn new(tiles: &[u8]) -> Self {
+        let counts = counts_of(tiles);
+        let mut sorted_tiles = tiles.to_vec();
+        sorted_tiles.sort_unstable();
+        let mut unique_tiles = sorted_tiles;
+        unique_tiles.dedup();
+
+        let mut flat_idx: HashMap<u8, Vec<usize>> = HashMap::new();
+        let mut instance_to_type = vec![0_u8; tiles.len()];
+        let mut curr = 0;
+        for &t in &unique_tiles {
+            let mut instances = Vec::new();
+            for _ in 0..counts[t as usize] {
+                instances.push(curr);
+                instance_to_type[curr] = t;
+                curr += 1;
+            }
+            flat_idx.insert(t, instances);
+        }
+        Self {
+            flat_idx,
+            instance_to_type,
+        }
+    }
+
+    const fn total(&self) -> usize {
+        self.instance_to_type.len()
+    }
+
+    /// Connected components of tile instances after linking the
+    /// tiles inside every block of every given interpretation.
+    /// Components are sorted by their first instance.
+    fn union_components(&self, interps: &[&Vec<Block>]) -> Vec<Vec<usize>> {
+        let mut dsu = DSU::new(self.total());
+        for p in interps {
+            let mut used = HashMap::new();
+            for b in *p {
+                let b_tiles = b.tiles();
+                let first_flat = self.flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
+                for &t in &b_tiles {
+                    let f = self.flat_idx[&t][*used.entry(t).or_insert(0)];
+                    dsu.union(first_flat, f);
+                    *used.entry(t).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..self.total() {
+            let root = dsu.find(i);
+            components.entry(root).or_default().push(i);
+        }
+        let mut list: Vec<_> = components.into_values().collect();
+        list.sort_by_key(|c| c[0]);
+        list
+    }
+
+    /// The blocks of `interp` whose instances fall inside `comp`.
+    fn blocks_in_component(&self, interp: &[Block], comp: &[usize]) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        let mut used = HashMap::new();
+        for b in interp {
+            let b_tiles = b.tiles();
+            let first_instance = self.flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
+            if comp.contains(&first_instance) {
+                blocks.push(b.clone());
+            }
+            for &t in &b_tiles {
+                *used.entry(t).or_insert(0) += 1;
+            }
+        }
+        blocks.sort();
+        blocks
+    }
+
+    fn component_tiles(&self, comp: &[usize]) -> Vec<u8> {
+        let mut tiles: Vec<u8> = comp.iter().map(|&i| self.instance_to_type[i]).collect();
+        tiles.sort_unstable();
+        tiles
+    }
+}
+
 fn build_tile_group(
     tiles: Vec<u8>,
     interpretations: Vec<Vec<Block>>,
     goals: &[(u8, u8)],
     live: &[u8; 34],
+    style: ViewStyle,
 ) -> Vec<Node> {
     if interpretations.is_empty() {
         return vec![];
     }
+    let interpretations: Vec<Vec<Block>> = interpretations
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if interpretations.len() == 1 && interpretations[0].len() == 1 {
         return vec![Node::Block(interpretations[0][0].clone())];
     }
 
-    let total_instances = tiles.len();
-    let mut flat_idx: HashMap<u8, Vec<usize>> = HashMap::new();
-    let mut instance_to_type = vec![0_u8; total_instances];
-    let mut curr = 0;
-    let mut sorted_tiles = tiles.clone();
-    sorted_tiles.sort();
-    let mut unique_tiles = sorted_tiles.clone();
-    unique_tiles.dedup();
     let counts = counts_of(&tiles);
-    for &t in &unique_tiles {
-        let count = counts[t as usize] as usize;
-        let mut instances = Vec::new();
-        for _ in 0..count {
-            instances.push(curr);
-            instance_to_type[curr] = t;
-            curr += 1;
-        }
-        flat_idx.insert(t, instances);
-    }
-
-    let mut global_dsu = DSU::new(total_instances);
-    for p in &interpretations {
-        let mut used = HashMap::new();
-        for b in p {
-            let b_tiles = b.tiles();
-            let first_flat = flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
-            for &t in &b_tiles {
-                let f = flat_idx[&t][*used.entry(t).or_insert(0)];
-                global_dsu.union(first_flat, f);
-                *used.entry(t).or_insert(0) += 1;
-            }
-        }
-    }
-
-    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    for i in 0..total_instances {
-        let root = global_dsu.find(i);
-        components.entry(root).or_default().push(i);
-    }
+    let imap = InstanceMap::new(&tiles);
+    let interp_refs: Vec<&Vec<Block>> = interpretations.iter().collect();
+    let components = imap.union_components(&interp_refs);
 
     if components.len() > 1 {
-        let mut partition: Vec<_> = components.into_values().collect();
-        partition.sort_by_key(|c| c[0]);
         let mut nodes = Vec::new();
-        for comp in partition {
-            let mut comp_tiles = Vec::new();
-            for &idx in &comp {
-                comp_tiles.push(instance_to_type[idx]);
-            }
-            comp_tiles.sort();
-            let mut comp_interp = BTreeSet::new();
-            for p in &interpretations {
-                let mut comp_blocks = Vec::new();
-                let mut used = HashMap::new();
-                for b in p {
-                    let b_tiles = b.tiles();
-                    let first_instance =
-                        flat_idx[&b_tiles[0]][*used.entry(b_tiles[0]).or_insert(0)];
-                    if comp.contains(&first_instance) {
-                        comp_blocks.push(b.clone());
-                    }
-                    for &t in &b_tiles {
-                        *used.entry(t).or_insert(0) += 1;
-                    }
-                }
-                comp_blocks.sort();
-                comp_interp.insert(comp_blocks);
-            }
+        for comp in &components {
+            let comp_tiles = imap.component_tiles(comp);
+            let comp_interp: BTreeSet<Vec<Block>> = interpretations
+                .iter()
+                .map(|p| imap.blocks_in_component(p, comp))
+                .collect();
             let comp_counts = counts_of(&comp_tiles);
             let comp_goals = component_goals(&counts, goals, &comp_counts);
             nodes.extend(build_tile_group(
@@ -830,20 +897,15 @@ fn build_tile_group(
                 comp_interp.into_iter().collect(),
                 &comp_goals,
                 live,
+                style,
             ));
         }
         return nodes;
     }
 
-    let mut sorted_block_sets: Vec<_> = interpretations
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    sorted_block_sets.sort();
-    if sorted_block_sets.len() == 1 {
+    if interpretations.len() == 1 {
         let mut view_node = Vec::new();
-        for b in &sorted_block_sets[0] {
+        for b in &interpretations[0] {
             view_node.push(Node::Block(b.clone()));
         }
         view_node.sort_by_key(|n| match n {
@@ -853,25 +915,19 @@ fn build_tile_group(
         return view_node;
     }
 
-    let mut views = Vec::new();
-    for p in sorted_block_sets {
-        let (acceptance, acceptance_count) = interpretation_acceptance(&p, &counts, goals, live);
-        let mut nodes = Vec::new();
-        for b in &p {
-            nodes.push(Node::Block(b.clone()));
-        }
-        nodes.sort_by_key(|n| match n {
-            Node::Block(b) => b.sort_key(),
-            _ => (0, 0),
-        });
-        views.push(View {
-            nodes,
-            acceptance,
-            acceptance_count,
-        });
-    }
-    // Better views first: broader acceptance wins.
-    views.sort_by(|a, b| b.acceptance_count.cmp(&a.acceptance_count));
+    let clustering = match style {
+        ViewStyle::Flat => (0..interpretations.len()).map(|i| vec![i]).collect(),
+        ViewStyle::Refined => greedy_clustering(&interpretations, &imap),
+    };
+    let views = clustered_views(
+        &interpretations,
+        &clustering,
+        &imap,
+        &counts,
+        goals,
+        live,
+        style,
+    );
 
     let stats = shape_stats_with_live(&counts, goals, live);
     vec![Node::Group(Box::new(TileGroup {
@@ -880,6 +936,295 @@ fn build_tile_group(
         stats,
         views,
     }))]
+}
+
+/// Whether the merged cluster still factors into independent
+/// sub-shapes; returns the component count when it does.
+fn merged_component_count(
+    interpretations: &[Vec<Block>],
+    imap: &InstanceMap,
+    a: &[usize],
+    b: &[usize],
+) -> Option<usize> {
+    let members: Vec<&Vec<Block>> = a
+        .iter()
+        .chain(b.iter())
+        .map(|&i| &interpretations[i])
+        .collect();
+    let n = imap.union_components(&members).len();
+    (n > 1).then_some(n)
+}
+
+/// Greedily clusters interpretations of a fully entangled group.
+/// Repeatedly merges the pair of clusters whose union keeps the
+/// most factored-out components (ties: smaller merged cluster,
+/// then lowest interpretation indices), until no merge leaves
+/// more than one component. The result is one maximal clustering;
+/// see `enumerate_clusterings` for all of them.
+fn greedy_clustering(interpretations: &[Vec<Block>], imap: &InstanceMap) -> Vec<Vec<usize>> {
+    let mut clusters: Vec<Vec<usize>> = (0..interpretations.len()).map(|i| vec![i]).collect();
+    loop {
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let Some(n_comps) =
+                    merged_component_count(interpretations, imap, &clusters[i], &clusters[j])
+                else {
+                    continue;
+                };
+                let size = clusters[i].len() + clusters[j].len();
+                let better = match best {
+                    None => true,
+                    Some((bn, bs, bi, bj)) => {
+                        n_comps > bn
+                            || (n_comps == bn && (size < bs || (size == bs && (i, j) < (bi, bj))))
+                    }
+                };
+                if better {
+                    best = Some((n_comps, size, i, j));
+                }
+            }
+        }
+        let Some((_, _, i, j)) = best else { break };
+        let merged = clusters.remove(j);
+        clusters[i].extend(merged);
+        clusters[i].sort_unstable();
+    }
+    clusters.sort_by_key(|c| c[0]);
+    clusters
+}
+
+/// Materializes a clustering of interpretations into views. A
+/// singleton cluster renders as its flat block list; a larger
+/// cluster factors out the components its members agree on and
+/// recurses into each (producing nested groups where members
+/// still disagree). A view's acceptance is the union of its
+/// member interpretations' acceptances.
+#[allow(clippy::too_many_arguments)]
+fn clustered_views(
+    interpretations: &[Vec<Block>],
+    clustering: &[Vec<usize>],
+    imap: &InstanceMap,
+    counts: &[u8; 34],
+    goals: &[(u8, u8)],
+    live: &[u8; 34],
+    style: ViewStyle,
+) -> Vec<View> {
+    let mut views = Vec::new();
+    for cluster in clustering {
+        let mut acc = BTreeSet::new();
+        for &m in cluster {
+            let (a, _) = interpretation_acceptance(&interpretations[m], counts, goals, live);
+            acc.extend(a);
+        }
+        let acceptance: Vec<u8> = acc.into_iter().collect();
+        let acceptance_count = weigh(&acceptance, live);
+
+        let nodes = if cluster.len() == 1 {
+            let mut nodes: Vec<Node> = interpretations[cluster[0]]
+                .iter()
+                .map(|b| Node::Block(b.clone()))
+                .collect();
+            nodes.sort_by_key(|n| match n {
+                Node::Block(b) => b.sort_key(),
+                _ => (0, 0),
+            });
+            nodes
+        } else {
+            let members: Vec<&Vec<Block>> = cluster.iter().map(|&i| &interpretations[i]).collect();
+            let mut nodes = Vec::new();
+            for comp in &imap.union_components(&members) {
+                let comp_tiles = imap.component_tiles(comp);
+                let comp_interp: BTreeSet<Vec<Block>> = members
+                    .iter()
+                    .map(|p| imap.blocks_in_component(p, comp))
+                    .collect();
+                let comp_counts = counts_of(&comp_tiles);
+                let comp_goals = component_goals(counts, goals, &comp_counts);
+                nodes.extend(build_tile_group(
+                    comp_tiles,
+                    comp_interp.into_iter().collect(),
+                    &comp_goals,
+                    live,
+                    style,
+                ));
+            }
+            nodes
+        };
+        views.push(View {
+            nodes,
+            acceptance,
+            acceptance_count,
+        });
+    }
+    // Better views first: broader acceptance wins.
+    views.sort_by(|a, b| b.acceptance_count.cmp(&a.acceptance_count));
+    views
+}
+
+/// The interpretations of a flat multi-view group, recovered
+/// from its views. Returns `None` if any view contains a nested
+/// group (i.e. the group was already refined).
+fn flat_interpretations(tg: &TileGroup) -> Option<Vec<Vec<Block>>> {
+    tg.views
+        .iter()
+        .map(|v| {
+            let mut blocks = Vec::with_capacity(v.nodes.len());
+            for node in &v.nodes {
+                match node {
+                    Node::Block(b) => blocks.push(b.clone()),
+                    Node::Group(_) => return None,
+                }
+            }
+            blocks.sort();
+            Some(blocks)
+        })
+        .collect()
+}
+
+/// All maximal clusterings of a flat group's views. Each
+/// clustering is a partition of view indices; every
+/// non-singleton cluster still factors into more than one
+/// independent component, and no two clusters can be merged
+/// without collapsing to a single component. Several maximal
+/// clusterings exist exactly when the tie the `Refined` style
+/// breaks greedily is real, letting a client pick its own
+/// winner via `apply_clustering`. Returns an empty list for
+/// groups that are not flat multi-view groups.
+///
+/// This is deliberately a separate entry point so the (worst
+/// case exponential) enumeration only runs when a client asks
+/// for it.
+pub fn enumerate_clusterings(tg: &TileGroup) -> Vec<Vec<Vec<usize>>> {
+    let Some(interpretations) = flat_interpretations(tg) else {
+        return vec![];
+    };
+    let k = interpretations.len();
+    if !(2..=64).contains(&k) {
+        return vec![];
+    }
+    let imap = InstanceMap::new(&tg.tiles);
+    let mut enumerator = ClusteringEnumerator {
+        interpretations: &interpretations,
+        imap: &imap,
+        valid_cache: HashMap::new(),
+        results: Vec::new(),
+    };
+    enumerator.grow(0, &mut Vec::new());
+
+    let mut results: Vec<Vec<Vec<usize>>> = enumerator
+        .results
+        .iter()
+        .map(|clusters| {
+            clusters
+                .iter()
+                .map(|&mask| (0..k).filter(|i| mask & (1 << i) != 0).collect())
+                .collect()
+        })
+        .collect();
+    results.sort();
+    results
+}
+
+/// Enumerates every partition of interpretation indices into
+/// valid clusters exactly once (elements are placed in index
+/// order, so each partition has a unique construction path),
+/// keeping the maximal ones. Cluster validity is downward
+/// closed — removing a member never entangles a cluster that
+/// factored — which makes the incremental validity check while
+/// growing both sound and complete.
+struct ClusteringEnumerator<'a> {
+    interpretations: &'a [Vec<Block>],
+    imap: &'a InstanceMap,
+    valid_cache: HashMap<u64, bool>,
+    results: Vec<Vec<u64>>,
+}
+
+impl ClusteringEnumerator<'_> {
+    /// Whether this member set may form one cluster: singletons
+    /// always, larger sets only if they still factor into more
+    /// than one component.
+    fn valid(&mut self, mask: u64) -> bool {
+        if mask.count_ones() <= 1 {
+            return true;
+        }
+        if let Some(&v) = self.valid_cache.get(&mask) {
+            return v;
+        }
+        let members: Vec<&Vec<Block>> = (0..self.interpretations.len())
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| &self.interpretations[i])
+            .collect();
+        let v = self.imap.union_components(&members).len() > 1;
+        self.valid_cache.insert(mask, v);
+        v
+    }
+
+    fn grow(&mut self, next: usize, clusters: &mut Vec<u64>) {
+        if next == self.interpretations.len() {
+            let mut maximal = true;
+            'pairs: for i in 0..clusters.len() {
+                for j in (i + 1)..clusters.len() {
+                    if self.valid(clusters[i] | clusters[j]) {
+                        maximal = false;
+                        break 'pairs;
+                    }
+                }
+            }
+            if maximal {
+                self.results.push(clusters.clone());
+            }
+            return;
+        }
+        let bit = 1_u64 << next;
+        for idx in 0..clusters.len() {
+            let grown = clusters[idx] | bit;
+            if self.valid(grown) {
+                clusters[idx] = grown;
+                self.grow(next + 1, clusters);
+                clusters[idx] &= !bit;
+            }
+        }
+        clusters.push(bit);
+        self.grow(next + 1, clusters);
+        clusters.pop();
+    }
+}
+
+/// Rebuilds a flat multi-view group's views according to a
+/// caller-chosen `clustering` of its view indices (e.g. one of
+/// `enumerate_clusterings`' results). Nested groups produced for
+/// intra-cluster disagreements are built with `ViewStyle::Flat`
+/// so the caller can keep applying its own clustering choices
+/// level by level. `live` supplies remaining-copy weights for
+/// acceptance counts (pass `4 - hand_count` per tile type, or
+/// derive it from the group alone if no hand context exists).
+/// Returns the group unchanged if it is not a flat multi-view
+/// group.
+pub fn apply_clustering(tg: &TileGroup, clustering: &[Vec<usize>], live: &[u8; 34]) -> TileGroup {
+    let Some(interpretations) = flat_interpretations(tg) else {
+        return tg.clone();
+    };
+    if interpretations.len() < 2 {
+        return tg.clone();
+    }
+    let counts = counts_of(&tg.tiles);
+    let imap = InstanceMap::new(&tg.tiles);
+    let views = clustered_views(
+        &interpretations,
+        clustering,
+        &imap,
+        &counts,
+        &tg.goals,
+        live,
+        ViewStyle::Flat,
+    );
+    TileGroup {
+        tiles: tg.tiles.clone(),
+        goals: tg.goals.clone(),
+        stats: tg.stats.clone(),
+        views,
+    }
 }
 
 #[cfg(test)]
@@ -1032,6 +1377,170 @@ mod tests {
         assert!(ukeire.contains(&tu8!(6p)));
         let ukeire = Block::Isolated(tu8!(E)).ukeire();
         assert_eq!(ukeire.into_iter().collect::<Vec<_>>(), tu8![E,]);
+    }
+
+    #[test]
+    fn refined_views_factor_common_blocks() {
+        // 2344556m at (2, 1) has three interpretations; two of
+        // them share [234m] and only disagree about 4556m, so
+        // refinement folds them into one view with a nested
+        // group, while the third ((2m)[345m][456m]) overlaps
+        // both and stays flat.
+        let tiles = hand("2344556m").unwrap();
+        let root = analyze_hand_styled(&tiles, 2, 1, ViewStyle::Refined);
+        assert_eq!(root.views.len(), 2);
+
+        let clustered = root
+            .views
+            .iter()
+            .find(|v| v.nodes.iter().any(|n| matches!(n, Node::Group(_))))
+            .expect("one refined view should contain a nested group");
+        assert!(
+            clustered
+                .nodes
+                .iter()
+                .any(|n| matches!(n, Node::Block(Block::Shuntsu(t)) if *t == tu8!(2m))),
+            "the shared [234m] block should be factored out"
+        );
+        let sub = clustered
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group(tg) => Some(tg),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(counts_of(&sub.tiles), counts_of(&hand_tiles("4556m")));
+        assert_eq!(sub.views.len(), 2);
+
+        // Flat mode still exposes one view per interpretation.
+        let flat = analyze_hand_styled(&tiles, 2, 1, ViewStyle::Flat);
+        assert_eq!(flat.views.len(), 3);
+
+        // Refinement re-arranges presentation only: the union of
+        // view acceptances must not change.
+        let acc_union = |tg: &TileGroup| {
+            let mut set = BTreeSet::new();
+            for v in &tg.views {
+                set.extend(v.acceptance.iter().copied());
+            }
+            set
+        };
+        assert_eq!(acc_union(&root), acc_union(&flat));
+        assert_eq!(root.stats, flat.stats);
+    }
+
+    #[test]
+    fn refined_views_still_partition_tiles() {
+        for (hand_str, mg, pg) in [
+            ("1112345678999m", 4, 1),
+            ("2344556m123p789s1z", 4, 1),
+            ("2245667m789p11s", 4, 0),
+            ("11223344556677m", 4, 1),
+        ] {
+            let tiles = hand(hand_str).unwrap();
+            let root = analyze_hand_styled(&tiles, mg, pg, ViewStyle::Refined);
+            assert_views_partition(&root);
+        }
+    }
+
+    #[test]
+    fn refined_nine_gates_is_compact() {
+        let tiles = hand("1112345678999m").unwrap();
+        let flat = analyze_hand_styled(&tiles, 4, 1, ViewStyle::Flat);
+        let refined = analyze_hand_styled(&tiles, 4, 1, ViewStyle::Refined);
+        assert!(flat.views.len() >= 10);
+        assert!(
+            refined.views.len() < flat.views.len(),
+            "refinement should compress {} flat views, got {}",
+            flat.views.len(),
+            refined.views.len()
+        );
+        assert!(
+            refined
+                .views
+                .iter()
+                .any(|v| v.nodes.iter().any(|n| matches!(n, Node::Group(_))))
+        );
+    }
+
+    #[test]
+    fn enumerate_and_apply_clusterings() {
+        // 2344556m at (2, 1): the only mergeable pair is the two
+        // interpretations sharing [234m], so exactly one maximal
+        // clustering exists, and applying it reproduces the
+        // Refined tree.
+        let tiles = hand("2344556m").unwrap();
+        let flat = analyze_hand_styled(&tiles, 2, 1, ViewStyle::Flat);
+        let clusterings = enumerate_clusterings(&flat);
+        assert_eq!(clusterings.len(), 1);
+        let clustering = &clusterings[0];
+        assert_eq!(clustering.len(), 2);
+        assert!(clustering.iter().any(|c| c.len() == 2));
+
+        let live = live_counts(&counts_of(&flat.tiles));
+        let refined = apply_clustering(&flat, clustering, &live);
+        assert_eq!(
+            refined,
+            analyze_hand_styled(&tiles, 2, 1, ViewStyle::Refined)
+        );
+
+        // Nine gates has genuinely ambiguous clusterings — that
+        // is the tie the greedy heuristic breaks.
+        let tiles = hand("1112345678999m").unwrap();
+        let flat = analyze_hand_styled(&tiles, 4, 1, ViewStyle::Flat);
+        let clusterings = enumerate_clusterings(&flat);
+        assert!(
+            clusterings.len() > 1,
+            "expected multiple maximal clusterings, got {}",
+            clusterings.len()
+        );
+        for clustering in &clusterings {
+            let mut indices: Vec<usize> = clustering.iter().flatten().copied().collect();
+            indices.sort_unstable();
+            assert_eq!(indices, (0..flat.views.len()).collect::<Vec<_>>());
+            let refined = apply_clustering(&flat, clustering, &live);
+            assert_views_partition(&refined);
+        }
+    }
+
+    #[test]
+    fn enumerate_clusterings_is_lazy_and_safe_on_refined_groups() {
+        let tiles = hand("2344556m").unwrap();
+        let refined = analyze_hand_styled(&tiles, 2, 1, ViewStyle::Refined);
+        // A refined group contains nested groups, so it is not a
+        // valid enumeration target.
+        assert!(enumerate_clusterings(&refined).is_empty());
+    }
+
+    fn hand_tiles(hand_str: &str) -> Vec<u8> {
+        let counts = hand(hand_str).unwrap();
+        let mut tiles = Vec::new();
+        for (t, &c) in counts.iter().enumerate() {
+            for _ in 0..c {
+                tiles.push(t as u8);
+            }
+        }
+        tiles
+    }
+
+    fn assert_views_partition(tg: &TileGroup) {
+        for view in &tg.views {
+            let mut got: Vec<u8> = Vec::new();
+            for node in &view.nodes {
+                match node {
+                    Node::Block(b) => got.extend(b.tiles()),
+                    Node::Group(sub) => {
+                        got.extend(sub.tiles.iter().copied());
+                        assert_views_partition(sub);
+                    }
+                }
+            }
+            got.sort_unstable();
+            let mut want = tg.tiles.clone();
+            want.sort_unstable();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

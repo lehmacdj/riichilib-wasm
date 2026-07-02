@@ -66,6 +66,17 @@ test('123789m', 2, 0);
 test('123m456p789s11z', 4, 0);
 test('45666p77z', 2, 1);
 
+console.log("\n--- Testing refined analyzeHand ---");
+{
+    const flat = analyzeHand('1112345678999m', 4, 1);
+    const refined = analyzeHand('1112345678999m', 4, 1, true);
+    const nested = refined.views.some(v => v.nodes.some(n => 'Group' in n));
+    console.log(`nine gates: ${flat.views.length} flat views -> ${refined.views.length} refined views`);
+    console.log(nested
+        ? "✓ Correct: refined views contain nested groups"
+        : "✗ Error: expected nested groups in refined views");
+}
+
 console.log("\n--- Testing shapeStats WASM Binding ---");
 for (const [hand, mg, pg] of [["46m", 1, 0], ["45m", 1, 0], ["4556m", 1, 1]]) {
     const s = shapeStats(hand, mg, pg);

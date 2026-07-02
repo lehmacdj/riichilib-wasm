@@ -1,5 +1,7 @@
 use clap::Parser;
-use riichi::algo::structure::{Block, Node, TileGroup, analyze_hand, shape_distance};
+use riichi::algo::structure::{
+    Block, Node, TileGroup, ViewStyle, analyze_hand_styled, shape_distance,
+};
 use riichi::hand::hand;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -11,9 +13,12 @@ LEGEND:
   [234m] [55m]   complete block (mentsu / pair)
   (46m) (5m)     partial block (taatsu / isolated tile)
   Group          tiles whose shanten-optimal interpretations overlap;
-                 each View is one interpretation. The group keeps every
-                 view's potential at once, so its acceptance is at least
-                 as wide as any single view's.
+                 each View is one interpretation (or, by default, a
+                 cluster of interpretations with their shared blocks
+                 factored out and disagreements nested as sub-groups;
+                 pass --flat for one view per interpretation). The
+                 group keeps every view's potential at once, so its
+                 acceptance is at least as wide as any single view's.
   goals 2m:0|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
                  to its parent; several can be optimal simultaneously,
@@ -37,6 +42,11 @@ struct Args {
     /// Pair goal (default: derived from hand size)
     #[arg(long)]
     pg: Option<u8>,
+
+    /// One view per interpretation instead of factoring shared
+    /// blocks out into nested groups
+    #[arg(long)]
+    flat: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +113,12 @@ fn main() {
     let mg = args.mg.unwrap_or(default_mg).min(4);
     let pg = args.pg.unwrap_or(default_pg).min(1);
 
-    let root = analyze_hand(&tehai, mg, pg);
+    let style = if args.flat {
+        ViewStyle::Flat
+    } else {
+        ViewStyle::Refined
+    };
+    let root = analyze_hand_styled(&tehai, mg, pg, style);
 
     let style = ColorStyle::detect();
     let mut out = String::new();
@@ -299,7 +314,7 @@ mod tests {
 
     fn render(hand_str: &str, mg: u8, pg: u8) -> String {
         let tehai = hand(hand_str).unwrap();
-        let root = analyze_hand(&tehai, mg, pg);
+        let root = analyze_hand_styled(&tehai, mg, pg, ViewStyle::Refined);
         let mut out = String::new();
         render_group(&mut out, &root, 0, ColorStyle::disabled());
         out
