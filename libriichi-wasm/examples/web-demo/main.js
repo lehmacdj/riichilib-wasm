@@ -30,27 +30,41 @@ async function run() {
     analyzeBtn.click();
 }
 
+function formatGoals(goals) {
+    return goals.map(([m, p]) => p > 0 ? `${m}m+${p}p` : `${m}m`).join(' | ');
+}
+
+function formatAcceptance(label, tiles, count) {
+    if (!tiles || tiles.length === 0) return '';
+    return `  ${label}=${formatTiles(tiles)}{${count}}`;
+}
+
 function renderGroup(tg) {
     const container = document.createElement('div');
     container.className = 'group-node';
 
     const header = document.createElement('div');
     header.className = 'group-header';
-    header.textContent = `Group: ${formatTiles(tg.tiles)} [M=${tg.goal[0]}, P=${tg.goal[1]}]`;
+    header.textContent =
+        `Group: ${formatTiles(tg.tiles)} [${formatGoals(tg.goals)}]`
+        + ` dist=${tg.stats.distance}`
+        + formatAcceptance('acc', tg.stats.acceptance, tg.stats.acceptance_count)
+        + formatAcceptance('imp', tg.stats.improvements, tg.stats.improvement_count);
     container.appendChild(header);
 
     tg.views.forEach((view, i) => {
         const viewDiv = document.createElement('div');
         viewDiv.className = 'view-node';
-        
+
         if (tg.views.length > 1) {
             const label = document.createElement('div');
             label.className = 'view-label';
-            label.textContent = `View ${i + 1}`;
+            label.textContent = `View ${i + 1}`
+                + formatAcceptance('acc', view.acceptance, view.acceptance_count);
             viewDiv.appendChild(label);
         }
 
-        view.forEach(node => {
+        view.nodes.forEach(node => {
             if ('Block' in node) {
                 const blockSpan = document.createElement('span');
                 blockSpan.className = 'block-node';

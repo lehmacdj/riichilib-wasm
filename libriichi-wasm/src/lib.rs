@@ -2,7 +2,7 @@ use wasm_bindgen::prelude::*;
 
 use riichi::algo::point::Point;
 use riichi::algo::shanten;
-use riichi::algo::structure::analyze_hand;
+use riichi::algo::structure::{analyze_hand, shape_stats};
 use riichi::hand::hand;
 use riichi::state::{ActionCandidate, PlayerState};
 
@@ -23,6 +23,17 @@ pub fn wasm_analyze_hand(hand_str: &str, mg: u8, pg: u8) -> Result<JsValue, JsEr
     let tiles = hand(hand_str).map_err(|e| JsError::new(&e.to_string()))?;
     let root = analyze_hand(&tiles, mg, pg);
     serde_wasm_bindgen::to_value(&root).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Acceptance metrics for a shape toward a (mentsu, pair) goal:
+/// distance (tiles needed), acceptance tiles (draws that reduce
+/// the distance) and improvement tiles (draws that widen the
+/// acceptance), each with live-copy weighted counts.
+#[wasm_bindgen(js_name = "shapeStats")]
+pub fn wasm_shape_stats(hand_str: &str, mg: u8, pg: u8) -> Result<JsValue, JsError> {
+    let tiles = hand(hand_str).map_err(|e| JsError::new(&e.to_string()))?;
+    let stats = shape_stats(&tiles, &[(mg, pg)]);
+    serde_wasm_bindgen::to_value(&stats).map_err(|e| JsError::new(&e.to_string()))
 }
 
 /// Calculate shanten from a tenhou-format hand string

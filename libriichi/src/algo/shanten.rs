@@ -49,8 +49,12 @@ pub fn ensure_init() {
 }
 
 fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
-    let m = m.min(4);
     let tab = SUHAI_TABLE.get(index).copied().unwrap_or_default();
+    add_tab(lhs, &tab, m);
+}
+
+fn add_tab(lhs: &mut [u8; 10], tab: &[u8; 10], m: usize) {
+    let m = m.min(4);
 
     for j in (5..=(5 + m)).rev() {
         let mut sht = (lhs[j] + tab[0]).min(lhs[0] + tab[j]);
@@ -69,6 +73,9 @@ fn add_suhai(lhs: &mut [u8; 10], index: usize, m: usize) {
     }
 }
 
+/// Fast path for `calc_normal`: only the pair-inclusive entry
+/// for exactly `m` mentsu is needed, because jihai is merged
+/// last and nothing reads the other entries afterwards.
 fn add_jihai(lhs: &mut [u8; 10], index: usize, m: usize) {
     let m = m.min(4);
     let tab = JIHAI_TABLE.get(index).copied().unwrap_or_default();
@@ -79,6 +86,14 @@ fn add_jihai(lhs: &mut [u8; 10], index: usize, m: usize) {
         sht = sht.min(lhs[k] + tab[j - k]).min(lhs[j - k] + tab[k]);
     }
     lhs[j] = sht;
+}
+
+/// Full merge of the jihai cost table, updating both the
+/// pair-free and pair-inclusive entries. Required by
+/// `calc_best_for_goal`, which may read a pair-free entry.
+fn add_jihai_full(lhs: &mut [u8; 10], index: usize, m: usize) {
+    let tab = JIHAI_TABLE.get(index).copied().unwrap_or_default();
+    add_tab(lhs, &tab, m);
 }
 
 pub fn sum_tiles(tiles: &[u8]) -> usize {
@@ -110,7 +125,7 @@ pub fn calc_best_for_goal(tiles: &[u8; 34], mg: u8, pg: u8) -> i8 {
         .unwrap_or_default();
     add_suhai(&mut ret, sum_tiles(&tiles[9..2 * 9]), mg);
     add_suhai(&mut ret, sum_tiles(&tiles[2 * 9..3 * 9]), mg);
-    add_jihai(&mut ret, sum_tiles(&tiles[3 * 9..]), mg);
+    add_jihai_full(&mut ret, sum_tiles(&tiles[3 * 9..]), mg);
 
     let offset = if pg > 0 { 5 } else { 0 };
     (ret[offset + mg] as i8) - 1
