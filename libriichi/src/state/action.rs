@@ -167,13 +167,13 @@ impl PlayerState {
                 use crate::chi_type::ChiType;
                 match ChiType::new(consumed, pai) {
                     ChiType::Low => {
-                        ensure!(cans.can_chi_low, "cannot chi low")
+                        ensure!(cans.can_chi_low, "cannot chi low");
                     }
                     ChiType::Mid => {
-                        ensure!(cans.can_chi_mid, "cannot chi mid")
+                        ensure!(cans.can_chi_mid, "cannot chi mid");
                     }
                     ChiType::High => {
-                        ensure!(cans.can_chi_high, "cannot chi high")
+                        ensure!(cans.can_chi_high, "cannot chi high");
                     }
                 }
             }
