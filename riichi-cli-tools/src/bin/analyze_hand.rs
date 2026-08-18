@@ -33,9 +33,11 @@ LEGEND:
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
                  line ends with the plan's committed acceptance
-                 (widest first). Plans belong to a view: with
-                 several views, each lists its own plans under its
-                 header. Under a multi-goal group, plan rows read
+                 (widest first). Plans belong to a view (one block
+                 reading of the tiles); when several views survive,
+                 their plans are listed together in view order —
+                 rows name their shapes, so each stands alone.
+                 Under a multi-goal group, plan rows read
                  'goal = ...' and a goal with no row cannot be
                  reached through that view's shape boundaries.
                  By default (--mode=plan) each plan is its own
@@ -274,20 +276,11 @@ fn render_group(
             Some(share) => vec![share],
             None => tg.goals.clone(),
         };
-        if let [view] = views[..] {
+        // No View headers: plan rows name their shapes, so rows
+        // from different block readings stay unambiguous listed
+        // together; view order keeps each reading's rows adjacent.
+        for view in &views {
             render_view_plans(out, &view.nodes, &goals, indent_level + 1, opts);
-            return;
-        }
-        for (i, view) in views.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "{}{}{} {}",
-                indent,
-                DETAIL_LINE_INDENT,
-                opts.color.neutral("View"),
-                i + 1,
-            );
-            render_view_plans(out, &view.nodes, &goals, indent_level + 2, opts);
         }
         return;
     }
@@ -859,6 +852,18 @@ mod tests {
         assert!(!out.contains("Group: 77p"), "output:\n{out}");
         assert!(!out.contains("Group: 34m"), "output:\n{out}");
         assert!(!out.contains("Group: 23s"), "output:\n{out}");
+        // ...views are merged rather than nested: no View
+        // headers, with rows from different block readings of
+        // the same tiles listed together in view order...
+        assert!(!out.contains("View"), "output:\n{out}");
+        assert!(
+            collapsed.contains("Plan: 23s→1m:1 55779s→1m:1"),
+            "output:\n{out}"
+        );
+        assert!(
+            collapsed.contains("Plan: 235s→1m:1 5779s→1m:1"),
+            "output:\n{out}"
+        );
         // ...and committing to 2m+1p keeps only the view that
         // serves it, whose lone plan line follows the header
         // directly.
