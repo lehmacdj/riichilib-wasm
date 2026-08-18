@@ -22,10 +22,14 @@ LEGEND:
                  acceptance is at least as wide as any single view's.
                  Views that only arise because cutting the tiles is
                  optimal are hidden; pass --all-views to show them.
+                 A group whose only visible reading is one block
+                 renders as that block's token with the group's
+                 goals and stats.
   goals cut|2m|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
                  to its parent; several can be optimal simultaneously.
                  ':N' marks a share N tiles away (omitted when 0);
+                 the group's own distance is the smallest of them.
                  'cut' means the group contributes nothing
   Plan           one jointly feasible split of a goal across the
                  sibling shapes of a view; each cell assigns one
@@ -37,9 +41,6 @@ LEGEND:
                  reading of the tiles); when several views survive,
                  their plans are listed together in view order —
                  rows name their shapes, so each stands alone.
-                 Under a multi-goal group, plan rows read
-                 'goal = ...' and a goal with no row cannot be
-                 reached through that view's shape boundaries.
                  By default (--mode=plan) each plan is its own
                  subtree: every group below is committed to its
                  share (Group: 23s →1m:1), with views, sub-plans
@@ -51,15 +52,16 @@ LEGEND:
                  would hold a single plan is pre-expanded: that
                  plan's cells replace the shape's cell in the
                  parent row (pass --all-views to expand
-                 everything). With --mode=shape the tree follows the
-                 shapes instead: each group renders once with all
-                 of its views uncommitted, and a view's plans are
-                 annotated as 'Plans:' rows above its shapes
-  dist=N         tiles that must be drawn to reach the goal (0 = done)
-  acc=tiles{N}   tiles that reduce dist; N counts live copies
-                 (4 minus copies already in the hand)
-  imp=tiles{N}   tiles that don't reduce dist but strictly widen the
-                 weighted acceptance (second-order improvement)";
+                 everything). --mode=shape omits plans and follows
+                 the shapes instead: each group renders once with
+                 all of its views uncommitted — the structural
+                 complement to the plan tree
+  acc=tiles{N}   tiles that bring the shape closer to a goal share;
+                 N counts live copies (4 minus copies already in
+                 the hand)
+  imp=tiles{N}   tiles that don't shorten the path but strictly
+                 widen the weighted acceptance (second-order
+                 improvement)";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, after_help = LEGEND)]
@@ -87,8 +89,8 @@ struct Args {
 
     /// Output organization: 'plan' branches by plan, each plan
     /// becoming a subtree whose groups are committed to their
-    /// shares; 'shape' renders each group once with all of its
-    /// views and annotates plans as rows
+    /// shares; 'shape' omits plans and renders each group once
+    /// with all of its views
     #[arg(long, value_enum, default_value = "plan")]
     mode: Mode,
 }
@@ -100,8 +102,7 @@ enum Mode {
     /// and stats to the committed choice
     Plan,
     /// The tree follows the shapes: each group renders once
-    /// with all of its views uncommitted, plans annotated as
-    /// 'Plans:' rows
+    /// with all of its views uncommitted and no plan lines
     Shape,
 }
 
@@ -260,6 +261,18 @@ fn render_group(
         Some(share) => committed_summary(tg, share, opts),
         None => group_summary(tg, opts.color),
     };
+    let views = visible_views(tg, opts.all_views, committed);
+
+    // A group whose sole visible reading is a single block is
+    // that block: its token replaces the Group header and the
+    // one-line body restating the same tiles.
+    if let [view] = views[..]
+        && let [Node::Block(b)] = view.nodes.as_slice()
+    {
+        let _ = writeln!(out, "{}{}  {}", indent, format_block_token(b), summary);
+        return;
+    }
+
     let _ = writeln!(
         out,
         "{}{}: {}  {}",
@@ -271,8 +284,6 @@ fn render_group(
     if committed == Some((0, 0)) {
         return;
     }
-
-    let views = visible_views(tg, opts.all_views, committed);
 
     if opts.mode == Mode::Plan {
         let goals = match committed {
@@ -289,7 +300,6 @@ fn render_group(
     }
 
     if let [view] = views[..] {
-        render_plans(out, &view.nodes, &tg.goals, indent_level + 1, opts);
         render_nodes(out, &view.nodes, indent_level + 1, opts);
         return;
     }
@@ -304,7 +314,6 @@ fn render_group(
             i + 1,
             format_acceptance("acc", &view.acceptance, view.acceptance_count, opts.color),
         );
-        render_plans(out, &view.nodes, &tg.goals, indent_level + 2, opts);
         render_nodes(out, &view.nodes, indent_level + 2, opts);
     }
 }
@@ -492,86 +501,6 @@ fn render_nodes_committed(
     flush(out, &mut pending);
 }
 
-/// Prints the jointly feasible splits of the parent's goals
-/// across a view's sibling shapes, one self-contained row per
-/// plan: every cell names the shape and the share it takes
-/// (`2355779s→2m:2`), so no cross-referencing with the groups
-/// below is needed. Only rendered when at least two siblings
-/// are groups: with fewer there is no entanglement to explain.
-/// Rows are prefixed with the goal they split when the parent
-/// has several goal shares of its own.
-fn render_plans(
-    out: &mut String,
-    nodes: &[Node],
-    goals: &[(u8, u8)],
-    indent_level: usize,
-    opts: RenderOpts,
-) {
-    let group_children = nodes.iter().filter(|n| matches!(n, Node::Group(_))).count();
-    if group_children < 2 {
-        return;
-    }
-    let plans: Vec<Plan> = enumerate_plans_with_live(nodes, goals, &opts.live)
-        .into_iter()
-        .filter(|p| p.goal != (0, 0))
-        .collect();
-    if plans.is_empty() {
-        return;
-    }
-
-    let rows: Vec<Vec<String>> = plans.iter().map(|plan| plan_cells(nodes, plan)).collect();
-    let goal_cells: Option<Vec<String>> = (goals.len() > 1).then(|| {
-        plans
-            .iter()
-            .map(|p| format_share(p.goal, p.dists.iter().sum()))
-            .collect()
-    });
-
-    // Pad by chars, not bytes: cells contain multi-byte '→'.
-    let width = |s: &str| s.chars().count();
-    let mut widths = vec![0_usize; nodes.len()];
-    for row in &rows {
-        for (w, cell) in widths.iter_mut().zip(row) {
-            *w = (*w).max(width(cell));
-        }
-    }
-    let goal_width = goal_cells
-        .iter()
-        .flatten()
-        .map(|c| width(c))
-        .max()
-        .unwrap_or(0);
-
-    let label = "Plans:";
-    let indent = DETAIL_LINE_INDENT.repeat(indent_level);
-    for (i, row) in rows.iter().enumerate() {
-        let head = if i == 0 {
-            opts.color.neutral(label)
-        } else {
-            " ".repeat(label.len())
-        };
-        let mut line = format!("{indent}{head} ");
-        if let Some(goal_cells) = &goal_cells {
-            let cell = &goal_cells[i];
-            let pad = " ".repeat(goal_width - width(cell));
-            let _ = write!(line, "{} = ", opts.color.neutral(format!("{cell}{pad}")));
-        }
-        let cells = row
-            .iter()
-            .zip(&widths)
-            .map(|(cell, &w)| format!("{cell}{}", " ".repeat(w - width(cell))))
-            .collect::<Vec<_>>()
-            .join("  ");
-        let acc = format_acceptance(
-            "acc",
-            &plans[i].acceptance,
-            plans[i].acceptance_count,
-            opts.color,
-        );
-        let _ = writeln!(out, "{}{}  {}", line, cells, acc);
-    }
-}
-
 /// A block's self-evident share: complete blocks imply what
 /// they contribute, so plan cells leave them unannotated.
 fn natural_share(node: &Node) -> Option<(u8, u8)> {
@@ -580,17 +509,6 @@ fn natural_share(node: &Node) -> Option<(u8, u8)> {
         Node::Block(Block::Pair(_)) => Some((0, 1)),
         _ => None,
     }
-}
-
-/// One plan as self-contained cells, each fusing a sibling with
-/// the share it takes (`2355779s→2m:2`); complete blocks taking
-/// their natural share stay bare tokens.
-fn plan_cells(nodes: &[Node], plan: &Plan) -> Vec<String> {
-    nodes
-        .iter()
-        .zip(plan.shares.iter().zip(&plan.dists))
-        .map(|(node, (&share, &d))| format_plan_cell(node, share, d))
-        .collect()
 }
 
 fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8) -> String {
@@ -668,26 +586,16 @@ fn group_summary(tg: &TileGroup, style: ColorStyle) -> String {
     for &t in &tg.tiles {
         counts[t as usize] += 1;
     }
-    // With several valid goal shares, distances can differ per
-    // share (e.g. mentsu-only already met, pair share one away),
-    // so annotate shares that are not yet met.
+    // Every share carries its own distance as ':N' (omitted at
+    // 0); the group's distance is their minimum, so no separate
+    // dist field is needed.
     let goals = tg
         .goals
         .iter()
-        .map(|&(m, p)| {
-            if tg.goals.len() > 1 {
-                format_share((m, p), shape_distance(&counts, m, p))
-            } else {
-                format_goal(m, p)
-            }
-        })
+        .map(|&(m, p)| format_share((m, p), shape_distance(&counts, m, p)))
         .collect::<Vec<_>>()
         .join("|");
-    let mut summary = format!(
-        "{} dist={}",
-        style.neutral(format!("goals {goals}")),
-        tg.stats.distance,
-    );
+    let mut summary = style.neutral(format!("goals {goals}"));
     if !tg.stats.acceptance.is_empty() {
         let _ = write!(
             summary,
@@ -855,31 +763,31 @@ mod tests {
     }
 
     #[test]
-    fn plan_rows_show_joint_goal_splits() {
+    fn shape_mode_shows_structure_without_plans() {
         let out = render("34789m77p2355779s", 4, 1);
         let collapsed = collapse(&out);
-        // 77p taking the pair entangles with the souzu shape
-        // going pure-mentsu...
+        // Plans are plan mode's job; shape mode is structure
+        // only, with per-share distances on the goals line.
+        assert!(!out.contains("Plan"), "output:\n{out}");
+        assert!(!out.contains("dist="), "output:\n{out}");
+        // Single-block groups collapse onto one line under
+        // their block token...
         assert!(
-            collapsed.contains("34m→1m:1 [789m] 77p→1p 2355779s→2m:2"),
-            "output:\n{out}"
-        );
-        // ...while cutting 34m costs a step elsewhere.
-        assert!(
-            collapsed.contains("34m→cut [789m] 77p→1p 2355779s→3m:3"),
-            "output:\n{out}"
-        );
-        // Nested multi-goal groups prefix rows with the goal
-        // being split; the souzu group can hand the pair to
-        // 55779s or take two mentsu without it.
-        assert!(
-            collapsed.contains("1m+1p:1 = 23s→1m:1 55779s→1p"),
+            collapsed.contains("(34m) goals cut|1m:1 acc=25m{8} imp=34m{6}"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("2m:2 = 23s→1m:1 55779s→1m:1"),
+            collapsed.contains("[77p] goals cut|1p|1m:1"),
             "output:\n{out}"
         );
+        assert!(!out.contains("Group: 34m"), "output:\n{out}");
+        // ...while groups with several readings keep their
+        // View structure.
+        assert!(
+            collapsed.contains("Group: 2355779s goals 1m+1p:1|2m:2|2m+1p:2|3m:3"),
+            "output:\n{out}"
+        );
+        assert!(out.contains("View 1"), "output:\n{out}");
     }
 
     #[test]
@@ -891,26 +799,17 @@ mod tests {
         // remaining view should (those were all cut-only).
         assert!(!out.contains("View 1  acc=-"), "output:\n{out}");
         assert!(!out.contains("View 2  acc=-"), "output:\n{out}");
-        // 34m collapses to a single view, so no View headers.
+        // 34m collapses to a single one-block view, so it
+        // renders as its token, without a Group header.
         let collapsed = collapse(&out);
         assert!(
-            collapsed.contains("Group: 34m goals cut|1m:1 dist=0 acc=25m{8} imp=34m{6}\n(34m)"),
+            collapsed.contains("(34m) goals cut|1m:1 acc=25m{8} imp=34m{6}"),
             "output:\n{out}"
         );
 
         let all = render_opts("34789m77p2355779s", 4, 1, true, Mode::Shape);
         assert!(all.contains("(3m) (4m)"), "output:\n{all}");
         assert!(all.contains("(7p) (7p)"), "output:\n{all}");
-    }
-
-    #[test]
-    fn plan_rows_carry_committed_acceptance() {
-        let out = render("34789m77p2355779s", 4, 1);
-        let collapsed = collapse(&out);
-        assert!(
-            collapsed.contains("34m→1m:1 [789m] 77p→1p 2355779s→2m:2 acc=25m145678s{28}"),
-            "output:\n{out}"
-        );
     }
 
     #[test]
@@ -993,6 +892,8 @@ mod tests {
     fn plan_mode_all_views_expands_every_shape() {
         let out = render_opts("34789m77p2355779s", 4, 1, true, Mode::Plan);
         assert!(out.contains("Group: 77p  →cut"), "output:\n{out}");
-        assert!(out.contains("Group: 34m  →1m:1"), "output:\n{out}");
+        // Committed single-block groups still collapse onto
+        // their token line.
+        assert!(out.contains("(34m)  →1m:1"), "output:\n{out}");
     }
 }
