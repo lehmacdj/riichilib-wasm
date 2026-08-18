@@ -1,6 +1,6 @@
 use clap::Parser;
 use riichi::algo::structure::{
-    Block, Node, TileGroup, ViewStyle, analyze_hand_styled, shape_distance,
+    Block, Node, Plan, TileGroup, ViewStyle, analyze_hand_styled, enumerate_plans, shape_distance,
 };
 use riichi::hand::hand;
 use std::fmt::Write as _;
@@ -19,10 +19,17 @@ LEGEND:
                  pass --flat for one view per interpretation). The
                  group keeps every view's potential at once, so its
                  acceptance is at least as wide as any single view's.
-  goals 2m:0|2m+1p:1
+  goals cut|2m|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
-                 to its parent; several can be optimal simultaneously,
-                 each annotated with its own distance
+                 to its parent; several can be optimal simultaneously.
+                 ':N' marks a share N tiles away (omitted when 0);
+                 'cut' means the group contributes nothing
+  Plans          jointly feasible splits of a goal across the sibling
+                 shapes below: each row assigns one share per sibling
+                 and the shares sum to the goal, so a share on one
+                 sibling only occurs alongside the combinations shown.
+                 Under a multi-goal group, a goal with no row cannot
+                 be reached through that view's shape boundaries
   dist=N         tiles that must be drawn to reach the goal (0 = done)
   acc=tiles{N}   tiles that reduce dist; N counts live copies
                  (4 minus copies already in the hand)
@@ -151,6 +158,7 @@ fn render_group(out: &mut String, tg: &TileGroup, indent_level: usize, style: Co
     );
 
     if tg.views.len() == 1 {
+        render_plans(out, &tg.views[0].nodes, &tg.goals, indent_level + 1, style);
         render_nodes(out, &tg.views[0].nodes, indent_level + 1, style);
         return;
     }
@@ -165,7 +173,91 @@ fn render_group(out: &mut String, tg: &TileGroup, indent_level: usize, style: Co
             i + 1,
             format_acceptance("acc", &view.acceptance, view.acceptance_count, style),
         );
+        render_plans(out, &view.nodes, &tg.goals, indent_level + 2, style);
         render_nodes(out, &view.nodes, indent_level + 2, style);
+    }
+}
+
+/// Prints the jointly feasible splits of the parent's goals
+/// across a view's sibling shapes as an aligned table, one row
+/// per plan. Only rendered when at least two siblings are
+/// groups: with fewer there is no entanglement to explain. The
+/// goal column appears only when the parent has several goal
+/// shares of its own.
+fn render_plans(
+    out: &mut String,
+    nodes: &[Node],
+    goals: &[(u8, u8)],
+    indent_level: usize,
+    style: ColorStyle,
+) {
+    let group_children = nodes.iter().filter(|n| matches!(n, Node::Group(_))).count();
+    if group_children < 2 {
+        return;
+    }
+    let plans: Vec<Plan> = enumerate_plans(nodes, goals)
+        .into_iter()
+        .filter(|p| p.goal != (0, 0))
+        .collect();
+    if plans.is_empty() {
+        return;
+    }
+
+    let show_goal = goals.len() > 1;
+    let mut header: Vec<String> = Vec::new();
+    if show_goal {
+        header.push("goal".to_owned());
+    }
+    header.extend(nodes.iter().map(|n| match n {
+        Node::Group(tg) => format_tiles(&tg.tiles),
+        Node::Block(b) => format_block_token(b),
+    }));
+
+    let rows: Vec<Vec<String>> = plans
+        .iter()
+        .map(|plan| {
+            let mut row = Vec::new();
+            if show_goal {
+                let total: u8 = plan.dists.iter().sum();
+                row.push(format_share(plan.goal, total));
+            }
+            row.extend(
+                plan.shares
+                    .iter()
+                    .zip(&plan.dists)
+                    .map(|(&share, &d)| format_share(share, d)),
+            );
+            row
+        })
+        .collect();
+
+    let mut widths = vec![0_usize; header.len()];
+    for row in std::iter::once(&header).chain(rows.iter()) {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.len());
+        }
+    }
+    let pad_row = |row: &[String]| {
+        row.iter()
+            .zip(&widths)
+            .map(|(cell, &w)| format!("{cell:<w$}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+            .trim_end()
+            .to_owned()
+    };
+
+    let label = "Plans:";
+    let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    let _ = writeln!(
+        out,
+        "{indent}{} {}",
+        style.neutral(label),
+        style.neutral(pad_row(&header)),
+    );
+    let blank = " ".repeat(label.len());
+    for row in &rows {
+        let _ = writeln!(out, "{indent}{blank} {}", pad_row(row));
     }
 }
 
@@ -200,13 +292,13 @@ fn group_summary(tg: &TileGroup, style: ColorStyle) -> String {
     }
     // With several valid goal shares, distances can differ per
     // share (e.g. mentsu-only already met, pair share one away),
-    // so annotate each share instead of only the minimum.
+    // so annotate shares that are not yet met.
     let goals = tg
         .goals
         .iter()
         .map(|&(m, p)| {
             if tg.goals.len() > 1 {
-                format!("{}:{}", format_goal(m, p), shape_distance(&counts, m, p))
+                format_share((m, p), shape_distance(&counts, m, p))
             } else {
                 format_goal(m, p)
             }
@@ -247,10 +339,20 @@ fn group_summary(tg: &TileGroup, style: ColorStyle) -> String {
 
 fn format_goal(m: u8, p: u8) -> String {
     match (m, p) {
-        (0, 0) => "none".to_owned(),
+        (0, 0) => "cut".to_owned(),
         (m, 0) => format!("{m}m"),
         (0, p) => format!("{p}p"),
         (m, p) => format!("{m}m+{p}p"),
+    }
+}
+
+/// A goal share with its distance appended when unmet.
+fn format_share(share: (u8, u8), dist: u8) -> String {
+    let goal = format_goal(share.0, share.1);
+    if dist > 0 {
+        format!("{goal}:{dist}")
+    } else {
+        goal
     }
 }
 
@@ -348,6 +450,34 @@ mod tests {
     #[test]
     fn goal_shares_render_alternatives() {
         let out = render("2344556m123p789s1z", 4, 1);
-        assert!(out.contains("goals 2m:0|2m+1p:1"), "output:\n{out}");
+        assert!(out.contains("goals 2m|2m+1p:1"), "output:\n{out}");
+    }
+
+    #[test]
+    fn plans_table_shows_joint_goal_splits() {
+        let out = render("34789m77p2355779s", 4, 1);
+        // Collapse alignment padding so the assertions don't
+        // depend on column widths.
+        let collapsed: Vec<String> = out
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let collapsed = collapsed.join("\n");
+        assert!(
+            collapsed.contains("Plans: 34m [789m] 77p 2355779s"),
+            "output:\n{out}"
+        );
+        // 77p taking the pair entangles with the souzu shape
+        // going pure-mentsu...
+        assert!(collapsed.contains("1m:1 1m 1p 2m:2"), "output:\n{out}");
+        // ...while cutting 34m costs a step elsewhere.
+        assert!(collapsed.contains("cut 1m 1p 3m:3"), "output:\n{out}");
+        // Nested multi-goal groups get a goal column; the souzu
+        // group can hand the pair to 55779s or take 2m itself.
+        assert!(
+            collapsed.contains("Plans: goal 23s 55779s"),
+            "output:\n{out}"
+        );
+        assert!(collapsed.contains("1m+1p:1 1m:1 1p"), "output:\n{out}");
     }
 }

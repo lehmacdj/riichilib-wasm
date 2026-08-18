@@ -392,6 +392,120 @@ pub fn component_goals(
     shares.into_iter().collect()
 }
 
+/// A jointly feasible split of one goal across the sibling
+/// nodes of a view: `shares[i]` is the (mentsu, pair) share
+/// node `i` contributes and `dists[i]` its distance for that
+/// share; the distances sum to the combined shape's distance
+/// for `goal`. Enumerating these makes the entanglement between
+/// siblings explicit: a share listed on one node is only
+/// reachable alongside compatible shares on the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Plan {
+    pub goal: (u8, u8),
+    pub shares: Vec<(u8, u8)>,
+    pub dists: Vec<u8>,
+}
+
+/// All plans for `nodes` (the children of one view) against
+/// `goals`. Candidate shares come from each group child's own
+/// goal list (block children may take any share); a tuple is
+/// kept when its shares sum to the goal and its per-node
+/// distances sum to the combined shape's distance for that
+/// goal. A goal none of whose splits reach the optimal distance
+/// through these node boundaries yields no plans, which tells
+/// the caller this view cannot serve that goal.
+pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
+    let child_counts: Vec<[u8; 34]> = nodes
+        .iter()
+        .map(|n| match n {
+            Node::Group(tg) => counts_of(&tg.tiles),
+            Node::Block(b) => counts_of(&b.tiles()),
+        })
+        .collect();
+    let mut total = [0_u8; 34];
+    for c in &child_counts {
+        for (t, &v) in total.iter_mut().zip(c.iter()) {
+            *t += v;
+        }
+    }
+
+    let candidates: Vec<Vec<((u8, u8), u8)>> = nodes
+        .iter()
+        .zip(&child_counts)
+        .map(|(n, counts)| {
+            let shares: Vec<(u8, u8)> = match n {
+                Node::Group(tg) => tg.goals.clone(),
+                Node::Block(_) => (0..=4).flat_map(|m| [(m, 0), (m, 1)]).collect(),
+            };
+            shares
+                .into_iter()
+                .map(|(m, p)| ((m, p), shape_distance(counts, m, p)))
+                .collect()
+        })
+        .collect();
+
+    let mut plans = Vec::new();
+    for &goal in goals {
+        let target = shape_distance(&total, goal.0, goal.1);
+        let start = plans.len();
+        plan_dfs(
+            &candidates,
+            0,
+            goal,
+            target,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            goal,
+            &mut plans,
+        );
+        // Most committed splits first: shares descending.
+        plans[start..].sort_by(|a, b| b.shares.cmp(&a.shares));
+    }
+    plans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_dfs(
+    candidates: &[Vec<((u8, u8), u8)>],
+    idx: usize,
+    remaining: (u8, u8),
+    budget: u8,
+    shares: &mut Vec<(u8, u8)>,
+    dists: &mut Vec<u8>,
+    goal: (u8, u8),
+    out: &mut Vec<Plan>,
+) {
+    if idx == candidates.len() {
+        if remaining == (0, 0) && budget == 0 {
+            out.push(Plan {
+                goal,
+                shares: shares.clone(),
+                dists: dists.clone(),
+            });
+        }
+        return;
+    }
+    for &((m, p), d) in &candidates[idx] {
+        if m > remaining.0 || p > remaining.1 || d > budget {
+            continue;
+        }
+        shares.push((m, p));
+        dists.push(d);
+        plan_dfs(
+            candidates,
+            idx + 1,
+            (remaining.0 - m, remaining.1 - p),
+            budget - d,
+            shares,
+            dists,
+            goal,
+            out,
+        );
+        shares.pop();
+        dists.pop();
+    }
+}
+
 pub fn decompose_suit(counts: &[u8], is_jihai: bool, offset: u8) -> Vec<(u8, u8, Partition)> {
     let costs = shanten::get_suit_costs(counts);
     let mut all_partitions = BTreeSet::new();
@@ -1283,6 +1397,34 @@ mod tests {
         assert_eq!(root.views[0].nodes.len(), 2);
         assert_eq!(root.stats.distance, 0);
         assert!(root.stats.acceptance.is_empty());
+    }
+
+    #[test]
+    fn plans_enumerate_joint_goal_splits() {
+        // 34789m77p2355779s at (4, 1), dist 3. The root children
+        // are 34m, [789m], 77p and 2355779s; their goal shares
+        // are entangled: e.g. 77p taking the pair forces the
+        // souzu block into a pure-mentsu share.
+        let tiles = hand("34789m77p2355779s").unwrap();
+        let root = analyze_hand(&tiles, 4, 1);
+        assert_eq!(root.stats.distance, 3);
+        let plans = enumerate_plans(&root.views[0].nodes, &root.goals);
+        let shares: Vec<Vec<(u8, u8)>> = plans.iter().map(|p| p.shares.clone()).collect();
+        assert_eq!(
+            shares,
+            vec![
+                // 34m, 789m, 77p, 2355779s
+                vec![(1, 0), (1, 0), (1, 0), (1, 1)],
+                vec![(1, 0), (1, 0), (0, 1), (2, 0)],
+                vec![(1, 0), (1, 0), (0, 0), (2, 1)],
+                vec![(0, 0), (1, 0), (1, 0), (2, 1)],
+                vec![(0, 0), (1, 0), (0, 1), (3, 0)],
+            ]
+        );
+        for p in &plans {
+            assert_eq!(p.goal, (4, 1));
+            assert_eq!(p.dists.iter().sum::<u8>(), 3);
+        }
     }
 
     #[test]
