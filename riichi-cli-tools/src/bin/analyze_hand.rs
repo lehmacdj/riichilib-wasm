@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use riichi::algo::structure::{
     Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_styled, enumerate_plans_with_live,
     shape_distance, shape_stats_with_live,
@@ -27,23 +27,29 @@ LEGEND:
                  to its parent; several can be optimal simultaneously.
                  ':N' marks a share N tiles away (omitted when 0);
                  'cut' means the group contributes nothing
-  Plans          jointly feasible splits of a goal across the sibling
-                 shapes below; each row assigns one share per sibling
-                 (2355779s→2m:2) and the shares sum to the goal, so a
-                 share on one sibling is only ever reachable in the
-                 combinations shown, and each row ends with the plan's
-                 committed acceptance (widest first). Under a
-                 multi-goal group, rows read 'goal = ...' and a goal
-                 with no row cannot be reached through that view's
-                 shape boundaries. With --by-plan, each plan instead
-                 becomes its own subtree: every group below is
-                 committed to its share (Group: 23s →1m:1), with
-                 views, sub-plans and stats filtered to that choice.
-                 Shapes resolving into more than one block, or two
-                 or more tiles from their share, expand into
-                 subtrees; complete, cut and one-away single-block
-                 shapes are summarized by the plan line alone (pass
-                 --all-views to expand everything)
+  Plan           one jointly feasible split of a goal across the
+                 sibling shapes of a view; each cell assigns one
+                 share to one sibling (2355779s→2m:2), the shares
+                 sum to the goal — so a share on one sibling is only
+                 ever reachable in the combinations shown — and the
+                 line ends with the plan's committed acceptance
+                 (widest first). Plans belong to a view: with
+                 several views, each lists its own plans under its
+                 header. Under a multi-goal group, plan rows read
+                 'goal = ...' and a goal with no row cannot be
+                 reached through that view's shape boundaries.
+                 By default (--mode=plan) each plan is its own
+                 subtree: every group below is committed to its
+                 share (Group: 23s →1m:1), with views, sub-plans
+                 and stats filtered to that choice. Shapes resolving
+                 into more than one block, or two or more tiles from
+                 their share, expand into subtrees; complete, cut
+                 and one-away single-block shapes are summarized by
+                 the plan line alone (pass --all-views to expand
+                 everything). With --mode=shape the tree follows the
+                 shapes instead: each group renders once with all
+                 of its views uncommitted, and a view's plans are
+                 annotated as 'Plans:' rows above its shapes
   dist=N         tiles that must be drawn to reach the goal (0 = done)
   acc=tiles{N}   tiles that reduce dist; N counts live copies
                  (4 minus copies already in the hand)
@@ -74,11 +80,24 @@ struct Args {
     #[arg(long)]
     all_views: bool,
 
-    /// Branch by plan instead of annotating: each plan becomes
-    /// a subtree whose groups are committed to their shares,
-    /// filtering views and sub-plans to the committed choice
-    #[arg(long)]
-    by_plan: bool,
+    /// Output organization: 'plan' branches by plan, each plan
+    /// becoming a subtree whose groups are committed to their
+    /// shares; 'shape' renders each group once with all of its
+    /// views and annotates plans as rows
+    #[arg(long, value_enum, default_value = "plan")]
+    mode: Mode,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Each plan becomes its own subtree; groups below are
+    /// committed to their shares, filtering views, sub-plans
+    /// and stats to the committed choice
+    Plan,
+    /// The tree follows the shapes: each group renders once
+    /// with all of its views uncommitted, plans annotated as
+    /// 'Plans:' rows
+    Shape,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +178,7 @@ fn main() {
     let opts = RenderOpts {
         color: ColorStyle::detect(),
         all_views: args.all_views,
-        by_plan: args.by_plan,
+        mode: args.mode,
         live,
     };
     let mut out = String::new();
@@ -184,7 +203,7 @@ fn main() {
 struct RenderOpts {
     color: ColorStyle,
     all_views: bool,
-    by_plan: bool,
+    mode: Mode,
     /// Remaining copies of each tile type given the whole hand,
     /// for acceptance weights in recomputed committed stats.
     live: [u8; 34],
@@ -250,13 +269,13 @@ fn render_group(
 
     let views = visible_views(tg, opts.all_views, committed);
 
-    if opts.by_plan {
+    if opts.mode == Mode::Plan {
         let goals = match committed {
             Some(share) => vec![share],
             None => tg.goals.clone(),
         };
         if let [view] = views[..] {
-            render_view_by_plan(out, &view.nodes, &goals, indent_level + 1, opts);
+            render_view_plans(out, &view.nodes, &goals, indent_level + 1, opts);
             return;
         }
         for (i, view) in views.iter().enumerate() {
@@ -268,7 +287,7 @@ fn render_group(
                 opts.color.neutral("View"),
                 i + 1,
             );
-            render_view_by_plan(out, &view.nodes, &goals, indent_level + 2, opts);
+            render_view_plans(out, &view.nodes, &goals, indent_level + 2, opts);
         }
         return;
     }
@@ -294,14 +313,14 @@ fn render_group(
     }
 }
 
-/// By-plan rendering of one view: one plan line per plan, then
+/// Plan-mode rendering of one view: one plan line per plan, then
 /// subtrees only for group siblings still two or more tiles
 /// from their committed share — complete, one-away and cut
 /// shapes are understandable from their plan cell alone. With
 /// --all-views every committed sibling expands instead. A view
 /// with no plan (shouldn't happen after view filtering) falls
 /// back to uncommitted rendering.
-fn render_view_by_plan(
+fn render_view_plans(
     out: &mut String,
     nodes: &[Node],
     goals: &[(u8, u8)],
@@ -701,7 +720,7 @@ fn format_block_token(block: &Block) -> String {
 mod tests {
     use super::*;
 
-    fn render_opts(hand_str: &str, mg: u8, pg: u8, all_views: bool, by_plan: bool) -> String {
+    fn render_opts(hand_str: &str, mg: u8, pg: u8, all_views: bool, mode: Mode) -> String {
         let tehai = hand(hand_str).unwrap();
         let root = analyze_hand_styled(&tehai, mg, pg, ViewStyle::Refined);
         let mut live = [0_u8; 34];
@@ -712,7 +731,7 @@ mod tests {
         let opts = RenderOpts {
             color: ColorStyle::disabled(),
             all_views,
-            by_plan,
+            mode,
             live,
         };
         render_group(&mut out, &root, 0, opts, None);
@@ -720,7 +739,7 @@ mod tests {
     }
 
     fn render(hand_str: &str, mg: u8, pg: u8) -> String {
-        render_opts(hand_str, mg, pg, false, false)
+        render_opts(hand_str, mg, pg, false, Mode::Shape)
     }
 
     #[test]
@@ -807,7 +826,7 @@ mod tests {
             "output:\n{out}"
         );
 
-        let all = render_opts("34789m77p2355779s", 4, 1, true, false);
+        let all = render_opts("34789m77p2355779s", 4, 1, true, Mode::Shape);
         assert!(all.contains("(3m) (4m)"), "output:\n{all}");
         assert!(all.contains("(7p) (7p)"), "output:\n{all}");
     }
@@ -823,8 +842,8 @@ mod tests {
     }
 
     #[test]
-    fn by_plan_commits_groups_and_filters_views() {
-        let out = render_opts("34789m77p2355779s", 4, 1, false, true);
+    fn plan_mode_commits_groups_and_filters_views() {
+        let out = render_opts("34789m77p2355779s", 4, 1, false, Mode::Plan);
         let collapsed = collapse(&out);
         // Each root plan becomes a subtree of committed groups...
         assert!(
@@ -865,8 +884,8 @@ mod tests {
     }
 
     #[test]
-    fn by_plan_all_views_expands_every_shape() {
-        let out = render_opts("34789m77p2355779s", 4, 1, true, true);
+    fn plan_mode_all_views_expands_every_shape() {
+        let out = render_opts("34789m77p2355779s", 4, 1, true, Mode::Plan);
         assert!(out.contains("Group: 77p  →cut"), "output:\n{out}");
         assert!(out.contains("Group: 34m  →1m:1"), "output:\n{out}");
     }
