@@ -2,6 +2,7 @@ use riichi::algo::agari::{self, AgariCalculator};
 use riichi::algo::shanten;
 use riichi::algo::sp::{InitState, SPCalculator};
 use riichi::hand::hand;
+#[cfg(feature = "pymod")]
 use riichi::state::PlayerState;
 use riichi::{t, tu8};
 use std::hint::black_box;
@@ -132,6 +133,7 @@ fn sp(c: &mut Criterion) {
     });
 }
 
+#[cfg(feature = "pymod")]
 fn encode_obs(c: &mut Criterion) {
     let log = r#"
         {"type":"start_kyoku","bakaze":"S","dora_marker":"F","kyoku":1,"honba":2,"kyotaku":1,"oya":0,"scores":[32300,18000,22000,26700],"tehais":[["1m","3m","4m","5mr","6m","6m","7m","5p","8p","6s","E","W","N"],["4m","5m","5m","8m","7p","1s","3s","4s","7s","9s","E","E","N"],["1m","2m","3m","3m","7m","9m","6p","9p","1s","4s","5sr","8s","C"],["8m","8m","3p","4p","4p","5p","8p","1s","6s","9s","9s","S","F"]]}
@@ -250,5 +252,10 @@ fn encode_obs(c: &mut Criterion) {
 }
 
 criterion_group!(algo, shanten, agari, sp);
+#[cfg(feature = "pymod")]
 criterion_group!(state, encode_obs);
+
+#[cfg(feature = "pymod")]
 criterion_main!(algo, state);
+#[cfg(not(feature = "pymod"))]
+criterion_main!(algo);
