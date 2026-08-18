@@ -47,7 +47,10 @@ LEGEND:
                  into more than one block, or two or more tiles from
                  their share, expand into subtrees; complete, cut
                  and one-away single-block shapes are summarized by
-                 the plan line alone (pass --all-views to expand
+                 the plan line alone, and a shape whose subtree
+                 would hold a single plan is pre-expanded: that
+                 plan's cells replace the shape's cell in the
+                 parent row (pass --all-views to expand
                  everything). With --mode=shape the tree follows the
                  shapes instead: each group renders once with all
                  of its views uncommitted, and a view's plans are
@@ -309,7 +312,9 @@ fn render_group(
 /// Plan-mode rendering of one view: one plan line per plan, then
 /// subtrees only for group siblings still two or more tiles
 /// from their committed share — complete, one-away and cut
-/// shapes are understandable from their plan cell alone. With
+/// shapes are understandable from their plan cell alone, and a
+/// sibling whose committed subtree would hold a single plan is
+/// pre-expanded into the row (see [`sole_committed_plan`]). With
 /// --all-views every committed sibling expands instead. A view
 /// with no plan (shouldn't happen after view filtering) falls
 /// back to uncommitted rendering.
@@ -336,27 +341,99 @@ fn render_view_plans(
         } else {
             String::new()
         };
+        let cells = if opts.all_views {
+            nodes
+                .iter()
+                .zip(plan.shares.iter().zip(&plan.dists))
+                .map(|(node, (&share, &dist))| FlatCell { node, share, dist })
+                .collect()
+        } else {
+            flatten_plan_cells(nodes, plan, opts)
+        };
         let _ = writeln!(
             out,
             "{}{} {}{}  {}",
             indent,
             opts.color.neutral("Plan:"),
             opts.color.neutral(goal_prefix),
-            plan_cells(nodes, plan).join("  "),
+            cells
+                .iter()
+                .map(|c| format_plan_cell(c.node, c.share, c.dist))
+                .collect::<Vec<_>>()
+                .join("  "),
             format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
         );
         if opts.all_views {
             render_nodes_committed(out, nodes, plan, indent_level + 1, opts);
             continue;
         }
-        for (node, (&share, &dist)) in nodes.iter().zip(plan.shares.iter().zip(&plan.dists)) {
-            if let Node::Group(sub) = node
-                && committed_needs_expansion(share, dist)
+        for cell in &cells {
+            if let Node::Group(sub) = cell.node
+                && committed_needs_expansion(cell.share, cell.dist)
             {
-                render_group(out, sub, indent_level + 1, opts, Some(share));
+                render_group(out, sub, indent_level + 1, opts, Some(cell.share));
             }
         }
     }
+}
+
+/// One sibling of a plan row after pre-expansion: the node it
+/// shows and the share/distance committed to it.
+struct FlatCell<'a> {
+    node: &'a Node,
+    share: (u8, u8),
+    dist: u8,
+}
+
+/// A plan's row cells with degenerate subtrees pre-expanded:
+/// any group cell whose committed subtree would hold a single
+/// plan is replaced by that plan's cells, recursively.
+fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, opts: RenderOpts) -> Vec<FlatCell<'a>> {
+    fn push<'a>(
+        nodes: &'a [Node],
+        shares: &[(u8, u8)],
+        dists: &[u8],
+        opts: RenderOpts,
+        cells: &mut Vec<FlatCell<'a>>,
+    ) {
+        for (node, (&share, &dist)) in nodes.iter().zip(shares.iter().zip(dists)) {
+            if let Node::Group(sub) = node
+                && committed_needs_expansion(share, dist)
+                && let Some((sub_nodes, sub_plan)) = sole_committed_plan(sub, share, opts)
+            {
+                push(sub_nodes, &sub_plan.shares, &sub_plan.dists, opts, cells);
+                continue;
+            }
+            cells.push(FlatCell { node, share, dist });
+        }
+    }
+    let mut cells = Vec::new();
+    push(nodes, &plan.shares, &plan.dists, opts, &mut cells);
+    cells
+}
+
+/// The unique plan a committed group resolves to, when exactly
+/// one exists across its visible views. Such a group's subtree
+/// would be one plan line restating the parent cell, so the
+/// caller splices the plan's cells into the parent row instead.
+fn sole_committed_plan(
+    tg: &TileGroup,
+    share: (u8, u8),
+    opts: RenderOpts,
+) -> Option<(&[Node], Plan)> {
+    let mut found: Option<(&[Node], Plan)> = None;
+    for view in visible_views(tg, opts.all_views, Some(share)) {
+        for plan in enumerate_plans_with_live(&view.nodes, &[share], &opts.live) {
+            if plan.goal == (0, 0) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((&view.nodes, plan));
+        }
+    }
+    found
 }
 
 /// Whether a shape committed to `share` deserves a subtree. A
@@ -512,18 +589,20 @@ fn plan_cells(nodes: &[Node], plan: &Plan) -> Vec<String> {
     nodes
         .iter()
         .zip(plan.shares.iter().zip(&plan.dists))
-        .map(|(node, (&share, &d))| {
-            let label = match node {
-                Node::Group(tg) => format_tiles(&tg.tiles),
-                Node::Block(b) => format_block_token(b),
-            };
-            if natural_share(node) == Some(share) && d == 0 {
-                label
-            } else {
-                format!("{label}→{}", format_share(share, d))
-            }
-        })
+        .map(|(node, (&share, &d))| format_plan_cell(node, share, d))
         .collect()
+}
+
+fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8) -> String {
+    let label = match node {
+        Node::Group(tg) => format_tiles(&tg.tiles),
+        Node::Block(b) => format_block_token(b),
+    };
+    if natural_share(node) == Some(share) && dist == 0 {
+        label
+    } else {
+        format!("{label}→{}", format_share(share, dist))
+    }
 }
 
 /// Summary for a group committed to a single share: the share
@@ -864,15 +943,16 @@ mod tests {
             collapsed.contains("Plan: 235s→1m:1 5779s→1m:1"),
             "output:\n{out}"
         );
-        // ...and committing to 2m+1p keeps only the view that
-        // serves it, whose lone plan line follows the header
-        // directly.
+        // ...and committing to 2m+1p resolves 2355779s to a
+        // single plan, so its cells are pre-expanded into the
+        // root plan row rather than nested one level down.
         assert!(
             collapsed.contains(
-                "Group: 2355779s →2m+1p:2 acc=14578s{16} imp=2369s{13}\nPlan: 23s→1m:1 55779s→1m+1p:1"
+                "Plan: 34m→1m:1 [789m] 77p→cut 23s→1m:1 55779s→1m+1p:1 acc=25m14578s{24}"
             ),
             "output:\n{out}"
         );
+        assert!(!out.contains("Group: 2355779s  →2m+1p:2"), "output:\n{out}");
         // One-away shapes resolving into more than one block
         // still expand: 1m+1p must show which tiles take the
         // pair.
@@ -886,6 +966,27 @@ mod tests {
             ),
             "output:\n{out}"
         );
+    }
+
+    #[test]
+    fn plan_mode_pre_expands_sole_plan_subtrees() {
+        let out = render_opts("34789m77p2355779s", 4, 1, false, Mode::Plan);
+        let collapsed = collapse(&out);
+        // 5779s committed to 2m resolves to a single plan, so
+        // instead of a one-line subtree its cells replace the
+        // 5779s cell in the parent rows...
+        assert!(
+            collapsed.contains("Plan: 235s→cut (57s)→1m:1 79s→1m:1 acc=68s{8}"),
+            "output:\n{out}"
+        );
+        assert!(
+            collapsed.contains("Plan: 235s→1m:1 (57s)→1m:1 79s→1m:1 acc=1468s{16}"),
+            "output:\n{out}"
+        );
+        assert!(!out.contains("Group: 5779s"), "output:\n{out}");
+        // ...while a group with several committed plans still
+        // gets its subtree.
+        assert!(out.contains("Group: 55779s"), "output:\n{out}");
     }
 
     #[test]
