@@ -39,8 +39,9 @@ LEGEND:
                  becomes its own subtree: every group below is
                  committed to its share (Group: 23s →1m:1), with
                  views, sub-plans and stats filtered to that choice.
-                 Only shapes two or more tiles from their share
-                 expand into subtrees; complete, one-away and cut
+                 Shapes resolving into more than one block, or two
+                 or more tiles from their share, expand into
+                 subtrees; complete, cut and one-away single-block
                  shapes are summarized by the plan line alone (pass
                  --all-views to expand everything)
   dist=N         tiles that must be drawn to reach the goal (0 = done)
@@ -338,13 +339,26 @@ fn render_view_by_plan(
         }
         for (node, (&share, &dist)) in nodes.iter().zip(plan.shares.iter().zip(&plan.dists)) {
             if let Node::Group(sub) = node
-                && share != (0, 0)
-                && dist >= 2
+                && committed_needs_expansion(share, dist)
             {
                 render_group(out, sub, indent_level + 1, opts, Some(share));
             }
         }
     }
+}
+
+/// Whether a shape committed to `share` deserves a subtree. A
+/// share resolving into more than one block must show how the
+/// tiles split regardless of distance, and anything two or more
+/// tiles away has development worth showing. Complete and cut
+/// shapes, and one-away shapes becoming a single block
+/// (34m→1m), are understandable from their plan cell alone.
+fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
+    let (m, p) = share;
+    if (m, p) == (0, 0) || dist == 0 {
+        return false;
+    }
+    dist >= 2 || m + p >= 2
 }
 
 /// Renders a view's nodes with each sibling committed to its
@@ -828,10 +842,23 @@ mod tests {
         assert!(!out.contains("Group: 23s"), "output:\n{out}");
         // ...and committing to 2m+1p keeps only the view that
         // serves it, whose lone plan line follows the header
-        // directly (its shapes are all within one tile).
+        // directly.
         assert!(
             collapsed.contains(
                 "Group: 2355779s →2m+1p:2 acc=14578s{16} imp=2369s{13}\nPlan: 23s→1m:1 55779s→1m+1p:1"
+            ),
+            "output:\n{out}"
+        );
+        // One-away shapes resolving into more than one block
+        // still expand: 1m+1p must show which tiles take the
+        // pair.
+        assert!(
+            collapsed.contains("Group: 2355779s →1m+1p:1"),
+            "output:\n{out}"
+        );
+        assert!(
+            collapsed.contains(
+                "Group: 55779s →1m+1p:1 acc=578s{8} imp=3469s{14}\nPlan: 55s→1p 779s→1m:1"
             ),
             "output:\n{out}"
         );
