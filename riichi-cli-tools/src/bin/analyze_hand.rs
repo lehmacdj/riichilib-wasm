@@ -1,7 +1,7 @@
 use clap::Parser;
 use riichi::algo::structure::{
-    Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_styled, enumerate_plans,
-    shape_distance,
+    Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_styled, enumerate_plans_with_live,
+    shape_distance, shape_stats_with_live,
 };
 use riichi::hand::hand;
 use std::fmt::Write as _;
@@ -31,9 +31,14 @@ LEGEND:
                  shapes below; each row assigns one share per sibling
                  (2355779s→2m:2) and the shares sum to the goal, so a
                  share on one sibling is only ever reachable in the
-                 combinations shown. Under a multi-goal group, rows
-                 read 'goal = ...' and a goal with no row cannot be
-                 reached through that view's shape boundaries
+                 combinations shown, and each row ends with the plan's
+                 committed acceptance (widest first). Under a
+                 multi-goal group, rows read 'goal = ...' and a goal
+                 with no row cannot be reached through that view's
+                 shape boundaries. With --by-plan, each plan instead
+                 becomes its own subtree: every group below is
+                 committed to its share (Group: 23s →1m:1), with
+                 views, sub-plans and stats filtered to that choice
   dist=N         tiles that must be drawn to reach the goal (0 = done)
   acc=tiles{N}   tiles that reduce dist; N counts live copies
                  (4 minus copies already in the hand)
@@ -63,6 +68,12 @@ struct Args {
     /// group's tiles is optimal (hidden by default)
     #[arg(long)]
     all_views: bool,
+
+    /// Branch by plan instead of annotating: each plan becomes
+    /// a subtree whose groups are committed to their shares,
+    /// filtering views and sub-plans to the committed choice
+    #[arg(long)]
+    by_plan: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,9 +147,15 @@ fn main() {
     };
     let root = analyze_hand_styled(&tehai, mg, pg, style);
 
+    let mut live = [0_u8; 34];
+    for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+        *l = 4_u8.saturating_sub(c);
+    }
     let opts = RenderOpts {
         color: ColorStyle::detect(),
         all_views: args.all_views,
+        by_plan: args.by_plan,
+        live,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -154,7 +171,7 @@ fn main() {
             format!("  ({} tile(s) away)", root.stats.distance)
         }
     );
-    render_group(&mut out, &root, 0, opts);
+    render_group(&mut out, &root, 0, opts, None);
     print!("{out}");
 }
 
@@ -162,14 +179,20 @@ fn main() {
 struct RenderOpts {
     color: ColorStyle,
     all_views: bool,
+    by_plan: bool,
+    /// Remaining copies of each tile type given the whole hand,
+    /// for acceptance weights in recomputed committed stats.
+    live: [u8; 34],
 }
 
 /// The views worth showing: by default, views serving only the
 /// 'cut' share are dropped — they carry no block structure a
 /// real goal can use, and 'cut' in the goals line already says
-/// abandoning the group is optimal. Falls back to all views if
-/// the filter would leave nothing.
-fn visible_views(tg: &TileGroup, all_views: bool) -> Vec<&View> {
+/// abandoning the group is optimal. A committed share further
+/// restricts to views that can serve it. Falls back to the
+/// unrestricted list whenever a filter would leave nothing.
+fn visible_views(tg: &TileGroup, all_views: bool, committed: Option<(u8, u8)>) -> Vec<&View> {
+    let mut views: Vec<&View> = tg.views.iter().collect();
     if !all_views {
         let kept: Vec<&View> = tg
             .views
@@ -177,24 +200,74 @@ fn visible_views(tg: &TileGroup, all_views: bool) -> Vec<&View> {
             .filter(|v| v.goals.iter().any(|&g| g != (0, 0)))
             .collect();
         if !kept.is_empty() {
-            return kept;
+            views = kept;
         }
     }
-    tg.views.iter().collect()
+    if let Some(share) = committed {
+        let kept: Vec<&View> = views
+            .iter()
+            .filter(|v| v.goals.contains(&share))
+            .copied()
+            .collect();
+        if !kept.is_empty() {
+            views = kept;
+        }
+    }
+    views
 }
 
-fn render_group(out: &mut String, tg: &TileGroup, indent_level: usize, opts: RenderOpts) {
+fn render_group(
+    out: &mut String,
+    tg: &TileGroup,
+    indent_level: usize,
+    opts: RenderOpts,
+    committed: Option<(u8, u8)>,
+) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    let summary = match committed {
+        // A group committed to cut contributes nothing; its
+        // interior is irrelevant to the plan being rendered.
+        Some((0, 0)) => opts.color.neutral("→cut"),
+        Some(share) => committed_summary(tg, share, opts),
+        None => group_summary(tg, opts.color),
+    };
     let _ = writeln!(
         out,
         "{}{}: {}  {}",
         indent,
         opts.color.emphasis("Group"),
         format_tiles(&tg.tiles),
-        group_summary(tg, opts.color),
+        summary,
     );
+    if committed == Some((0, 0)) {
+        return;
+    }
 
-    let views = visible_views(tg, opts.all_views);
+    let views = visible_views(tg, opts.all_views, committed);
+
+    if opts.by_plan {
+        let goals = match committed {
+            Some(share) => vec![share],
+            None => tg.goals.clone(),
+        };
+        if let [view] = views[..] {
+            render_view_by_plan(out, &view.nodes, &goals, indent_level + 1, opts);
+            return;
+        }
+        for (i, view) in views.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "{}{}{} {}",
+                indent,
+                DETAIL_LINE_INDENT,
+                opts.color.neutral("View"),
+                i + 1,
+            );
+            render_view_by_plan(out, &view.nodes, &goals, indent_level + 2, opts);
+        }
+        return;
+    }
+
     if let [view] = views[..] {
         render_plans(out, &view.nodes, &tg.goals, indent_level + 1, opts);
         render_nodes(out, &view.nodes, indent_level + 1, opts);
@@ -216,6 +289,97 @@ fn render_group(out: &mut String, tg: &TileGroup, indent_level: usize, opts: Ren
     }
 }
 
+/// By-plan rendering of one view: each plan becomes a subtree
+/// with every sibling committed to its share. A lone plan skips
+/// the plan line — the committed group headers below carry the
+/// shares — and a view with no plan (shouldn't happen after
+/// view filtering) falls back to uncommitted rendering.
+fn render_view_by_plan(
+    out: &mut String,
+    nodes: &[Node],
+    goals: &[(u8, u8)],
+    indent_level: usize,
+    opts: RenderOpts,
+) {
+    let plans: Vec<Plan> = enumerate_plans_with_live(nodes, goals, &opts.live)
+        .into_iter()
+        .filter(|p| p.goal != (0, 0))
+        .collect();
+    let has_groups = nodes.iter().any(|n| matches!(n, Node::Group(_)));
+    match &plans[..] {
+        [] => render_nodes(out, nodes, indent_level, opts),
+        [plan] => render_nodes_committed(out, nodes, plan, indent_level, opts),
+        _ => {
+            let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+            for plan in &plans {
+                let goal_prefix = if goals.len() > 1 {
+                    let total: u8 = plan.dists.iter().sum();
+                    format!("{} = ", format_share(plan.goal, total))
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "{}{} {}{}  {}",
+                    indent,
+                    opts.color.neutral("Plan:"),
+                    opts.color.neutral(goal_prefix),
+                    plan_cells(nodes, plan).join("  "),
+                    format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
+                );
+                // An all-block plan is fully described by its
+                // plan line; nesting the same tokens again adds
+                // nothing.
+                if has_groups {
+                    render_nodes_committed(out, nodes, plan, indent_level + 1, opts);
+                }
+            }
+        }
+    }
+}
+
+/// Renders a view's nodes with each sibling committed to its
+/// plan share: groups recurse committed; blocks taking a share
+/// beyond what their token implies get it annotated inline
+/// (e.g. a taatsu slated to become a mentsu).
+fn render_nodes_committed(
+    out: &mut String,
+    nodes: &[Node],
+    plan: &Plan,
+    indent_level: usize,
+    opts: RenderOpts,
+) {
+    let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    let mut pending: Vec<String> = Vec::new();
+    let flush = |out: &mut String, pending: &mut Vec<String>| {
+        if !pending.is_empty() {
+            let _ = writeln!(out, "{}{}", indent, pending.join(" "));
+            pending.clear();
+        }
+    };
+
+    // Share annotations distinguish siblings; a lone node's
+    // share is already on the group header right above it.
+    let annotate = nodes.len() > 1;
+    for (node, (&share, &dist)) in nodes.iter().zip(plan.shares.iter().zip(&plan.dists)) {
+        match node {
+            Node::Block(b) => {
+                let token = format_block_token(b);
+                if annotate && share != (0, 0) && natural_share(node) != Some(share) {
+                    pending.push(format!("{token}→{}", format_share(share, dist)));
+                } else {
+                    pending.push(token);
+                }
+            }
+            Node::Group(sub) => {
+                flush(out, &mut pending);
+                render_group(out, sub, indent_level, opts, Some(share));
+            }
+        }
+    }
+    flush(out, &mut pending);
+}
+
 /// Prints the jointly feasible splits of the parent's goals
 /// across a view's sibling shapes, one self-contained row per
 /// plan: every cell names the shape and the share it takes
@@ -235,7 +399,7 @@ fn render_plans(
     if group_children < 2 {
         return;
     }
-    let plans: Vec<Plan> = enumerate_plans(nodes, goals)
+    let plans: Vec<Plan> = enumerate_plans_with_live(nodes, goals, &opts.live)
         .into_iter()
         .filter(|p| p.goal != (0, 0))
         .collect();
@@ -243,41 +407,7 @@ fn render_plans(
         return;
     }
 
-    let labels: Vec<String> = nodes
-        .iter()
-        .map(|n| match n {
-            Node::Group(tg) => format_tiles(&tg.tiles),
-            Node::Block(b) => format_block_token(b),
-        })
-        .collect();
-    // A complete block's share is self-evident from its token,
-    // so [789m] stays bare instead of becoming [789m]→1m.
-    let natural: Vec<Option<(u8, u8)>> = nodes
-        .iter()
-        .map(|n| match n {
-            Node::Block(Block::Shuntsu(_) | Block::Kotsu(_)) => Some((1, 0)),
-            Node::Block(Block::Pair(_)) => Some((0, 1)),
-            _ => None,
-        })
-        .collect();
-
-    let rows: Vec<Vec<String>> = plans
-        .iter()
-        .map(|plan| {
-            labels
-                .iter()
-                .zip(&natural)
-                .zip(plan.shares.iter().zip(&plan.dists))
-                .map(|((label, &nat), (&share, &d))| {
-                    if nat == Some(share) && d == 0 {
-                        label.clone()
-                    } else {
-                        format!("{label}→{}", format_share(share, d))
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    let rows: Vec<Vec<String>> = plans.iter().map(|plan| plan_cells(nodes, plan)).collect();
     let goal_cells: Option<Vec<String>> = (goals.len() > 1).then(|| {
         plans
             .iter()
@@ -287,7 +417,7 @@ fn render_plans(
 
     // Pad by chars, not bytes: cells contain multi-byte '→'.
     let width = |s: &str| s.chars().count();
-    let mut widths = vec![0_usize; labels.len()];
+    let mut widths = vec![0_usize; nodes.len()];
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(width(cell));
@@ -320,8 +450,79 @@ fn render_plans(
             .map(|(cell, &w)| format!("{cell}{}", " ".repeat(w - width(cell))))
             .collect::<Vec<_>>()
             .join("  ");
-        let _ = writeln!(out, "{}{}", line, cells.trim_end());
+        let acc = format_acceptance(
+            "acc",
+            &plans[i].acceptance,
+            plans[i].acceptance_count,
+            opts.color,
+        );
+        let _ = writeln!(out, "{}{}  {}", line, cells, acc);
     }
+}
+
+/// A block's self-evident share: complete blocks imply what
+/// they contribute, so plan cells leave them unannotated.
+fn natural_share(node: &Node) -> Option<(u8, u8)> {
+    match node {
+        Node::Block(Block::Shuntsu(_) | Block::Kotsu(_)) => Some((1, 0)),
+        Node::Block(Block::Pair(_)) => Some((0, 1)),
+        _ => None,
+    }
+}
+
+/// One plan as self-contained cells, each fusing a sibling with
+/// the share it takes (`2355779s→2m:2`); complete blocks taking
+/// their natural share stay bare tokens.
+fn plan_cells(nodes: &[Node], plan: &Plan) -> Vec<String> {
+    nodes
+        .iter()
+        .zip(plan.shares.iter().zip(&plan.dists))
+        .map(|(node, (&share, &d))| {
+            let label = match node {
+                Node::Group(tg) => format_tiles(&tg.tiles),
+                Node::Block(b) => format_block_token(b),
+            };
+            if natural_share(node) == Some(share) && d == 0 {
+                label
+            } else {
+                format!("{label}→{}", format_share(share, d))
+            }
+        })
+        .collect()
+}
+
+/// Summary for a group committed to a single share: the share
+/// with its distance, and stats recomputed against that share
+/// alone (the uncommitted group stats span all its goals).
+fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String {
+    let mut counts = [0_u8; 34];
+    for &t in &tg.tiles {
+        counts[t as usize] += 1;
+    }
+    let stats = shape_stats_with_live(&counts, &[share], &opts.live);
+    let mut summary = opts
+        .color
+        .neutral(format!("→{}", format_share(share, stats.distance)));
+    if !stats.acceptance.is_empty() {
+        let _ = write!(
+            summary,
+            "  {}",
+            format_acceptance("acc", &stats.acceptance, stats.acceptance_count, opts.color),
+        );
+    }
+    if !stats.improvements.is_empty() {
+        let _ = write!(
+            summary,
+            "  {}",
+            format_acceptance(
+                "imp",
+                &stats.improvements,
+                stats.improvement_count,
+                opts.color
+            ),
+        );
+    }
+    summary
 }
 
 /// Renders a view's nodes: consecutive blocks are coalesced
@@ -341,7 +542,7 @@ fn render_nodes(out: &mut String, nodes: &[Node], indent_level: usize, opts: Ren
             Node::Block(b) => pending.push(format_block_token(b)),
             Node::Group(sub) => {
                 flush(out, &mut pending);
-                render_group(out, sub, indent_level, opts);
+                render_group(out, sub, indent_level, opts, None);
             }
         }
     }
@@ -477,20 +678,26 @@ fn format_block_token(block: &Block) -> String {
 mod tests {
     use super::*;
 
-    fn render_opts(hand_str: &str, mg: u8, pg: u8, all_views: bool) -> String {
+    fn render_opts(hand_str: &str, mg: u8, pg: u8, all_views: bool, by_plan: bool) -> String {
         let tehai = hand(hand_str).unwrap();
         let root = analyze_hand_styled(&tehai, mg, pg, ViewStyle::Refined);
+        let mut live = [0_u8; 34];
+        for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+            *l = 4_u8.saturating_sub(c);
+        }
         let mut out = String::new();
         let opts = RenderOpts {
             color: ColorStyle::disabled(),
             all_views,
+            by_plan,
+            live,
         };
-        render_group(&mut out, &root, 0, opts);
+        render_group(&mut out, &root, 0, opts, None);
         out
     }
 
     fn render(hand_str: &str, mg: u8, pg: u8) -> String {
-        render_opts(hand_str, mg, pg, false)
+        render_opts(hand_str, mg, pg, false, false)
     }
 
     #[test]
@@ -566,7 +773,10 @@ mod tests {
         let out = render("34789m77p2355779s", 4, 1);
         assert!(!out.contains("(3m) (4m)"), "output:\n{out}");
         assert!(!out.contains("(7p) (7p)"), "output:\n{out}");
-        assert!(!out.contains("acc=-"), "output:\n{out}");
+        // Complete plans legitimately show acc=-, but no
+        // remaining view should (those were all cut-only).
+        assert!(!out.contains("View 1  acc=-"), "output:\n{out}");
+        assert!(!out.contains("View 2  acc=-"), "output:\n{out}");
         // 34m collapses to a single view, so no View headers.
         let collapsed = collapse(&out);
         assert!(
@@ -574,8 +784,44 @@ mod tests {
             "output:\n{out}"
         );
 
-        let all = render_opts("34789m77p2355779s", 4, 1, true);
+        let all = render_opts("34789m77p2355779s", 4, 1, true, false);
         assert!(all.contains("(3m) (4m)"), "output:\n{all}");
         assert!(all.contains("(7p) (7p)"), "output:\n{all}");
+    }
+
+    #[test]
+    fn plan_rows_carry_committed_acceptance() {
+        let out = render("34789m77p2355779s", 4, 1);
+        let collapsed = collapse(&out);
+        assert!(
+            collapsed.contains("34m→1m:1 [789m] 77p→1p 2355779s→2m:2 acc=25m145678s{28}"),
+            "output:\n{out}"
+        );
+    }
+
+    #[test]
+    fn by_plan_commits_groups_and_filters_views() {
+        let out = render_opts("34789m77p2355779s", 4, 1, false, true);
+        let collapsed = collapse(&out);
+        // Each root plan becomes a subtree of committed groups...
+        assert!(
+            collapsed.contains("Plan: 34m→1m:1 [789m] 77p→1p 2355779s→2m:2 acc=25m145678s{28}"),
+            "output:\n{out}"
+        );
+        assert!(
+            collapsed.contains("Group: 2355779s →2m:2 acc=145678s{20}"),
+            "output:\n{out}"
+        );
+        // ...a cut-committed group renders as a bare header...
+        assert!(collapsed.contains("Group: 77p →cut"), "output:\n{out}");
+        // ...and committing to 2m+1p keeps only the view that
+        // serves it, so it renders headerless (no 'View 2' under
+        // that group; sub-plans commit 55779s to 1m+1p).
+        assert!(
+            collapsed.contains(
+                "Group: 2355779s →2m+1p:2 acc=14578s{16} imp=2369s{13}\nGroup: 23s →1m:1"
+            ),
+            "output:\n{out}"
+        );
     }
 }

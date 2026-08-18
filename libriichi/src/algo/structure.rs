@@ -403,11 +403,45 @@ pub fn component_goals(
 /// for `goal`. Enumerating these makes the entanglement between
 /// siblings explicit: a share listed on one node is only
 /// reachable alongside compatible shares on the others.
+/// `acceptance` is the plan's committed acceptance: draws that
+/// advance some sibling toward the share this plan assigns it
+/// (the union of per-sibling acceptances), weighted by live
+/// copies in `acceptance_count`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub goal: (u8, u8),
     pub shares: Vec<(u8, u8)>,
     pub dists: Vec<u8>,
+    pub acceptance: Vec<u8>,
+    pub acceptance_count: u8,
+}
+
+#[derive(Debug, Clone)]
+struct PlanCandidate {
+    share: (u8, u8),
+    dist: u8,
+    acceptance: Vec<u8>,
+}
+
+/// All plans for `nodes` (the children of one view) against
+/// `goals`, with live-copy weights derived from the nodes' own
+/// tiles. When the nodes are part of a larger hand, prefer
+/// `enumerate_plans_with_live` with the hand's live counts.
+pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
+    let mut total = [0_u8; 34];
+    for node in nodes {
+        for t in node_tiles(node) {
+            total[t as usize] += 1;
+        }
+    }
+    enumerate_plans_with_live(nodes, goals, &live_counts(&total))
+}
+
+fn node_tiles(node: &Node) -> Vec<u8> {
+    match node {
+        Node::Group(tg) => tg.tiles.clone(),
+        Node::Block(b) => b.tiles(),
+    }
 }
 
 /// All plans for `nodes` (the children of one view) against
@@ -417,15 +451,10 @@ pub struct Plan {
 /// distances sum to the combined shape's distance for that
 /// goal. A goal none of whose splits reach the optimal distance
 /// through these node boundaries yields no plans, which tells
-/// the caller this view cannot serve that goal.
-pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
-    let child_counts: Vec<[u8; 34]> = nodes
-        .iter()
-        .map(|n| match n {
-            Node::Group(tg) => counts_of(&tg.tiles),
-            Node::Block(b) => counts_of(&b.tiles()),
-        })
-        .collect();
+/// the caller this view cannot serve that goal. Within a goal,
+/// plans are ordered by descending committed acceptance.
+pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8; 34]) -> Vec<Plan> {
+    let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
     let mut total = [0_u8; 34];
     for c in &child_counts {
         for (t, &v) in total.iter_mut().zip(c.iter()) {
@@ -433,7 +462,7 @@ pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
         }
     }
 
-    let candidates: Vec<Vec<((u8, u8), u8)>> = nodes
+    let candidates: Vec<Vec<PlanCandidate>> = nodes
         .iter()
         .zip(&child_counts)
         .map(|(n, counts)| {
@@ -443,7 +472,14 @@ pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
             };
             shares
                 .into_iter()
-                .map(|(m, p)| ((m, p), shape_distance(counts, m, p)))
+                .map(|(m, p)| {
+                    let stats = shape_stats_with_live(counts, &[(m, p)], live);
+                    PlanCandidate {
+                        share: (m, p),
+                        dist: stats.distance,
+                        acceptance: stats.acceptance,
+                    }
+                })
                 .collect()
         })
         .collect();
@@ -460,49 +496,74 @@ pub fn enumerate_plans(nodes: &[Node], goals: &[(u8, u8)]) -> Vec<Plan> {
             &mut Vec::new(),
             &mut Vec::new(),
             goal,
+            live,
             &mut plans,
         );
-        // Most committed splits first: shares descending.
-        plans[start..].sort_by(|a, b| b.shares.cmp(&a.shares));
+        // Widest committed acceptance first; ties broken by
+        // most committed shares.
+        plans[start..].sort_by(|a, b| {
+            b.acceptance_count
+                .cmp(&a.acceptance_count)
+                .then_with(|| b.shares.cmp(&a.shares))
+        });
     }
     plans
 }
 
 #[allow(clippy::too_many_arguments)]
 fn plan_dfs(
-    candidates: &[Vec<((u8, u8), u8)>],
+    candidates: &[Vec<PlanCandidate>],
     idx: usize,
     remaining: (u8, u8),
     budget: u8,
     shares: &mut Vec<(u8, u8)>,
     dists: &mut Vec<u8>,
     goal: (u8, u8),
+    live: &[u8; 34],
     out: &mut Vec<Plan>,
 ) {
     if idx == candidates.len() {
         if remaining == (0, 0) && budget == 0 {
+            let acc: BTreeSet<u8> = candidates
+                .iter()
+                .zip(shares.iter())
+                .flat_map(|(cands, share)| {
+                    cands
+                        .iter()
+                        .find(|c| c.share == *share)
+                        .map_or(&[] as &[u8], |c| &c.acceptance)
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let acceptance: Vec<u8> = acc.into_iter().collect();
+            let acceptance_count = weigh(&acceptance, live);
             out.push(Plan {
                 goal,
                 shares: shares.clone(),
                 dists: dists.clone(),
+                acceptance,
+                acceptance_count,
             });
         }
         return;
     }
-    for &((m, p), d) in &candidates[idx] {
-        if m > remaining.0 || p > remaining.1 || d > budget {
+    for c in &candidates[idx] {
+        let (m, p) = c.share;
+        if m > remaining.0 || p > remaining.1 || c.dist > budget {
             continue;
         }
         shares.push((m, p));
-        dists.push(d);
+        dists.push(c.dist);
         plan_dfs(
             candidates,
             idx + 1,
             (remaining.0 - m, remaining.1 - p),
-            budget - d,
+            budget - c.dist,
             shares,
             dists,
             goal,
+            live,
             out,
         );
         shares.pop();
@@ -1434,22 +1495,37 @@ mod tests {
         let root = analyze_hand(&tiles, 4, 1);
         assert_eq!(root.stats.distance, 3);
         let plans = enumerate_plans(&root.views[0].nodes, &root.goals);
-        let shares: Vec<Vec<(u8, u8)>> = plans.iter().map(|p| p.shares.clone()).collect();
+        let mut shares: Vec<Vec<(u8, u8)>> = plans.iter().map(|p| p.shares.clone()).collect();
+        shares.sort();
         assert_eq!(
             shares,
             vec![
                 // 34m, 789m, 77p, 2355779s
-                vec![(1, 0), (1, 0), (1, 0), (1, 1)],
-                vec![(1, 0), (1, 0), (0, 1), (2, 0)],
-                vec![(1, 0), (1, 0), (0, 0), (2, 1)],
-                vec![(0, 0), (1, 0), (1, 0), (2, 1)],
                 vec![(0, 0), (1, 0), (0, 1), (3, 0)],
+                vec![(0, 0), (1, 0), (1, 0), (2, 1)],
+                vec![(1, 0), (1, 0), (0, 0), (2, 1)],
+                vec![(1, 0), (1, 0), (0, 1), (2, 0)],
+                vec![(1, 0), (1, 0), (1, 0), (1, 1)],
             ]
         );
         for p in &plans {
             assert_eq!(p.goal, (4, 1));
             assert_eq!(p.dists.iter().sum::<u8>(), 3);
+            // Committed acceptance advances the plan, so it must
+            // be a nonempty subset of the group's acceptance.
+            assert!(!p.acceptance.is_empty());
+            assert!(
+                p.acceptance
+                    .iter()
+                    .all(|t| root.stats.acceptance.contains(t))
+            );
         }
+        // Plans come widest-first within a goal.
+        assert!(
+            plans
+                .windows(2)
+                .all(|w| w[0].acceptance_count >= w[1].acceptance_count)
+        );
     }
 
     #[test]
