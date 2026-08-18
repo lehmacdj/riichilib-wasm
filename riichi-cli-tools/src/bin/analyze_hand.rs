@@ -38,7 +38,11 @@ LEGEND:
                  shape boundaries. With --by-plan, each plan instead
                  becomes its own subtree: every group below is
                  committed to its share (Group: 23s →1m:1), with
-                 views, sub-plans and stats filtered to that choice
+                 views, sub-plans and stats filtered to that choice.
+                 Only shapes two or more tiles from their share
+                 expand into subtrees; complete, one-away and cut
+                 shapes are summarized by the plan line alone (pass
+                 --all-views to expand everything)
   dist=N         tiles that must be drawn to reach the goal (0 = done)
   acc=tiles{N}   tiles that reduce dist; N counts live copies
                  (4 minus copies already in the hand)
@@ -289,11 +293,13 @@ fn render_group(
     }
 }
 
-/// By-plan rendering of one view: each plan becomes a subtree
-/// with every sibling committed to its share. A lone plan skips
-/// the plan line — the committed group headers below carry the
-/// shares — and a view with no plan (shouldn't happen after
-/// view filtering) falls back to uncommitted rendering.
+/// By-plan rendering of one view: one plan line per plan, then
+/// subtrees only for group siblings still two or more tiles
+/// from their committed share — complete, one-away and cut
+/// shapes are understandable from their plan cell alone. With
+/// --all-views every committed sibling expands instead. A view
+/// with no plan (shouldn't happen after view filtering) falls
+/// back to uncommitted rendering.
 fn render_view_by_plan(
     out: &mut String,
     nodes: &[Node],
@@ -305,34 +311,37 @@ fn render_view_by_plan(
         .into_iter()
         .filter(|p| p.goal != (0, 0))
         .collect();
-    let has_groups = nodes.iter().any(|n| matches!(n, Node::Group(_)));
-    match &plans[..] {
-        [] => render_nodes(out, nodes, indent_level, opts),
-        [plan] => render_nodes_committed(out, nodes, plan, indent_level, opts),
-        _ => {
-            let indent = DETAIL_LINE_INDENT.repeat(indent_level);
-            for plan in &plans {
-                let goal_prefix = if goals.len() > 1 {
-                    let total: u8 = plan.dists.iter().sum();
-                    format!("{} = ", format_share(plan.goal, total))
-                } else {
-                    String::new()
-                };
-                let _ = writeln!(
-                    out,
-                    "{}{} {}{}  {}",
-                    indent,
-                    opts.color.neutral("Plan:"),
-                    opts.color.neutral(goal_prefix),
-                    plan_cells(nodes, plan).join("  "),
-                    format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
-                );
-                // An all-block plan is fully described by its
-                // plan line; nesting the same tokens again adds
-                // nothing.
-                if has_groups {
-                    render_nodes_committed(out, nodes, plan, indent_level + 1, opts);
-                }
+    if plans.is_empty() {
+        render_nodes(out, nodes, indent_level, opts);
+        return;
+    }
+    let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    for plan in &plans {
+        let goal_prefix = if goals.len() > 1 {
+            let total: u8 = plan.dists.iter().sum();
+            format!("{} = ", format_share(plan.goal, total))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{}{} {}{}  {}",
+            indent,
+            opts.color.neutral("Plan:"),
+            opts.color.neutral(goal_prefix),
+            plan_cells(nodes, plan).join("  "),
+            format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
+        );
+        if opts.all_views {
+            render_nodes_committed(out, nodes, plan, indent_level + 1, opts);
+            continue;
+        }
+        for (node, (&share, &dist)) in nodes.iter().zip(plan.shares.iter().zip(&plan.dists)) {
+            if let Node::Group(sub) = node
+                && share != (0, 0)
+                && dist >= 2
+            {
+                render_group(out, sub, indent_level + 1, opts, Some(share));
             }
         }
     }
@@ -812,16 +821,26 @@ mod tests {
             collapsed.contains("Group: 2355779s →2m:2 acc=145678s{20}"),
             "output:\n{out}"
         );
-        // ...a cut-committed group renders as a bare header...
-        assert!(collapsed.contains("Group: 77p →cut"), "output:\n{out}");
+        // ...while cut, complete and one-away shapes stay in
+        // their plan cells without subtrees of their own...
+        assert!(!out.contains("Group: 77p"), "output:\n{out}");
+        assert!(!out.contains("Group: 34m"), "output:\n{out}");
+        assert!(!out.contains("Group: 23s"), "output:\n{out}");
         // ...and committing to 2m+1p keeps only the view that
-        // serves it, so it renders headerless (no 'View 2' under
-        // that group; sub-plans commit 55779s to 1m+1p).
+        // serves it, whose lone plan line follows the header
+        // directly (its shapes are all within one tile).
         assert!(
             collapsed.contains(
-                "Group: 2355779s →2m+1p:2 acc=14578s{16} imp=2369s{13}\nGroup: 23s →1m:1"
+                "Group: 2355779s →2m+1p:2 acc=14578s{16} imp=2369s{13}\nPlan: 23s→1m:1 55779s→1m+1p:1"
             ),
             "output:\n{out}"
         );
+    }
+
+    #[test]
+    fn by_plan_all_views_expands_every_shape() {
+        let out = render_opts("34789m77p2355779s", 4, 1, true, true);
+        assert!(out.contains("Group: 77p  →cut"), "output:\n{out}");
+        assert!(out.contains("Group: 34m  →1m:1"), "output:\n{out}");
     }
 }
