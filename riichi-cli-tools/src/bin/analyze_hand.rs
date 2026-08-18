@@ -11,8 +11,20 @@ const DETAIL_LINE_INDENT: &str = "  ";
 
 const LEGEND: &str = "\
 LEGEND:
-  [234m] [55m]   complete block (mentsu / pair)
-  (46m) (5m)     partial block (taatsu / isolated tile)
+  Brackets name a block's target — [ ] ( ) work toward a mentsu,
+  < > { } toward a pair — and straight brackets are complete
+  while curved ones are still forming, so a block's share and
+  distance are implied by its token alone:
+    [234m] [555m]  complete mentsu
+    <55m>          complete pair
+    (46m) (55m)    one tile from a mentsu (taatsu / pair as
+                   kotsu seed)
+    (5m)           lone tile committed to a mentsu, two away
+    {5m} {46m}     one tile from a pair (lone tile pairing up /
+                   taatsu pairing one tile, sparing the other)
+    5m             lone tile claiming no target (uncommitted
+                   contexts only)
+    ~46m ~5m       cut: tiles contributing nothing
   Group          tiles whose shanten-optimal interpretations overlap;
                  each View is one interpretation (or, by default, a
                  cluster of interpretations with their shared blocks
@@ -33,7 +45,9 @@ LEGEND:
                  'cut' means the group contributes nothing
   Plan           one jointly feasible split of a goal across the
                  sibling shapes of a view; each cell assigns one
-                 share to one sibling (2355779s→2m:2), the shares
+                 share to one sibling: block cells carry it in
+                 their brackets, group cells annotate it
+                 (2355779s→2m:2). The shares
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
                  line ends with the plan's committed acceptance
@@ -43,8 +57,11 @@ LEGEND:
                  rows name their shapes, so each stands alone.
                  By default (--mode=plan) each plan is its own
                  subtree: every group below is committed to its
-                 share (Group: 23s →1m:1), with views, sub-plans
-                 and stats filtered to that choice. Shapes resolving
+                 share (Group: 55779s →1m+1p:1), with views,
+                 sub-plans
+                 and stats filtered to that choice; a committed
+                 group left with one single-block reading renders
+                 as that block's token. Shapes resolving
                  into more than one block, or two or more tiles from
                  their share, expand into subtrees; complete, cut
                  and one-away single-block shapes are summarized by
@@ -56,10 +73,10 @@ LEGEND:
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
                  complement to the plan tree
-  acc=tiles{N}   tiles that bring the shape closer to a goal share;
+  acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
-  imp=tiles{N}   tiles that don't shorten the path but strictly
+  imp=tiles×N    tiles that don't shorten the path but strictly
                  widen the weighted acceptance (second-order
                  improvement)";
 
@@ -254,25 +271,44 @@ fn render_group(
     committed: Option<(u8, u8)>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
-    let summary = match committed {
-        // A group committed to cut contributes nothing; its
-        // interior is irrelevant to the plan being rendered.
-        Some((0, 0)) => opts.color.neutral("→cut"),
-        Some(share) => committed_summary(tg, share, opts),
-        None => group_summary(tg, opts.color),
-    };
+    // A group committed to cut contributes nothing; its
+    // interior is irrelevant to the plan being rendered.
+    if committed == Some((0, 0)) {
+        let _ = writeln!(
+            out,
+            "{}{}",
+            indent,
+            opts.color.neutral(format!("~{}", format_tiles(&tg.tiles)))
+        );
+        return;
+    }
     let views = visible_views(tg, opts.all_views, committed);
 
     // A group whose sole visible reading is a single block is
     // that block: its token replaces the Group header and the
-    // one-line body restating the same tiles.
+    // one-line body restating the same tiles. A committed
+    // share lives in the token's brackets, leaving only stats
+    // to append.
     if let [view] = views[..]
         && let [Node::Block(b)] = view.nodes.as_slice()
     {
-        let _ = writeln!(out, "{}{}  {}", indent, format_block_token(b), summary);
+        let token = format_block_token(b, committed);
+        let summary = match committed {
+            Some(share) => committed_stats(tg, share, opts),
+            None => group_summary(tg, opts.color),
+        };
+        if summary.is_empty() {
+            let _ = writeln!(out, "{indent}{token}");
+        } else {
+            let _ = writeln!(out, "{indent}{token}  {summary}");
+        }
         return;
     }
 
+    let summary = match committed {
+        Some(share) => committed_summary(tg, share, opts),
+        None => group_summary(tg, opts.color),
+    };
     let _ = writeln!(
         out,
         "{}{}: {}  {}",
@@ -281,9 +317,6 @@ fn render_group(
         format_tiles(&tg.tiles),
         summary,
     );
-    if committed == Some((0, 0)) {
-        return;
-    }
 
     if opts.mode == Mode::Plan {
         let goals = match committed {
@@ -367,7 +400,7 @@ fn render_view_plans(
             opts.color.neutral(goal_prefix),
             cells
                 .iter()
-                .map(|c| format_plan_cell(c.node, c.share, c.dist))
+                .map(|c| format_plan_cell(c.node, c.share, c.dist, opts))
                 .collect::<Vec<_>>()
                 .join("  "),
             format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
@@ -460,9 +493,9 @@ fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
 }
 
 /// Renders a view's nodes with each sibling committed to its
-/// plan share: groups recurse committed; blocks taking a share
-/// beyond what their token implies get it annotated inline
-/// (e.g. a taatsu slated to become a mentsu).
+/// plan share: groups recurse committed; blocks wear the share
+/// in their brackets (e.g. a taatsu slated to serve the pair
+/// renders {46m}).
 fn render_nodes_committed(
     out: &mut String,
     nodes: &[Node],
@@ -479,19 +512,9 @@ fn render_nodes_committed(
         }
     };
 
-    // Share annotations distinguish siblings; a lone node's
-    // share is already on the group header right above it.
-    let annotate = nodes.len() > 1;
-    for (node, (&share, &dist)) in nodes.iter().zip(plan.shares.iter().zip(&plan.dists)) {
+    for (node, &share) in nodes.iter().zip(plan.shares.iter()) {
         match node {
-            Node::Block(b) => {
-                let token = format_block_token(b);
-                if annotate && share != (0, 0) && natural_share(node) != Some(share) {
-                    pending.push(format!("{token}→{}", format_share(share, dist)));
-                } else {
-                    pending.push(token);
-                }
-            }
+            Node::Block(b) => pending.push(format_block_token(b, Some(share))),
             Node::Group(sub) => {
                 flush(out, &mut pending);
                 render_group(out, sub, indent_level, opts, Some(share));
@@ -501,25 +524,34 @@ fn render_nodes_committed(
     flush(out, &mut pending);
 }
 
-/// A block's self-evident share: complete blocks imply what
-/// they contribute, so plan cells leave them unannotated.
-fn natural_share(node: &Node) -> Option<(u8, u8)> {
-    match node {
-        Node::Block(Block::Shuntsu(_) | Block::Kotsu(_)) => Some((1, 0)),
-        Node::Block(Block::Pair(_)) => Some((0, 1)),
+/// The single block a committed group is left with, when its
+/// share admits exactly one visible reading of one block
+/// (23p→1m is just the taatsu): such a cell renders as the
+/// block token instead of a bare group needing an annotation.
+fn committed_single_block(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Option<&Block> {
+    match visible_views(tg, opts.all_views, Some(share))[..] {
+        [view] => match view.nodes.as_slice() {
+            [Node::Block(b)] => Some(b),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8) -> String {
-    let label = match node {
-        Node::Group(tg) => format_tiles(&tg.tiles),
-        Node::Block(b) => format_block_token(b),
-    };
-    if natural_share(node) == Some(share) && dist == 0 {
-        label
-    } else {
-        format!("{label}→{}", format_share(share, dist))
+fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) -> String {
+    match node {
+        Node::Block(b) => format_block_token(b, Some(share)),
+        Node::Group(tg) => {
+            if let Some(b) = committed_single_block(tg, share, opts) {
+                return format_block_token(b, Some(share));
+            }
+            let tiles = format_tiles(&tg.tiles);
+            if share == (0, 0) {
+                format!("~{tiles}")
+            } else {
+                format!("{tiles}→{}", format_share(share, dist))
+            }
+        }
     }
 }
 
@@ -535,26 +567,39 @@ fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Strin
     let mut summary = opts
         .color
         .neutral(format!("→{}", format_share(share, stats.distance)));
-    if !stats.acceptance.is_empty() {
-        let _ = write!(
-            summary,
-            "  {}",
-            format_acceptance("acc", &stats.acceptance, stats.acceptance_count, opts.color),
-        );
-    }
-    if !stats.improvements.is_empty() {
-        let _ = write!(
-            summary,
-            "  {}",
-            format_acceptance(
-                "imp",
-                &stats.improvements,
-                stats.improvement_count,
-                opts.color
-            ),
-        );
+    let stats_part = committed_stats(tg, share, opts);
+    if !stats_part.is_empty() {
+        let _ = write!(summary, "  {stats_part}");
     }
     summary
+}
+
+/// The acc/imp stats of [`committed_summary`] alone, for lines
+/// whose block token already names the share and its distance.
+fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String {
+    let mut counts = [0_u8; 34];
+    for &t in &tg.tiles {
+        counts[t as usize] += 1;
+    }
+    let stats = shape_stats_with_live(&counts, &[share], &opts.live);
+    let mut parts = Vec::new();
+    if !stats.acceptance.is_empty() {
+        parts.push(format_acceptance(
+            "acc",
+            &stats.acceptance,
+            stats.acceptance_count,
+            opts.color,
+        ));
+    }
+    if !stats.improvements.is_empty() {
+        parts.push(format_acceptance(
+            "imp",
+            &stats.improvements,
+            stats.improvement_count,
+            opts.color,
+        ));
+    }
+    parts.join("  ")
 }
 
 /// Renders a view's nodes: consecutive blocks are coalesced
@@ -571,7 +616,7 @@ fn render_nodes(out: &mut String, nodes: &[Node], indent_level: usize, opts: Ren
 
     for node in nodes {
         match node {
-            Node::Block(b) => pending.push(format_block_token(b)),
+            Node::Block(b) => pending.push(format_block_token(b, None)),
             Node::Group(sub) => {
                 flush(out, &mut pending);
                 render_group(out, sub, indent_level, opts, None);
@@ -647,7 +692,7 @@ fn format_acceptance(label: &str, tiles: &[u8], count: u8, style: ColorStyle) ->
         return format!("{label}=-");
     }
     format!(
-        "{}={}{{{}}}",
+        "{}={}×{}",
         label,
         style.positive(format_tiles(tiles)),
         count
@@ -684,15 +729,35 @@ fn tile_to_info(tile: u8) -> (u8, &'static str) {
     }
 }
 
-fn format_block_token(block: &Block) -> String {
+/// A block committed to `role` (None = uncommitted). Brackets
+/// name the target — square/round work toward a mentsu,
+/// angle/curly toward a pair; straight brackets are complete,
+/// curved ones still forming — so the share and its distance
+/// are implied by the token alone. A cut block is unbracketed
+/// behind '~'; an uncommitted lone tile is bare, having no
+/// target to claim.
+fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
+    let tiles = format_tiles(&block.tiles());
+    if role == Some((0, 0)) {
+        return format!("~{tiles}");
+    }
+    let pair_target = match role {
+        Some(share) => share == (0, 1),
+        None => matches!(block, Block::Pair(_)),
+    };
     match block {
-        Block::Shuntsu(i) => format!("[{}]", format_tiles(&[*i, i + 1, i + 2])),
-        Block::Kotsu(i) => format!("[{}]", format_tiles(&[*i, *i, *i])),
-        Block::Pair(i) => format!("[{}]", format_tiles(&[*i, *i])),
-        Block::Ryanmen(a, b) | Block::Kanchan(a, b) | Block::Penchan(a, b) => {
-            format!("({})", format_tiles(&[*a, *b]))
+        Block::Shuntsu(_) | Block::Kotsu(_) => format!("[{tiles}]"),
+        Block::Pair(_) if pair_target => format!("<{tiles}>"),
+        Block::Pair(_) => format!("({tiles})"),
+        Block::Ryanmen(..) | Block::Kanchan(..) | Block::Penchan(..) | Block::Isolated(_) => {
+            if pair_target {
+                format!("{{{tiles}}}")
+            } else if role.is_none() && matches!(block, Block::Isolated(_)) {
+                tiles
+            } else {
+                format!("({tiles})")
+            }
         }
-        Block::Isolated(i) => format!("({})", format_tiles(&[*i])),
     }
 }
 
@@ -743,7 +808,7 @@ mod tests {
         let out = render("3456778m", 2, 1);
         assert!(out.contains("[345m]"), "output:\n{out}");
         assert!(out.contains("Group: 6778m"), "output:\n{out}");
-        assert!(out.contains("acc=7m{2}"), "output:\n{out}");
+        assert!(out.contains("acc=7m×2"), "output:\n{out}");
         assert!(out.contains("View 1"), "output:\n{out}");
     }
 
@@ -773,11 +838,11 @@ mod tests {
         // Single-block groups collapse onto one line under
         // their block token...
         assert!(
-            collapsed.contains("(34m) goals cut|1m:1 acc=25m{8} imp=34m{6}"),
+            collapsed.contains("(34m) goals cut|1m:1 acc=25m×8 imp=34m×6"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("[77p] goals cut|1p|1m:1"),
+            collapsed.contains("<77p> goals cut|1p|1m:1"),
             "output:\n{out}"
         );
         assert!(!out.contains("Group: 34m"), "output:\n{out}");
@@ -793,8 +858,8 @@ mod tests {
     #[test]
     fn cut_only_views_are_hidden_by_default() {
         let out = render("34789m77p2355779s", 4, 1);
-        assert!(!out.contains("(3m) (4m)"), "output:\n{out}");
-        assert!(!out.contains("(7p) (7p)"), "output:\n{out}");
+        assert!(!out.contains("3m 4m"), "output:\n{out}");
+        assert!(!out.contains("7p 7p"), "output:\n{out}");
         // Complete plans legitimately show acc=-, but no
         // remaining view should (those were all cut-only).
         assert!(!out.contains("View 1  acc=-"), "output:\n{out}");
@@ -803,13 +868,13 @@ mod tests {
         // renders as its token, without a Group header.
         let collapsed = collapse(&out);
         assert!(
-            collapsed.contains("(34m) goals cut|1m:1 acc=25m{8} imp=34m{6}"),
+            collapsed.contains("(34m) goals cut|1m:1 acc=25m×8 imp=34m×6"),
             "output:\n{out}"
         );
 
         let all = render_opts("34789m77p2355779s", 4, 1, true, Mode::Shape);
-        assert!(all.contains("(3m) (4m)"), "output:\n{all}");
-        assert!(all.contains("(7p) (7p)"), "output:\n{all}");
+        assert!(all.contains("3m 4m"), "output:\n{all}");
+        assert!(all.contains("7p 7p"), "output:\n{all}");
     }
 
     #[test]
@@ -818,11 +883,11 @@ mod tests {
         let collapsed = collapse(&out);
         // Each root plan becomes a subtree of committed groups...
         assert!(
-            collapsed.contains("Plan: 34m→1m:1 [789m] 77p→1p 2355779s→2m:2 acc=25m145678s{28}"),
+            collapsed.contains("Plan: (34m) [789m] <77p> 2355779s→2m:2 acc=25m145678s×28"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("Group: 2355779s →2m:2 acc=145678s{20}"),
+            collapsed.contains("Group: 2355779s →2m:2 acc=145678s×20"),
             "output:\n{out}"
         );
         // ...while cut, complete and one-away shapes stay in
@@ -835,7 +900,7 @@ mod tests {
         // the same tiles listed together in view order...
         assert!(!out.contains("View"), "output:\n{out}");
         assert!(
-            collapsed.contains("Plan: 23s→1m:1 55779s→1m:1"),
+            collapsed.contains("Plan: (23s) 55779s→1m:1"),
             "output:\n{out}"
         );
         assert!(
@@ -846,9 +911,7 @@ mod tests {
         // single plan, so its cells are pre-expanded into the
         // root plan row rather than nested one level down.
         assert!(
-            collapsed.contains(
-                "Plan: 34m→1m:1 [789m] 77p→cut 23s→1m:1 55779s→1m+1p:1 acc=25m14578s{24}"
-            ),
+            collapsed.contains("Plan: (34m) [789m] ~77p (23s) 55779s→1m+1p:1 acc=25m14578s×24"),
             "output:\n{out}"
         );
         assert!(!out.contains("Group: 2355779s  →2m+1p:2"), "output:\n{out}");
@@ -860,9 +923,8 @@ mod tests {
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains(
-                "Group: 55779s →1m+1p:1 acc=578s{8} imp=3469s{14}\nPlan: 55s→1p 779s→1m:1"
-            ),
+            collapsed
+                .contains("Group: 55779s →1m+1p:1 acc=578s×8 imp=3469s×14\nPlan: <55s> 779s→1m:1"),
             "output:\n{out}"
         );
     }
@@ -875,11 +937,11 @@ mod tests {
         // instead of a one-line subtree its cells replace the
         // 5779s cell in the parent rows...
         assert!(
-            collapsed.contains("Plan: 235s→cut (57s)→1m:1 79s→1m:1 acc=68s{8}"),
+            collapsed.contains("Plan: ~235s (57s) (79s) acc=68s×8"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("Plan: 235s→1m:1 (57s)→1m:1 79s→1m:1 acc=1468s{16}"),
+            collapsed.contains("Plan: 235s→1m:1 (57s) (79s) acc=1468s×16"),
             "output:\n{out}"
         );
         assert!(!out.contains("Group: 5779s"), "output:\n{out}");
@@ -891,9 +953,12 @@ mod tests {
     #[test]
     fn plan_mode_all_views_expands_every_shape() {
         let out = render_opts("34789m77p2355779s", 4, 1, true, Mode::Plan);
-        assert!(out.contains("Group: 77p  →cut"), "output:\n{out}");
+        assert!(out.contains("~77p"), "output:\n{out}");
         // Committed single-block groups still collapse onto
-        // their token line.
-        assert!(out.contains("(34m)  →1m:1"), "output:\n{out}");
+        // their token line, brackets carrying the share and
+        // stats following.
+        assert!(out.contains("(34m)  acc=25m×8"), "output:\n{out}");
+        // A complete pair's line is just its token.
+        assert!(out.contains("<77p>\n"), "output:\n{out}");
     }
 }
