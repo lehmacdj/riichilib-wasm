@@ -170,10 +170,14 @@ pub struct ShapeStats {
 /// interpretation (upgrading one of its blocks); comparing it
 /// against the parent group's acceptance shows what the
 /// combined/ambiguous shape gains over committing to a single
-/// interpretation.
+/// interpretation. `goals` is the subset of the group's goal
+/// shares this view can serve at the group's optimal distance;
+/// a view whose only entry is (0, 0) exists solely because
+/// discarding the tiles makes any arrangement equally good.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct View {
     pub nodes: Vec<Node>,
+    pub goals: Vec<(u8, u8)>,
     pub acceptance: Vec<u8>,
     pub acceptance_count: u8,
 }
@@ -814,6 +818,7 @@ pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -
     let stats = shape_stats_with_live(tiles, &goals, &live);
     let root_view = View {
         nodes,
+        goals: goals.clone(),
         acceptance: stats.acceptance.clone(),
         acceptance_count: stats.acceptance_count,
     };
@@ -825,15 +830,7 @@ pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -
     }
 }
 
-/// Acceptance of a single interpretation: tiles that upgrade
-/// one of its blocks in a way that lowers the interpretation's
-/// cost toward some goal it is optimal for.
-fn interpretation_acceptance(
-    blocks: &[Block],
-    counts: &[u8; 34],
-    goals: &[(u8, u8)],
-    live: &[u8; 34],
-) -> (Vec<u8>, u8) {
+fn block_tally(blocks: &[Block]) -> (u8, u8, u8, u8) {
     let (mut m, mut p, mut t, mut i) = (0_u8, 0_u8, 0_u8, 0_u8);
     for b in blocks {
         match b {
@@ -843,6 +840,30 @@ fn interpretation_acceptance(
             Block::Isolated(_) => i += 1,
         }
     }
+    (m, p, t, i)
+}
+
+/// The goal shares an interpretation serves: those it reaches
+/// at the shape's optimal distance.
+fn interpretation_goals(blocks: &[Block], counts: &[u8; 34], goals: &[(u8, u8)]) -> Vec<(u8, u8)> {
+    let (m, p, t, i) = block_tally(blocks);
+    goals
+        .iter()
+        .copied()
+        .filter(|&(mg, pg)| block_tally_cost(m, p, t, i, mg, pg) == shape_distance(counts, mg, pg))
+        .collect()
+}
+
+/// Acceptance of a single interpretation: tiles that upgrade
+/// one of its blocks in a way that lowers the interpretation's
+/// cost toward some goal it is optimal for.
+fn interpretation_acceptance(
+    blocks: &[Block],
+    counts: &[u8; 34],
+    goals: &[(u8, u8)],
+    live: &[u8; 34],
+) -> (Vec<u8>, u8) {
+    let (m, p, t, i) = block_tally(blocks);
 
     let mut acc = BTreeSet::new();
     for &(mg, pg) in goals {
@@ -1127,12 +1148,15 @@ fn clustered_views(
     let mut views = Vec::new();
     for cluster in clustering {
         let mut acc = BTreeSet::new();
+        let mut served = BTreeSet::new();
         for &m in cluster {
             let (a, _) = interpretation_acceptance(&interpretations[m], counts, goals, live);
             acc.extend(a);
+            served.extend(interpretation_goals(&interpretations[m], counts, goals));
         }
         let acceptance: Vec<u8> = acc.into_iter().collect();
         let acceptance_count = weigh(&acceptance, live);
+        let view_goals: Vec<(u8, u8)> = served.into_iter().collect();
 
         let nodes = if cluster.len() == 1 {
             let mut nodes: Vec<Node> = interpretations[cluster[0]]
@@ -1167,6 +1191,7 @@ fn clustered_views(
         };
         views.push(View {
             nodes,
+            goals: view_goals,
             acceptance,
             acceptance_count,
         });
