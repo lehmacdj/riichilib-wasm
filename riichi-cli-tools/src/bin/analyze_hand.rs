@@ -87,8 +87,8 @@ LEGEND:
                  co-optimal. Each surviving Plan+ row covers at
                  least one promotion tile no earlier plan does,
                  and everything nested below it is exact: the one
-                 tile of slack is a per-path budget (--slack 0
-                 turns all of this off)
+                 tile of slack is a per-path budget (off by
+                 default; --slack 1 turns it on)
   «1m:1»         an upgrade goal share: reachable only at the
                  parent's distance + 1, so pursuing it spends the
                  slack budget";
@@ -128,8 +128,8 @@ struct Args {
     /// this many tiles over the optimal distance surface as
     /// upgrade goal shares («…») and Plan+ rows explaining
     /// improvement tiles. The budget is per root-to-leaf path.
-    /// 0 restores exact-only output; capped at 1
-    #[arg(long, default_value_t = 1)]
+    /// 0 (the default) restores exact-only output; capped at 1
+    #[arg(long, default_value_t = 0)]
     slack: u8,
 }
 
