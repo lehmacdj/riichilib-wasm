@@ -174,10 +174,15 @@ pub struct ShapeStats {
 /// shares this view can serve at the group's optimal distance;
 /// a view whose only entry is (0, 0) exists solely because
 /// discarding the tiles makes any arrangement equally good.
+/// `upgrade_goals` are shares the view serves one tile beyond
+/// the optimum — through its own blocks costing one extra, or by
+/// serving one of the group's upgrade shares exactly (never
+/// both: total slack along any path is capped at 1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct View {
     pub nodes: Vec<Node>,
     pub goals: Vec<(u8, u8)>,
+    pub upgrade_goals: Vec<(u8, u8)>,
     pub acceptance: Vec<u8>,
     pub acceptance_count: u8,
 }
@@ -186,11 +191,16 @@ pub struct View {
 /// interpret them. `goals` holds the valid (mentsu, pair) shares
 /// this group may contribute to its parent; several shares can
 /// be valid at once (e.g. a group that can supply the hand's
-/// pair or leave it to another group).
+/// pair or leave it to another group). `upgrade_goals` holds
+/// shares reachable only by spending one tile of slack — the
+/// group taking on more of the goal than any optimal split
+/// allows, at parent distance + 1. They are what improvement
+/// draws promote into real goals.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct TileGroup {
     pub tiles: Vec<u8>,
     pub goals: Vec<(u8, u8)>,
+    pub upgrade_goals: Vec<(u8, u8)>,
     pub stats: ShapeStats,
     pub views: Vec<View>,
 }
@@ -367,6 +377,10 @@ fn acceptance_tiles(counts: &mut [u8; 34], goals: &[(u8, u8)], dists: &[u8]) -> 
     res
 }
 
+/// Goal shares split into exact shares and upgrade shares (see
+/// [`component_goal_shares`]).
+pub type GoalShares = (Vec<(u8, u8)>, Vec<(u8, u8)>);
+
 /// Valid (mentsu, pair) goal shares a component may contribute:
 /// allocations (a, b) such that the component pursuing (a, b)
 /// and the rest of the parent pursuing the remainder together
@@ -376,44 +390,84 @@ pub fn component_goals(
     parent_goals: &[(u8, u8)],
     comp_counts: &[u8; 34],
 ) -> Vec<(u8, u8)> {
+    component_goal_shares(parent_counts, parent_goals, &[], comp_counts).0
+}
+
+/// Component goal shares split into exact shares and upgrade
+/// shares. A share's slack is the cheapest way to reach it:
+/// `split excess + parent share's own slack`, minimized over the
+/// parent's goals — so a share splitting a parent upgrade goal
+/// exactly inherits slack 1, and slack never compounds along a
+/// path (total is capped at 1; anything deeper is discarded).
+/// The cut share (0, 0) is never reported as an upgrade: paying
+/// a tile for the right to contribute nothing is meaningless.
+pub fn component_goal_shares(
+    parent_counts: &[u8; 34],
+    parent_goals: &[(u8, u8)],
+    parent_upgrades: &[(u8, u8)],
+    comp_counts: &[u8; 34],
+) -> GoalShares {
     let mut rest = *parent_counts;
     for (r, &c) in rest.iter_mut().zip(comp_counts.iter()) {
         *r -= c;
     }
 
-    let mut shares = BTreeSet::new();
-    for &(mg, pg) in parent_goals {
+    let parents: Vec<((u8, u8), u8)> = parent_goals
+        .iter()
+        .map(|&g| (g, 0_u8))
+        .chain(parent_upgrades.iter().map(|&g| (g, 1_u8)))
+        .collect();
+
+    let mut exact = BTreeSet::new();
+    let mut upgrades = BTreeSet::new();
+    for &((mg, pg), goal_slack) in &parents {
         let parent_dist = shape_distance(parent_counts, mg, pg);
         for a in 0..=mg {
             for b in 0..=pg {
                 let d = shape_distance(comp_counts, a, b) + shape_distance(&rest, mg - a, pg - b);
-                if d == parent_dist {
-                    shares.insert((a, b));
+                let slack = goal_slack + (d - parent_dist);
+                if slack == 0 {
+                    exact.insert((a, b));
+                } else if slack == 1 && (a, b) != (0, 0) {
+                    upgrades.insert((a, b));
                 }
             }
         }
     }
-    shares.into_iter().collect()
+    let exact: Vec<(u8, u8)> = exact.into_iter().collect();
+    let upgrades = upgrades
+        .into_iter()
+        .filter(|s| !exact.contains(s))
+        .collect();
+    (exact, upgrades)
 }
 
 /// A jointly feasible split of one goal across the sibling
 /// nodes of a view: `shares[i]` is the (mentsu, pair) share
 /// node `i` contributes and `dists[i]` its distance for that
 /// share; the distances sum to the combined shape's distance
-/// for `goal`. Enumerating these makes the entanglement between
+/// for `goal`, plus `slack` extra tiles (0 for an exact plan; a
+/// slack plan is an upside route that a promotion draw turns
+/// co-optimal). Enumerating these makes the entanglement between
 /// siblings explicit: a share listed on one node is only
 /// reachable alongside compatible shares on the others.
 /// `acceptance` is the plan's committed acceptance: draws that
 /// advance some sibling toward the share this plan assigns it
 /// (the union of per-sibling acceptances), weighted by live
-/// copies in `acceptance_count`.
+/// copies in `acceptance_count`. For slack plans, `promotions`
+/// holds the payoff: improvement tiles this plan explains —
+/// draws advancing it that no exact plan accepts (empty on
+/// exact plans).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub goal: (u8, u8),
     pub shares: Vec<(u8, u8)>,
     pub dists: Vec<u8>,
+    pub slack: u8,
     pub acceptance: Vec<u8>,
     pub acceptance_count: u8,
+    pub promotions: Vec<u8>,
+    pub promotion_count: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -445,69 +499,212 @@ fn node_tiles(node: &Node) -> Vec<u8> {
 }
 
 /// All plans for `nodes` (the children of one view) against
-/// `goals`. Candidate shares come from each group child's own
-/// goal list (block children may take any share); a tuple is
-/// kept when its shares sum to the goal and its per-node
-/// distances sum to the combined shape's distance for that
-/// goal. A goal none of whose splits reach the optimal distance
-/// through these node boundaries yields no plans, which tells
-/// the caller this view cannot serve that goal. Within a goal,
-/// plans are ordered by descending committed acceptance.
+/// `goals`. Candidate shares span the full (mentsu, pair) range
+/// for every node; a tuple is kept when its shares sum to the
+/// goal and its per-node distances sum to the combined shape's
+/// distance for that goal. A goal none of whose splits reach
+/// the optimal distance through these node boundaries yields no
+/// plans, which tells the caller this view cannot serve that
+/// goal. Within a goal, plans are ordered by descending
+/// committed acceptance.
 pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8; 34]) -> Vec<Plan> {
-    let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
-    let mut total = [0_u8; 34];
-    for c in &child_counts {
-        for (t, &v) in total.iter_mut().zip(c.iter()) {
-            *t += v;
-        }
-    }
+    enumerate_plans_multi(&[nodes], goals, live, 0)
+        .pop()
+        .unwrap_or_default()
+}
 
-    let candidates: Vec<Vec<PlanCandidate>> = nodes
+/// Candidate shares for every node, restricted to those a plan
+/// within `max_budget` could possibly use.
+fn plan_candidates(
+    nodes: &[Node],
+    child_counts: &[[u8; 34]],
+    max_budget: u8,
+    live: &[u8; 34],
+) -> Vec<Vec<PlanCandidate>> {
+    nodes
         .iter()
-        .zip(&child_counts)
-        .map(|(n, counts)| {
-            let shares: Vec<(u8, u8)> = match n {
-                Node::Group(tg) => tg.goals.clone(),
-                Node::Block(_) => (0..=4).flat_map(|m| [(m, 0), (m, 1)]).collect(),
-            };
-            shares
-                .into_iter()
-                .map(|(m, p)| {
+        .zip(child_counts)
+        .map(|(_, counts)| {
+            (0..=4_u8)
+                .flat_map(|m| [(m, 0_u8), (m, 1_u8)])
+                .filter_map(|(m, p)| {
+                    if shape_distance(counts, m, p) > max_budget {
+                        return None;
+                    }
                     let stats = shape_stats_with_live(counts, &[(m, p)], live);
-                    PlanCandidate {
+                    Some(PlanCandidate {
                         share: (m, p),
                         dist: stats.distance,
                         acceptance: stats.acceptance,
-                    }
+                    })
                 })
                 .collect()
         })
-        .collect();
+        .collect()
+}
 
-    let mut plans = Vec::new();
-    for &goal in goals {
-        let target = shape_distance(&total, goal.0, goal.1);
-        let start = plans.len();
-        plan_dfs(
-            &candidates,
-            0,
-            goal,
-            target,
-            &mut Vec::new(),
-            &mut Vec::new(),
-            goal,
-            live,
-            &mut plans,
-        );
-        // Widest committed acceptance first; ties broken by
-        // most committed shares.
-        plans[start..].sort_by(|a, b| {
-            b.acceptance_count
-                .cmp(&a.acceptance_count)
-                .then_with(|| b.shares.cmp(&a.shares))
-        });
+/// Plans for each of several views of the same tiles (`lists`
+/// must partition one multiset), enumerated jointly so slack
+/// plans can be judged against every exact plan at once. With
+/// `slack` = 0 this is per-view exact enumeration. With slack
+/// budget, plans up to `slack` tiles over each goal's optimal
+/// distance are also collected, then filtered: a slack plan's
+/// `promotions` are the draws that advance it, are accepted by
+/// no exact plan of any view, and are improvement tiles of the
+/// combined shape — and plans are kept greedily (widest
+/// promotion weight first) only while they explain promotion
+/// tiles no kept plan already covers, so each surviving slack
+/// plan earns at least one new tile. Within a view exact plans
+/// come first (widest acceptance first), then its surviving
+/// slack plans (widest promotions first).
+pub fn enumerate_plans_multi(
+    lists: &[&[Node]],
+    goals: &[(u8, u8)],
+    live: &[u8; 34],
+    slack: u8,
+) -> Vec<Vec<Plan>> {
+    let Some(first) = lists.first() else {
+        return Vec::new();
+    };
+    let mut total = [0_u8; 34];
+    for node in *first {
+        for t in node_tiles(node) {
+            total[t as usize] += 1;
+        }
     }
-    plans
+
+    let targets: Vec<u8> = goals
+        .iter()
+        .map(|&(mg, pg)| shape_distance(&total, mg, pg))
+        .collect();
+    let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
+
+    let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
+    for nodes in lists {
+        let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
+        let candidates = plan_candidates(nodes, &child_counts, max_budget, live);
+        let mut plans = Vec::new();
+        for (&goal, &target) in goals.iter().zip(&targets) {
+            // Slack applied to the cut goal would mean paying a
+            // tile to contribute nothing.
+            let goal_slack = if goal == (0, 0) { 0 } else { slack };
+            let start = plans.len();
+            plan_dfs(
+                &candidates,
+                0,
+                goal,
+                target + goal_slack,
+                goal_slack,
+                target,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                goal,
+                live,
+                &mut plans,
+            );
+            // Exact before slack; within a tier widest committed
+            // acceptance first, ties broken by most committed
+            // shares.
+            plans[start..].sort_by(|a, b| {
+                a.slack
+                    .cmp(&b.slack)
+                    .then_with(|| b.acceptance_count.cmp(&a.acceptance_count))
+                    .then_with(|| b.shares.cmp(&a.shares))
+            });
+        }
+        per_list.push(plans);
+    }
+    if slack == 0 {
+        return per_list;
+    }
+
+    // Cross-view slack filtering, one goal at a time.
+    for &goal in goals {
+        let mut has_exact = false;
+        let mut exact_union = BTreeSet::new();
+        for plans in &per_list {
+            for p in plans.iter().filter(|p| p.goal == goal && p.slack == 0) {
+                has_exact = true;
+                exact_union.extend(p.acceptance.iter().copied());
+            }
+        }
+        // Slack plans exist to explain improvement draws that
+        // exact plans miss. Without an exact plan through these
+        // boundaries there is no baseline to improve on, so no
+        // slack plan survives either (the caller falls back to
+        // structural rendering).
+        let improvements: BTreeSet<u8> = if has_exact {
+            shape_stats_with_live(&total, &[goal], live)
+                .improvements
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        // Annotate promotions, then keep greedily by coverage.
+        let mut entries: Vec<(usize, usize, Vec<u8>, u8)> = Vec::new();
+        for (li, plans) in per_list.iter().enumerate() {
+            for (pi, p) in plans.iter().enumerate() {
+                if p.goal != goal || p.slack == 0 {
+                    continue;
+                }
+                let promo: Vec<u8> = p
+                    .acceptance
+                    .iter()
+                    .copied()
+                    .filter(|t| !exact_union.contains(t) && improvements.contains(t))
+                    .collect();
+                let weight = weigh(&promo, live);
+                if weight > 0 {
+                    entries.push((li, pi, promo, weight));
+                }
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| {
+                    let (pa, pb) = (&per_list[a.0][a.1], &per_list[b.0][b.1]);
+                    pb.acceptance_count
+                        .cmp(&pa.acceptance_count)
+                        .then_with(|| pa.shares.cmp(&pb.shares))
+                })
+                .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
+        });
+        let mut covered = exact_union;
+        let mut kept: Vec<(usize, usize, Vec<u8>, u8)> = Vec::new();
+        for (li, pi, promo, weight) in entries {
+            if promo.iter().any(|t| !covered.contains(t)) {
+                covered.extend(promo.iter().copied());
+                kept.push((li, pi, promo, weight));
+            }
+        }
+        // Rewrite each list: drop unkept slack plans for this
+        // goal, annotate the kept ones.
+        let mut keep_map: HashMap<(usize, usize), (Vec<u8>, u8)> = HashMap::new();
+        for (li, pi, promo, weight) in kept {
+            keep_map.insert((li, pi), (promo, weight));
+        }
+        for (li, plans) in per_list.iter_mut().enumerate() {
+            let mut pi = 0;
+            plans.retain_mut(|p| {
+                let idx = pi;
+                pi += 1;
+                if p.goal != goal || p.slack == 0 {
+                    return true;
+                }
+                match keep_map.remove(&(li, idx)) {
+                    Some((promo, weight)) => {
+                        p.promotions = promo;
+                        p.promotion_count = weight;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+    }
+    per_list
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,6 +713,8 @@ fn plan_dfs(
     idx: usize,
     remaining: (u8, u8),
     budget: u8,
+    max_slack: u8,
+    cell_cap: u8,
     shares: &mut Vec<(u8, u8)>,
     dists: &mut Vec<u8>,
     goal: (u8, u8),
@@ -523,7 +722,10 @@ fn plan_dfs(
     out: &mut Vec<Plan>,
 ) {
     if idx == candidates.len() {
-        if remaining == (0, 0) && budget == 0 {
+        // The budget includes `max_slack` tiles beyond the
+        // goal's optimal distance; whatever is left unspent
+        // below that allowance is the plan's slack.
+        if remaining == (0, 0) && budget <= max_slack {
             let acc: BTreeSet<u8> = candidates
                 .iter()
                 .zip(shares.iter())
@@ -542,15 +744,24 @@ fn plan_dfs(
                 goal,
                 shares: shares.clone(),
                 dists: dists.clone(),
+                slack: max_slack - budget,
                 acceptance,
                 acceptance_count,
+                promotions: Vec::new(),
+                promotion_count: 0,
             });
         }
         return;
     }
     for c in &candidates[idx] {
         let (m, p) = c.share;
-        if m > remaining.0 || p > remaining.1 || c.dist > budget {
+        // Beyond the joint budget, each cell is individually
+        // capped at the goal's optimal distance: a slack plan
+        // may not concentrate more distance in one cell than
+        // the whole shape is from the goal (exact plans satisfy
+        // this trivially), which rules out degenerate lumps
+        // like a lone taatsu claiming two mentsu.
+        if m > remaining.0 || p > remaining.1 || c.dist > budget || c.dist > cell_cap {
             continue;
         }
         shares.push((m, p));
@@ -560,6 +771,8 @@ fn plan_dfs(
             idx + 1,
             (remaining.0 - m, remaining.1 - p),
             budget - c.dist,
+            max_slack,
+            cell_cap,
             shares,
             dists,
             goal,
@@ -817,13 +1030,35 @@ pub fn analyze_hand(tiles: &[u8; 34], mg: u8, pg: u8) -> TileGroup {
 }
 
 pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -> TileGroup {
+    analyze_hand_slack(tiles, mg, pg, style, 0)
+}
+
+/// [`analyze_hand_styled`] with a slack budget: interpretations
+/// up to `slack` tiles over the optimal distance also join the
+/// structure. They entangle tiles that the optimal reading
+/// would freeze into fixed blocks (giving flexible shapes like
+/// 344567899s a group of their own), surface as upgrade goal
+/// shares, and feed slack plans in [`enumerate_plans_multi`].
+/// Slack never compounds: the budget is per root-to-leaf path,
+/// so everything below an upgrade commitment is exact.
+pub fn analyze_hand_slack(
+    tiles: &[u8; 34],
+    mg: u8,
+    pg: u8,
+    style: ViewStyle,
+    slack: u8,
+) -> TileGroup {
     let suit_res = [
         decompose_suit(&tiles[0..9], false, 0),
         decompose_suit(&tiles[9..18], false, 9),
         decompose_suit(&tiles[18..27], false, 18),
         decompose_suit(&tiles[27..34], true, 27),
     ];
-    let mut optimal_interpretations = BTreeSet::new();
+    // Cheapest total cost per block multiset: the same blocks
+    // can arise from several share assignments with different
+    // costs, and only the cheapest reading determines whether
+    // the interpretation fits the slack budget.
+    let mut interpretation_costs: HashMap<Vec<Block>, u8> = HashMap::new();
     let mut min_total_cost = u8::MAX;
 
     for m_p in &suit_res[0] {
@@ -837,23 +1072,27 @@ pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -
                         + p_p.2.cost_for_goal(p_p.0, p_p.1)
                         + s_p.2.cost_for_goal(s_p.0, s_p.1)
                         + z_p.2.cost_for_goal(z_p.0, z_p.1);
-                    if total_cost < min_total_cost {
-                        min_total_cost = total_cost;
-                        optimal_interpretations.clear();
+                    min_total_cost = min_total_cost.min(total_cost);
+                    if total_cost > min_total_cost.saturating_add(slack) {
+                        continue;
                     }
-                    if total_cost == min_total_cost {
-                        let mut blocks = Vec::new();
-                        blocks.extend(m_p.2.blocks.clone());
-                        blocks.extend(p_p.2.blocks.clone());
-                        blocks.extend(s_p.2.blocks.clone());
-                        blocks.extend(z_p.2.blocks.clone());
-                        blocks.sort();
-                        optimal_interpretations.insert(blocks);
-                    }
+                    let mut blocks = Vec::new();
+                    blocks.extend(m_p.2.blocks.clone());
+                    blocks.extend(p_p.2.blocks.clone());
+                    blocks.extend(s_p.2.blocks.clone());
+                    blocks.extend(z_p.2.blocks.clone());
+                    blocks.sort();
+                    let entry = interpretation_costs.entry(blocks).or_insert(total_cost);
+                    *entry = (*entry).min(total_cost);
                 }
             }
         }
     }
+    let interpretations: BTreeSet<Vec<Block>> = interpretation_costs
+        .into_iter()
+        .filter(|&(_, cost)| cost <= min_total_cost + slack)
+        .map(|(blocks, _)| blocks)
+        .collect();
 
     let mut global_tiles = Vec::new();
     for (t, &c) in tiles.iter().enumerate() {
@@ -865,8 +1104,9 @@ pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -
     let live = live_counts(tiles);
     let nodes = build_tile_group(
         global_tiles.clone(),
-        optimal_interpretations.into_iter().collect(),
+        interpretations.into_iter().collect(),
         &goals,
+        &[],
         &live,
         style,
     );
@@ -880,12 +1120,14 @@ pub fn analyze_hand_styled(tiles: &[u8; 34], mg: u8, pg: u8, style: ViewStyle) -
     let root_view = View {
         nodes,
         goals: goals.clone(),
+        upgrade_goals: Vec::new(),
         acceptance: stats.acceptance.clone(),
         acceptance_count: stats.acceptance_count,
     };
     TileGroup {
         tiles: global_tiles,
         goals,
+        upgrade_goals: Vec::new(),
         stats,
         views: vec![root_view],
     }
@@ -904,15 +1146,35 @@ fn block_tally(blocks: &[Block]) -> (u8, u8, u8, u8) {
     (m, p, t, i)
 }
 
-/// The goal shares an interpretation serves: those it reaches
-/// at the shape's optimal distance.
-fn interpretation_goals(blocks: &[Block], counts: &[u8; 34], goals: &[(u8, u8)]) -> Vec<(u8, u8)> {
+/// The goal shares an interpretation serves, classified by path
+/// slack: a share lands in the first list when serving it costs
+/// no slack at all (an exact share reached at the shape's
+/// optimal distance), and in the second when it costs exactly
+/// one tile — an exact share served one over the optimum, or an
+/// upgrade share served exactly. Upgrade shares served over the
+/// optimum would need two tiles of slack and are dropped.
+fn interpretation_goal_shares(
+    blocks: &[Block],
+    counts: &[u8; 34],
+    goals: &[(u8, u8)],
+    upgrade_goals: &[(u8, u8)],
+) -> GoalShares {
     let (m, p, t, i) = block_tally(blocks);
-    goals
+    let mut exact = Vec::new();
+    let mut upgrades = Vec::new();
+    for (&(mg, pg), goal_slack) in goals
         .iter()
-        .copied()
-        .filter(|&(mg, pg)| block_tally_cost(m, p, t, i, mg, pg) == shape_distance(counts, mg, pg))
-        .collect()
+        .map(|g| (g, 0_u8))
+        .chain(upgrade_goals.iter().map(|g| (g, 1_u8)))
+    {
+        let serve_excess = block_tally_cost(m, p, t, i, mg, pg) - shape_distance(counts, mg, pg);
+        match goal_slack + serve_excess {
+            0 => exact.push((mg, pg)),
+            1 => upgrades.push((mg, pg)),
+            _ => {}
+        }
+    }
+    (exact, upgrades)
 }
 
 /// Acceptance of a single interpretation: tiles that upgrade
@@ -1058,6 +1320,7 @@ fn build_tile_group(
     tiles: Vec<u8>,
     interpretations: Vec<Vec<Block>>,
     goals: &[(u8, u8)],
+    upgrade_goals: &[(u8, u8)],
     live: &[u8; 34],
     style: ViewStyle,
 ) -> Vec<Node> {
@@ -1087,11 +1350,13 @@ fn build_tile_group(
                 .map(|p| imap.blocks_in_component(p, comp))
                 .collect();
             let comp_counts = counts_of(&comp_tiles);
-            let comp_goals = component_goals(&counts, goals, &comp_counts);
+            let (comp_goals, comp_upgrades) =
+                component_goal_shares(&counts, goals, upgrade_goals, &comp_counts);
             nodes.extend(build_tile_group(
                 comp_tiles,
                 comp_interp.into_iter().collect(),
                 &comp_goals,
+                &comp_upgrades,
                 live,
                 style,
             ));
@@ -1121,6 +1386,7 @@ fn build_tile_group(
         &imap,
         &counts,
         goals,
+        upgrade_goals,
         live,
         style,
     );
@@ -1129,6 +1395,7 @@ fn build_tile_group(
     vec![Node::Group(Box::new(TileGroup {
         tiles,
         goals: goals.to_vec(),
+        upgrade_goals: upgrade_goals.to_vec(),
         stats,
         views,
     }))]
@@ -1203,6 +1470,7 @@ fn clustered_views(
     imap: &InstanceMap,
     counts: &[u8; 34],
     goals: &[(u8, u8)],
+    upgrade_goals: &[(u8, u8)],
     live: &[u8; 34],
     style: ViewStyle,
 ) -> Vec<View> {
@@ -1210,14 +1478,27 @@ fn clustered_views(
     for cluster in clustering {
         let mut acc = BTreeSet::new();
         let mut served = BTreeSet::new();
+        let mut served_upgrades = BTreeSet::new();
         for &m in cluster {
-            let (a, _) = interpretation_acceptance(&interpretations[m], counts, goals, live);
+            let (exact, upgrades) =
+                interpretation_goal_shares(&interpretations[m], counts, goals, upgrade_goals);
+            // Acceptance advances the member toward shares it
+            // serves without slack; a member serving only at
+            // slack 1 shows its exact progress toward those
+            // shares instead.
+            let acc_shares = if exact.is_empty() { &upgrades } else { &exact };
+            let (a, _) = interpretation_acceptance(&interpretations[m], counts, acc_shares, live);
             acc.extend(a);
-            served.extend(interpretation_goals(&interpretations[m], counts, goals));
+            served.extend(exact);
+            served_upgrades.extend(upgrades);
         }
         let acceptance: Vec<u8> = acc.into_iter().collect();
         let acceptance_count = weigh(&acceptance, live);
-        let view_goals: Vec<(u8, u8)> = served.into_iter().collect();
+        let view_goals: Vec<(u8, u8)> = served.iter().copied().collect();
+        let view_upgrades: Vec<(u8, u8)> = served_upgrades
+            .into_iter()
+            .filter(|s| !served.contains(s))
+            .collect();
 
         let nodes = if cluster.len() == 1 {
             let mut nodes: Vec<Node> = interpretations[cluster[0]]
@@ -1239,11 +1520,13 @@ fn clustered_views(
                     .map(|p| imap.blocks_in_component(p, comp))
                     .collect();
                 let comp_counts = counts_of(&comp_tiles);
-                let comp_goals = component_goals(counts, goals, &comp_counts);
+                let (comp_goals, comp_upgrades) =
+                    component_goal_shares(counts, goals, upgrade_goals, &comp_counts);
                 nodes.extend(build_tile_group(
                     comp_tiles,
                     comp_interp.into_iter().collect(),
                     &comp_goals,
+                    &comp_upgrades,
                     live,
                     style,
                 ));
@@ -1253,6 +1536,7 @@ fn clustered_views(
         views.push(View {
             nodes,
             goals: view_goals,
+            upgrade_goals: view_upgrades,
             acceptance,
             acceptance_count,
         });
@@ -1416,12 +1700,14 @@ pub fn apply_clustering(tg: &TileGroup, clustering: &[Vec<usize>], live: &[u8; 3
         &imap,
         &counts,
         &tg.goals,
+        &tg.upgrade_goals,
         live,
         ViewStyle::Flat,
     );
     TileGroup {
         tiles: tg.tiles.clone(),
         goals: tg.goals.clone(),
+        upgrade_goals: tg.upgrade_goals.clone(),
         stats: tg.stats.clone(),
         views,
     }
@@ -1744,6 +2030,94 @@ mod tests {
             assert_eq!(indices, (0..flat.views.len()).collect::<Vec<_>>());
             let refined = apply_clustering(&flat, clustering, &live);
             assert_views_partition(&refined);
+        }
+    }
+
+    #[test]
+    fn slack_interpretations_entangle_flexible_runs() {
+        let tiles = hand("3478p344567899s").unwrap();
+        // Exactly one shanten-optimal reading exists, so without
+        // slack the souzu freezes into fixed blocks.
+        let exact = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 0);
+        assert_eq!(exact.views.len(), 1);
+        assert!(
+            exact.views[0]
+                .nodes
+                .iter()
+                .all(|n| matches!(n, Node::Block(_)))
+        );
+
+        // With slack the near-optimal readings re-entangle the
+        // run into a group carrying upgrade shares: three mentsu
+        // (with or without the pair) at one extra tile.
+        let root = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1);
+        let souzu = root.views[0]
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group(tg) if tg.tiles.len() == 9 => Some(tg),
+                _ => None,
+            })
+            .expect("souzu run should form a group");
+        assert_eq!(souzu.goals, vec![(2, 1)]);
+        assert!(souzu.upgrade_goals.contains(&(3, 0)));
+        assert!(souzu.upgrade_goals.contains(&(3, 1)));
+        assert!(!souzu.upgrade_goals.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn slack_plans_explain_improvements() {
+        let tiles = hand("3478p344567899s").unwrap();
+        let root = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1);
+        let live = live_counts(&tiles);
+        let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
+        let per_view = enumerate_plans_multi(&lists, &root.goals, &live, 1);
+
+        let imp: BTreeSet<u8> = root.stats.improvements.iter().copied().collect();
+        let exact_acc: BTreeSet<u8> = per_view
+            .iter()
+            .flatten()
+            .filter(|p| p.slack == 0)
+            .flat_map(|p| p.acceptance.iter().copied())
+            .collect();
+
+        let mut promotion_union = BTreeSet::new();
+        let mut slack_plans = 0;
+        for plan in per_view.iter().flatten() {
+            if plan.slack == 0 {
+                assert!(plan.promotions.is_empty());
+                assert_eq!(plan.dists.iter().sum::<u8>(), root.stats.distance);
+                continue;
+            }
+            slack_plans += 1;
+            assert_eq!(plan.slack, 1);
+            assert_eq!(plan.dists.iter().sum::<u8>(), root.stats.distance + 1);
+            // Every promotion is an improvement tile no exact
+            // plan accepts.
+            assert!(!plan.promotions.is_empty());
+            for t in &plan.promotions {
+                assert!(imp.contains(t), "promotion {t} is not an improvement");
+                assert!(!exact_acc.contains(t), "promotion {t} already accepted");
+            }
+            promotion_union.extend(plan.promotions.iter().copied());
+        }
+        assert!(slack_plans > 0, "expected upside plans to survive");
+        // Greedy coverage: each kept slack plan earned at least
+        // one promotion tile of its own.
+        assert!(promotion_union.len() >= slack_plans);
+    }
+
+    #[test]
+    fn slack_views_still_partition_tiles() {
+        for (hand_str, mg, pg) in [
+            ("3478p344567899s", 4, 1),
+            ("3478p1344567899s", 4, 1),
+            ("34789m77p2355779s", 4, 1),
+            ("1112345678999m", 4, 1),
+        ] {
+            let tiles = hand(hand_str).unwrap();
+            let root = analyze_hand_slack(&tiles, mg, pg, ViewStyle::Refined, 1);
+            assert_views_partition(&root);
         }
     }
 
