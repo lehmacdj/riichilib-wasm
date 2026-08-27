@@ -505,8 +505,7 @@ fn node_tiles(node: &Node) -> Vec<u8> {
 /// distance for that goal. A goal none of whose splits reach
 /// the optimal distance through these node boundaries yields no
 /// plans, which tells the caller this view cannot serve that
-/// goal. Within a goal, plans are ordered by descending
-/// committed acceptance.
+/// goal. Within a goal, plans are ordered by [`plan_cmp`].
 pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8; 34]) -> Vec<Plan> {
     enumerate_plans_multi(&[nodes], goals, live, 0)
         .pop()
@@ -555,8 +554,8 @@ fn plan_candidates(
 /// promotion weight first) only while they explain promotion
 /// tiles no kept plan already covers, so each surviving slack
 /// plan earns at least one new tile. Within a view exact plans
-/// come first (widest acceptance first), then its surviving
-/// slack plans (widest promotions first).
+/// come first, then its surviving slack plans (widest
+/// promotions first); within each tier [`plan_cmp`] orders.
 pub fn enumerate_plans_multi(
     lists: &[&[Node]],
     goals: &[(u8, u8)],
@@ -602,15 +601,7 @@ pub fn enumerate_plans_multi(
                 live,
                 &mut plans,
             );
-            // Exact before slack; within a tier widest committed
-            // acceptance first, ties broken by most committed
-            // shares.
-            plans[start..].sort_by(|a, b| {
-                a.slack
-                    .cmp(&b.slack)
-                    .then_with(|| b.acceptance_count.cmp(&a.acceptance_count))
-                    .then_with(|| b.shares.cmp(&a.shares))
-            });
+            plans[start..].sort_by(plan_cmp);
         }
         per_list.push(plans);
     }
@@ -663,12 +654,7 @@ pub fn enumerate_plans_multi(
         }
         entries.sort_by(|a, b| {
             b.3.cmp(&a.3)
-                .then_with(|| {
-                    let (pa, pb) = (&per_list[a.0][a.1], &per_list[b.0][b.1]);
-                    pb.acceptance_count
-                        .cmp(&pa.acceptance_count)
-                        .then_with(|| pa.shares.cmp(&pb.shares))
-                })
+                .then_with(|| plan_quality_cmp(&per_list[a.0][a.1], &per_list[b.0][b.1]))
                 .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
         });
         let mut covered = exact_union;
@@ -705,6 +691,46 @@ pub fn enumerate_plans_multi(
         }
     }
     per_list
+}
+
+/// Order of two plans serving the same goal, best first: exact
+/// plans before slack ones, then plan quality.
+fn plan_cmp(a: &Plan, b: &Plan) -> Ordering {
+    a.slack.cmp(&b.slack).then_with(|| plan_quality_cmp(a, b))
+}
+
+/// Quality order of two plans over the same cells, better
+/// first, independent of slack tier:
+///
+/// 1. widest committed acceptance, weighted by live copies —
+///    the one criterion that measures progress;
+/// 2. most balanced distance profile: comparing the per-cell
+///    distances sorted descending prefers the plan whose worst
+///    cell is nearest its share, so no single cell carries the
+///    whole deficit (the soft form of the cell cap `plan_dfs`
+///    enforces on slack plans);
+/// 3. broadest support: the same acceptance weight spread over
+///    more tile types survives one type drying up;
+/// 4. a canonical comparison of the shares themselves, so the
+///    order is total and reproducible. This last key is
+///    arbitrary — it depends on the cells' own order, which is
+///    block sort order — and only decides plans that criteria
+///    1-3 find equivalent.
+fn plan_quality_cmp(a: &Plan, b: &Plan) -> Ordering {
+    b.acceptance_count
+        .cmp(&a.acceptance_count)
+        .then_with(|| dist_profile(a).cmp(&dist_profile(b)))
+        .then_with(|| b.acceptance.len().cmp(&a.acceptance.len()))
+        .then_with(|| a.shares.cmp(&b.shares))
+}
+
+/// A plan's per-cell distances sorted descending, so that
+/// comparing two profiles lexicographically compares their
+/// worst cells first.
+fn dist_profile(p: &Plan) -> Vec<u8> {
+    let mut dists = p.dists.clone();
+    dists.sort_unstable_by(|a, b| b.cmp(a));
+    dists
 }
 
 #[allow(clippy::too_many_arguments)]
