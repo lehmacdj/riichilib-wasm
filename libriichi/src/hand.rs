@@ -3,6 +3,18 @@
 //! Note that all functions in this mod that take or produce strings are dealing
 //! with tenhou.net/2 format tile description (like 0m 123z) instead of mjai (like
 //! 5mr ESW).
+//!
+//! As an extra convenience for input, honor tiles may also be written as
+//! literals. The winds are `E` `S` `W` `N` (`1z` through `4z`), and the
+//! dragons accept any of three spellings, all meaning `5z` `6z` `7z`:
+//!
+//! | tile | mjai | color initial | color + `d` |
+//! | ---- | ---- | ------------- | ----------- |
+//! | `5z` haku (white)  | `P` | `Wh` | `Wd` |
+//! | `6z` hatsu (green) | `F` | `G`  | `Gd` |
+//! | `7z` chun (red)    | `C` | `R`  | `Rd` |
+//!
+//! Note that a bare `W` is the west wind, not the white dragon.
 
 use crate::tile::Tile;
 use crate::vec_ops::vec_add_assign;
@@ -18,7 +30,12 @@ pub fn hand_with_aka(s: &str) -> Result<[u8; 37]> {
     let mut ret = [0; 37];
     let mut stack = vec![];
 
-    for b in s.as_bytes() {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+
         match b {
             b'0'..=b'9' => stack.push((b - b'0') as usize),
             b'm' | b'p' | b's' | b'z' => {
@@ -42,6 +59,42 @@ pub fn hand_with_aka(s: &str) -> Result<[u8; 37]> {
                     };
                     ret[idx] += 1;
                 }
+            }
+            b'E' | b'S' | b'W' | b'N' | b'P' | b'F' | b'C' | b'G' | b'R' => {
+                ensure!(
+                    stack.is_empty(),
+                    "hand {s} has numbers before honor literal {}",
+                    b as char,
+                );
+
+                let idx = match b {
+                    b'E' => tuz!(E),
+                    b'S' => tuz!(S),
+                    b'N' => tuz!(N),
+                    b'P' => tuz!(P),
+                    b'F' => tuz!(F),
+                    b'C' => tuz!(C),
+                    // `Wh` and `Wd` are the white dragon, a bare `W` is the
+                    // west wind.
+                    b'W' => match bytes.get(i) {
+                        Some(b'h' | b'd') => {
+                            i += 1;
+                            tuz!(P)
+                        }
+                        _ => tuz!(W),
+                    },
+                    // `G` and `R` also accept the `Gd` and `Rd` spellings.
+                    b'G' => {
+                        i += usize::from(bytes.get(i) == Some(&b'd'));
+                        tuz!(F)
+                    }
+                    b'R' => {
+                        i += usize::from(bytes.get(i) == Some(&b'd'));
+                        tuz!(C)
+                    }
+                    _ => unreachable!(),
+                };
+                ret[idx] += 1;
             }
             b' ' | b'\t' | b'\n' => (),
             _ => bail!("unexpected byte {b}"),
@@ -181,6 +234,49 @@ mod test {
                 0, 0, 0, 0, 0, 0, 2, // z
             ]
         );
+    }
+
+    #[test]
+    fn parse_honor_literals() {
+        // E S W N are 1z-4z; the dragons 5z-7z have three spellings each.
+        assert_eq!(hand("ESWNPFC").unwrap(), hand("1234567z").unwrap());
+        assert_eq!(hand("ESWNWhGR").unwrap(), hand("1234567z").unwrap());
+        assert_eq!(hand("ESWNWdGdRd").unwrap(), hand("1234567z").unwrap());
+
+        assert_eq!(
+            hand("123m EEE WW RRR Wh").unwrap(),
+            [
+                1, 1, 1, 0, 0, 0, 0, 0, 0, // m
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // p
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // s
+                3, 0, 2, 0, 1, 0, 3, // z
+            ]
+        );
+
+        // Mixing the two notations, and `W` right before a `Wh`.
+        assert_eq!(hand("11z W Wh 7z").unwrap(), hand("113z 5z 7z").unwrap());
+
+        assert_eq!(
+            hand_with_aka("0m EE").unwrap(),
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // m
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // p
+                0, 0, 0, 0, 0, 0, 0, 0, 0, // s
+                2, 0, 0, 0, 0, 0, 0, // z
+                1, 0, 0, // a
+            ]
+        );
+
+        // The spellings may be mixed freely, including within one dragon.
+        assert_eq!(hand("P Wh Wd").unwrap(), hand("555z").unwrap());
+        assert_eq!(hand("C R Rd F G Gd").unwrap(), hand("666777z").unwrap());
+
+        assert!(hand("3E").is_err());
+        assert!(hand("h").is_err());
+        assert!(hand("d").is_err());
+        assert!(hand("e").is_err());
+        // `d` only attaches to the color initials, not to the winds.
+        assert!(hand("Ed").is_err());
     }
 
     #[test]
