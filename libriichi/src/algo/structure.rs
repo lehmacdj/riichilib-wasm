@@ -578,7 +578,10 @@ pub fn enumerate_plans_multi(
         .collect();
     let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
 
+    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
+    let mut cache = CellCache::new();
     let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
+    let mut per_list_counts: Vec<Vec<[u8; 34]>> = Vec::with_capacity(lists.len());
     for nodes in lists {
         let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
         let candidates = plan_candidates(nodes, &child_counts, max_budget, live);
@@ -601,9 +604,19 @@ pub fn enumerate_plans_multi(
                 live,
                 &mut plans,
             );
-            plans[start..].sort_by(plan_cmp);
+            let mut scored: Vec<(f64, Plan)> = plans
+                .split_off(start)
+                .into_iter()
+                .map(|p| {
+                    let score = plan_score(&p, &child_counts, live, n_unseen, &mut cache);
+                    (score, p)
+                })
+                .collect();
+            scored.sort_by(plan_cmp);
+            plans.extend(scored.into_iter().map(|(_, p)| p));
         }
         per_list.push(plans);
+        per_list_counts.push(child_counts);
     }
     if slack == 0 {
         return per_list;
@@ -652,9 +665,24 @@ pub fn enumerate_plans_multi(
                 }
             }
         }
+        let score_of = |li: usize, pi: usize, cache: &mut CellCache| {
+            plan_score(
+                &per_list[li][pi],
+                &per_list_counts[li],
+                live,
+                n_unseen,
+                cache,
+            )
+        };
         entries.sort_by(|a, b| {
             b.3.cmp(&a.3)
-                .then_with(|| plan_quality_cmp(&per_list[a.0][a.1], &per_list[b.0][b.1]))
+                .then_with(|| {
+                    scores_cmp(
+                        score_of(a.0, a.1, &mut cache),
+                        score_of(b.0, b.1, &mut cache),
+                    )
+                    .then_with(|| per_list[a.0][a.1].shares.cmp(&per_list[b.0][b.1].shares))
+                })
                 .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
         });
         let mut covered = exact_union;
@@ -693,44 +721,155 @@ pub fn enumerate_plans_multi(
     per_list
 }
 
-/// Order of two plans serving the same goal, best first: exact
-/// plans before slack ones, then plan quality.
-fn plan_cmp(a: &Plan, b: &Plan) -> Ordering {
-    a.slack.cmp(&b.slack).then_with(|| plan_quality_cmp(a, b))
-}
+/// Draws of lookahead used when scoring a plan. Mid-hand: far
+/// enough out that a two-step shape has time to pay off, close
+/// enough that every plan has not simply converged to 1.
+const PLAN_HORIZON: u8 = 12;
 
-/// Quality order of two plans over the same cells, better
-/// first, independent of slack tier:
+/// Memo of completion probabilities, keyed by a cell's tiles
+/// and the share it is committed to. Cells recur constantly
+/// across the plans of one view, so this does most of the work.
+type CellCache = HashMap<([u8; 34], (u8, u8)), f64>;
+
+/// Probability that a cell holding `counts` reaches `share`
+/// within `k` draws, drawing uniformly from `n_unseen` tiles
+/// of which `live` gives the copies of each type still out.
 ///
-/// 1. widest committed acceptance, weighted by live copies —
-///    the one criterion that measures progress;
-/// 2. most balanced distance profile: comparing the per-cell
-///    distances sorted descending prefers the plan whose worst
-///    cell is nearest its share, so no single cell carries the
-///    whole deficit (the soft form of the cell cap `plan_dfs`
-///    enforces on slack plans);
-/// 3. broadest support: the same acceptance weight spread over
-///    more tile types survives one type drying up;
-/// 4. a canonical comparison of the shares themselves, so the
-///    order is total and reproducible. This last key is
-///    arbitrary — it depends on the cells' own order, which is
-///    block sort order — and only decides plans that criteria
-///    1-3 find equivalent.
-fn plan_quality_cmp(a: &Plan, b: &Plan) -> Ordering {
-    b.acceptance_count
-        .cmp(&a.acceptance_count)
-        .then_with(|| dist_profile(a).cmp(&dist_profile(b)))
-        .then_with(|| b.acceptance.len().cmp(&a.acceptance.len()))
-        .then_with(|| a.shares.cmp(&b.shares))
+/// The recursion is the point: a draw is worth whatever the
+/// shape it produces is worth, so a tile leaving an eight-copy
+/// wait counts for more than one leaving four. That is exactly
+/// what a flat count of accepting tiles throws away — it is why
+/// `15m` (whose `3m` bridges it into a ryankan) scores well
+/// clear of `19s` despite the two being only 26 tiles to 22
+/// apart on acceptance.
+///
+/// `n_unseen` is held fixed as draws proceed rather than
+/// decremented; over a dozen draws out of a hundred-odd tiles
+/// the error is small and identical across the plans being
+/// compared.
+fn completion_prob(
+    counts: &mut [u8; 34],
+    live: &mut [u8; 34],
+    share: (u8, u8),
+    n_unseen: f64,
+    k: u8,
+    memo: &mut HashMap<([u8; 34], u8), f64>,
+) -> f64 {
+    let dist = shape_distance(counts, share.0, share.1);
+    if dist == 0 {
+        return 1.;
+    }
+    // Out of draws, or further from the share than the draws
+    // remaining could possibly cover.
+    if k == 0 || dist > k {
+        return 0.;
+    }
+    if let Some(&hit) = memo.get(&(*counts, k)) {
+        return hit;
+    }
+
+    let mut advance = 0.;
+    let mut weight = 0.;
+    for tile in acceptance_tiles(counts, &[share], &[dist]) {
+        let copies = live[tile as usize] as f64;
+        if copies == 0. {
+            continue;
+        }
+        weight += copies;
+        counts[tile as usize] += 1;
+        live[tile as usize] -= 1;
+        advance += copies / n_unseen * completion_prob(counts, live, share, n_unseen, k - 1, memo);
+        counts[tile as usize] -= 1;
+        live[tile as usize] += 1;
+    }
+    let stay = (1. - weight / n_unseen).max(0.)
+        * completion_prob(counts, live, share, n_unseen, k - 1, memo);
+
+    let res = advance + stay;
+    memo.insert((*counts, k), res);
+    res
 }
 
-/// A plan's per-cell distances sorted descending, so that
-/// comparing two profiles lexicographically compares their
-/// worst cells first.
-fn dist_profile(p: &Plan) -> Vec<u8> {
-    let mut dists = p.dists.clone();
-    dists.sort_unstable_by(|a, b| b.cmp(a));
-    dists
+/// [`completion_prob`] for one cell over the full horizon,
+/// memoized across the plans that share the cell.
+fn cell_completion(
+    counts: &[u8; 34],
+    share: (u8, u8),
+    live: &[u8; 34],
+    n_unseen: f64,
+    cache: &mut CellCache,
+) -> f64 {
+    if let Some(&hit) = cache.get(&(*counts, share)) {
+        return hit;
+    }
+    let (mut counts_buf, mut live_buf) = (*counts, *live);
+    let res = completion_prob(
+        &mut counts_buf,
+        &mut live_buf,
+        share,
+        n_unseen,
+        PLAN_HORIZON,
+        &mut HashMap::new(),
+    );
+    cache.insert((*counts, share), res);
+    res
+}
+
+/// Probability that every cell of the plan reaches its share
+/// within [`PLAN_HORIZON`] draws, with the cells treated as
+/// independent.
+///
+/// The independence is a real approximation: the cells share
+/// one draw per turn rather than each drawing privately, so the
+/// absolute value is meaningless. It is only ever used to
+/// compare plans over the same cells, where the error is common
+/// to both sides.
+fn plan_score(
+    plan: &Plan,
+    child_counts: &[[u8; 34]],
+    live: &[u8; 34],
+    n_unseen: f64,
+    cache: &mut CellCache,
+) -> f64 {
+    plan.shares
+        .iter()
+        .zip(child_counts)
+        .map(|(&share, counts)| cell_completion(counts, share, live, n_unseen, cache))
+        .product()
+}
+
+/// Order of two scored plans serving the same goal, best first:
+/// exact plans before slack ones, then plan quality.
+fn plan_cmp(a: &(f64, Plan), b: &(f64, Plan)) -> Ordering {
+    a.1.slack
+        .cmp(&b.1.slack)
+        .then_with(|| plan_quality_cmp(a, b))
+}
+
+/// Quality order of two scored plans over the same cells,
+/// better first: likeliest to complete, then a canonical
+/// comparison of the shares themselves so the order is total
+/// and reproducible.
+///
+/// The score subsumes what acceptance and balance were
+/// measuring — a wider cell completes sooner, and so usually
+/// does a plan that spreads its deficit — but it overrules them
+/// where they were wrong. A single cell two draws from its
+/// share with twenty copies to make a taatsu and eight to
+/// finish it beats two separate kanchans at four copies each,
+/// which the old leximin key ranked the other way.
+fn plan_quality_cmp(a: &(f64, Plan), b: &(f64, Plan)) -> Ordering {
+    scores_cmp(a.0, b.0).then_with(|| a.1.shares.cmp(&b.1.shares))
+}
+
+/// Higher score first, with near-ties treated as ties: plans
+/// that are genuinely equivalent should reach the canonical
+/// tiebreak rather than being ordered by float noise.
+fn scores_cmp(a: f64, b: f64) -> Ordering {
+    if (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.) {
+        return Ordering::Equal;
+    }
+    b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1832,11 +1971,46 @@ mod tests {
                     .all(|t| root.stats.acceptance.contains(t))
             );
         }
-        // Plans come widest-first within a goal.
+        // Plans come likeliest-to-complete first within a goal.
+        let child_counts: Vec<[u8; 34]> = root.views[0]
+            .nodes
+            .iter()
+            .map(|n| counts_of(&node_tiles(n)))
+            .collect();
+        let live = live_counts(&tiles);
+        let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>();
+        let mut cache = CellCache::new();
+        let scores: Vec<f64> = plans
+            .iter()
+            .map(|p| plan_score(p, &child_counts, &live, n_unseen, &mut cache))
+            .collect();
+        assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+    }
+
+    #[test]
+    fn wide_concentrated_cell_outranks_a_balanced_split() {
+        // 24m667p249s11267z at (4, 1). Two plans tie on
+        // acceptance: one asks 667p alone for two mentsu (three
+        // draws, but wide at every step), the other spreads the
+        // same deficit across 667p and the lone 9s. Completion
+        // prefers the concentrated one, reversing the balance
+        // key it replaced.
+        let tiles = hand("24m667p249s11267z").unwrap();
+        let root = analyze_hand_styled(&tiles, 4, 1, ViewStyle::Refined);
+        let plans = enumerate_plans(&root.views[0].nodes, &root.goals);
+        let lead = plans
+            .iter()
+            .find(|p| p.goal != (0, 0))
+            .expect("the hand has plans");
+        // The leading plan concentrates the whole deficit in one
+        // cell...
+        assert_eq!(lead.dists.iter().max(), Some(&3));
+        // ...over an equally wide plan that spreads it.
         assert!(
-            plans
-                .windows(2)
-                .all(|w| w[0].acceptance_count >= w[1].acceptance_count)
+            plans.iter().any(|p| p.goal == lead.goal
+                && p.acceptance_count == lead.acceptance_count
+                && p.dists.iter().max() < Some(&3)),
+            "no equally wide balanced plan to outrank"
         );
     }
 
