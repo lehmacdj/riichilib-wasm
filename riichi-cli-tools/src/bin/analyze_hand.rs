@@ -82,12 +82,15 @@ LEGEND:
                  with the same odds: a cell needing one of four
                  live copies reads ≈4.0, so the scale is the
                  familiar four-tile kanchan and eight-tile
-                 ryanmen. Cells already at their share, and cut
-                 cells, are left unannotated. The trailing % on a
-                 plan row is that plan's odds against the best
-                 plan in the same group — a ratio, not a
-                 probability: cells are scored as if each had the
-                 draws to itself, so only the comparison is sound
+                 ryanmen. Cells one draw from their share are
+                 skipped, since their number only restates their
+                 live-copy count — --score=all shows them anyway,
+                 --score=plans drops cell odds entirely. The
+                 trailing % on a plan row is that plan's odds
+                 against the best plan in the same group — a
+                 ratio, not a probability: cells are scored as if
+                 each had the draws to itself, so only the
+                 comparison is sound
   imp=tiles×N    tiles that don't shorten the path but strictly
                  widen the weighted acceptance (second-order
                  improvement)
@@ -145,14 +148,16 @@ struct Args {
     #[arg(long, default_value_t = 6)]
     turn: u8,
 
-    /// Annotate plan cells with how likely they are to reach
-    /// their share in the draws left, written as the width of a
-    /// one-draw-away wait with the same odds: a cell needing one
-    /// of four live copies reads ~4.0, so the scale matches the
-    /// familiar four-tile kanchan and eight-tile ryanmen. Plan
-    /// rows also get their odds relative to the best plan shown
-    #[arg(long)]
-    score: bool,
+    /// Show the completion odds the plan ordering is based on:
+    /// 'cells' (the default when the flag is given bare) writes
+    /// each cell more than one draw from its share as the width
+    /// of a one-draw-away wait with the same odds, so the scale
+    /// is the familiar four-tile kanchan and eight-tile ryanmen;
+    /// 'all' annotates one-draw cells too, whose number is just
+    /// their live-copy count; 'plans' shows only the trailing
+    /// per-plan percentage
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "cells")]
+    score: Option<Score>,
 
     /// Slack budget for upside: interpretations and plans up to
     /// this many tiles over the optimal distance surface as
@@ -161,6 +166,32 @@ struct Args {
     /// 0 (the default) restores exact-only output; capped at 1
     #[arg(long, default_value_t = 0)]
     slack: u8,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum Score {
+    /// Only the trailing per-plan percentage
+    Plans,
+    /// Per-plan percentage, plus the odds of every cell that is
+    /// more than one draw from its share
+    Cells,
+    /// As 'cells', and also the one-draw cells whose odds are
+    /// just their live-copy count restated
+    All,
+}
+
+impl Score {
+    /// Whether a cell that many draws from its share is worth
+    /// annotating. One-draw cells are derivable — the number is
+    /// the count of live copies — so they are noise unless asked
+    /// for.
+    const fn annotates(self, dist: u8) -> bool {
+        match self {
+            Self::Plans => false,
+            Self::Cells => dist >= 2,
+            Self::All => dist >= 1,
+        }
+    }
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,8 +330,8 @@ struct RenderOpts {
     /// Draws left in the hand, used to order plans by how
     /// likely they are to complete in the time available.
     horizon: u8,
-    /// Show the completion odds the ordering is based on.
-    score: bool,
+    /// Which completion odds to show, if any.
+    score: Option<Score>,
 }
 
 /// The views worth showing: by default, views serving only the
@@ -480,7 +511,7 @@ fn render_group_plans(
         .iter()
         .flat_map(|plans| plans.iter().filter(|p| p.slack == 0))
         .count();
-    let best = (opts.score && n_exact > 1)
+    let best = (opts.score.is_some() && n_exact > 1)
         .then(|| {
             views
                 .iter()
@@ -739,7 +770,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     };
     // A cut cell owes nothing and a finished one is already
     // there; only a cell with work left has odds worth stating.
-    if !opts.score || share == (0, 0) || dist == 0 {
+    if share == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
         return token;
     }
     let wait = node_wait_equivalent(node, share, &opts.live, opts.horizon);
@@ -831,7 +862,8 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
     // is to deliver it, on the same wait-width scale as the plan
     // cells, so shape mode can be read without plans.
     let odds = |m: u8, p: u8| {
-        if !opts.score || (m, p) == (0, 0) || shape_distance(&counts, m, p) == 0 {
+        let dist = shape_distance(&counts, m, p);
+        if (m, p) == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
             return String::new();
         }
         let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.horizon);
@@ -1010,7 +1042,7 @@ mod tests {
             slack,
             budget: slack,
             horizon: DEFAULT_PLAN_HORIZON,
-            score: false,
+            score: None,
         };
         render_group(&mut out, &root, 0, opts, None);
         out
