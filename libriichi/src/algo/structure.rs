@@ -924,6 +924,13 @@ impl PlanScorer {
         self.n_unseen * (1. - (1. - odds).powf(1. / self.horizon.max(1) as f64))
     }
 
+    /// The raw odds of a cell reaching `share` within the
+    /// horizon. Prefer [`Self::wait_equivalent`] for anything a
+    /// person reads; this is for combining cells.
+    pub fn odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
+        self.wait_odds(counts, share)
+    }
+
     fn wait_odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
         cell_completion(
             counts,

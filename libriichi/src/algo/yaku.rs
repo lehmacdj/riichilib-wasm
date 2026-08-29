@@ -21,9 +21,27 @@
 use super::point::Point;
 use crate::tile::Tile;
 
+/// What the analyzer has been told about the hand's situation.
+///
+/// Every field it lacks makes it blind rather than wrong: with
+/// no seat or round wind the wind yaku simply are not candidates,
+/// which understates the hand instead of inventing a yaku it may
+/// not have.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Context {
+    /// Whether the hand will stay closed. Open hands give up the
+    /// riichi han and score the flushes one lower.
+    pub closed: bool,
+    /// Seat wind, as a tile index, if known.
+    pub seat: Option<u8>,
+    /// Round wind, as a tile index, if known.
+    pub round: Option<u8>,
+}
+
 /// A yaku the analyzer can plan toward.
 ///
-/// Suit arguments are 0 for manzu, 1 for pinzu, 2 for souzu.
+/// Suit arguments are 0 for manzu, 1 for pinzu, 2 for souzu;
+/// [`Yaku::Yakuhai`] carries the honor's tile index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Yaku {
     /// All simples: no terminal or honor anywhere in the hand.
@@ -32,11 +50,46 @@ pub enum Yaku {
     Honitsu(u8),
     /// Full flush: one suit, no honors.
     Chinitsu(u8),
+    /// A triplet of a dragon, or of the seat or round wind.
+    Yakuhai(u8),
+}
+
+/// The sub-problem a yaku goal reduces to.
+///
+/// A yaku changes the question the analyzer is asked, and the
+/// two ways it can do so are both captured here: it can strike
+/// tiles out of the hand (the flushes, tanyao), or it can hold a
+/// block back and ask the rest of the hand for one mentsu fewer
+/// (yakuhai). Everything downstream — distance, acceptance,
+/// plans, completion odds — is then the ordinary analysis of
+/// `tiles` toward `(mg, pg)`, with `prepaid` added to the
+/// distance for the part held back.
+#[derive(Debug, Clone)]
+pub struct Reduction {
+    /// The tiles the analyzer should study.
+    pub tiles: [u8; 34],
+    /// Copies of each tile that sub-problem can still use. A
+    /// tile the yaku forbids, or has held back, is zero here.
+    pub live: [u8; 34],
+    pub mg: u8,
+    pub pg: u8,
+    /// Draws owed by the part of the hand held out of the
+    /// analysis — the yakuhai triplet you have yet to fill.
+    pub prepaid: u8,
+    /// The tile held back and how many copies it still needs.
+    pub committed: Option<(u8, u8)>,
 }
 
 /// The three suits, in the order their tiles appear in a
 /// 34-slot count array.
 const SUITS: [&str; 3] = ["m", "p", "s"];
+
+/// Haku, hatsu and chun: the honors that score a triplet
+/// whatever the seat and round are.
+const DRAGONS: [u8; 3] = [31, 32, 33];
+
+/// How the honors are written in a hand string, in tile order.
+const HONORS: [&str; 7] = ["E", "S", "W", "N", "P", "F", "C"];
 
 impl Yaku {
     /// Every yaku this module can plan toward.
@@ -54,6 +107,21 @@ impl Yaku {
         std::iter::once(Self::Tanyao)
             .chain((0..3).map(Self::Honitsu))
             .chain((0..3).map(Self::Chinitsu))
+            .chain(DRAGONS.map(Self::Yakuhai))
+    }
+
+    /// Every yaku worth considering given what is known. The
+    /// dragons are always candidates; the winds only once the
+    /// seat or round says which ones score.
+    pub fn candidates(ctx: Context) -> Vec<Self> {
+        let mut res: Vec<Self> = Self::all().collect();
+        for wind in [ctx.seat, ctx.round].into_iter().flatten() {
+            let yaku = Self::Yakuhai(wind);
+            if !res.contains(&yaku) {
+                res.push(yaku);
+            }
+        }
+        res
     }
 
     pub fn name(self) -> String {
@@ -61,6 +129,7 @@ impl Yaku {
             Self::Tanyao => "tanyao".to_owned(),
             Self::Honitsu(s) => format!("honitsu({})", SUITS[s as usize]),
             Self::Chinitsu(s) => format!("chinitsu({})", SUITS[s as usize]),
+            Self::Yakuhai(t) => format!("yakuhai({})", HONORS[(t - 27) as usize]),
         }
     }
 
@@ -75,6 +144,15 @@ impl Yaku {
             Some((kind, rest)) => (kind, Some(rest.trim_end_matches(')'))),
             None => (name.as_str(), None),
         };
+        if kind == "yakuhai" {
+            return match suit {
+                None => Some(DRAGONS.map(Self::Yakuhai).to_vec()),
+                Some(honor) => HONORS
+                    .iter()
+                    .position(|&h| h.eq_ignore_ascii_case(honor))
+                    .map(|i| vec![Self::Yakuhai(i as u8 + 27)]),
+            };
+        }
         let suits: Vec<u8> = match suit {
             None => (0..3).collect(),
             Some(s) => vec![SUITS.iter().position(|&x| x == s)? as u8],
@@ -87,13 +165,61 @@ impl Yaku {
     }
 
     /// Whether a tile may appear in a hand with this yaku.
+    /// Yakuhai constrains a block rather than the tiles around
+    /// it, so it forbids nothing.
     pub fn allows(self, tile: u8) -> bool {
         let (suit, num) = (tile / 9, tile % 9);
         match self {
             Self::Tanyao => tile < 27 && (1..=7).contains(&num),
             Self::Honitsu(s) => tile >= 27 || suit == s,
             Self::Chinitsu(s) => tile < 27 && suit == s,
+            Self::Yakuhai(_) => true,
         }
+    }
+
+    /// The sub-problem of reaching `(mg, pg)` with this yaku,
+    /// or `None` when the yaku is already out of reach — its
+    /// honor exhausted, or a goal with no mentsu to spare.
+    ///
+    /// See [`Reduction`]. Yakuhai holds its triplet back and
+    /// asks the rest of the hand for one mentsu fewer, which is
+    /// exact: the triplet costs what it costs, and the tiles it
+    /// uses cannot serve the remainder.
+    pub fn reduce(self, counts: &[u8; 34], live: &[u8; 34], mg: u8, pg: u8) -> Option<Reduction> {
+        let mut restricted_live = *live;
+        for (tile, copies) in restricted_live.iter_mut().enumerate() {
+            if !self.allows(tile as u8) {
+                *copies = 0;
+            }
+        }
+        let Self::Yakuhai(honor) = self else {
+            return Some(Reduction {
+                tiles: self.restrict(counts),
+                live: restricted_live,
+                mg,
+                pg,
+                prepaid: 0,
+                committed: None,
+            });
+        };
+        let held = counts[honor as usize].min(3);
+        let needed = 3 - held;
+        if mg == 0 || live[honor as usize] < needed {
+            return None;
+        }
+        // The honor's copies are spoken for, so the rest of the
+        // hand can neither hold them nor draw them.
+        let mut tiles = *counts;
+        tiles[honor as usize] = 0;
+        restricted_live[honor as usize] = 0;
+        Some(Reduction {
+            tiles,
+            live: restricted_live,
+            mg: mg - 1,
+            pg,
+            prepaid: needed,
+            committed: Some((honor, needed)),
+        })
     }
 
     /// The hand restricted to the tiles this yaku can use.
@@ -113,12 +239,18 @@ impl Yaku {
     }
 
     /// Han the yaku itself is worth. Closed hands score the
-    /// flushes one higher; nothing here is closed-only.
-    pub fn han(self, closed: bool) -> u8 {
+    /// flushes one higher; nothing here is closed-only. A wind
+    /// that is both seat and round scores twice.
+    pub fn han(self, ctx: Context) -> u8 {
         match self {
             Self::Tanyao => 1,
-            Self::Honitsu(_) => 2 + u8::from(closed),
-            Self::Chinitsu(_) => 5 + u8::from(closed),
+            Self::Honitsu(_) => 2 + u8::from(ctx.closed),
+            Self::Chinitsu(_) => 5 + u8::from(ctx.closed),
+            Self::Yakuhai(t) => {
+                u8::from(ctx.seat == Some(t))
+                    + u8::from(ctx.round == Some(t))
+                    + u8::from(DRAGONS.contains(&t))
+            }
         }
     }
 
@@ -191,15 +323,87 @@ mod tests {
         assert_eq!(Yaku::parse("ryuuiisou"), None);
     }
 
+    const CLOSED: Context = Context {
+        closed: true,
+        seat: None,
+        round: None,
+    };
+
     #[test]
     fn han_and_points_climb_together() {
-        assert_eq!(Yaku::Tanyao.han(true), 1);
-        assert_eq!(Yaku::Honitsu(0).han(true), 3);
-        assert_eq!(Yaku::Honitsu(0).han(false), 2);
-        assert_eq!(Yaku::Chinitsu(0).han(true), 6);
+        let open = Context {
+            closed: false,
+            ..CLOSED
+        };
+        assert_eq!(Yaku::Tanyao.han(CLOSED), 1);
+        assert_eq!(Yaku::Honitsu(0).han(CLOSED), 3);
+        assert_eq!(Yaku::Honitsu(0).han(open), 2);
+        assert_eq!(Yaku::Chinitsu(0).han(CLOSED), 6);
         assert!(points(6) > points(3));
         assert!(points(3) > points(1));
         assert_eq!(points(0), 0);
+    }
+
+    #[test]
+    fn a_dragon_scores_once_a_double_wind_twice() {
+        let east = 27;
+        assert_eq!(Yaku::Yakuhai(33).han(CLOSED), 1, "chun is always a yaku");
+        assert_eq!(
+            Yaku::Yakuhai(east).han(CLOSED),
+            0,
+            "not my wind, not my yaku"
+        );
+        let seat_only = Context {
+            seat: Some(east),
+            ..CLOSED
+        };
+        assert_eq!(Yaku::Yakuhai(east).han(seat_only), 1);
+        let double = Context {
+            seat: Some(east),
+            round: Some(east),
+            ..CLOSED
+        };
+        assert_eq!(Yaku::Yakuhai(east).han(double), 2);
+    }
+
+    #[test]
+    fn yakuhai_holds_its_triplet_back_and_shortens_the_goal() {
+        // Two chun already: the triplet owes one more draw, and
+        // the rest of the hand is asked for three mentsu, not
+        // four, with the chun struck out of it.
+        let tiles = hand("234m567p11s CC").unwrap();
+        let live = [4_u8; 34];
+        let red = Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).unwrap();
+        assert_eq!(red.prepaid, 1);
+        assert_eq!(red.committed, Some((33, 1)));
+        assert_eq!((red.mg, red.pg), (3, 1));
+        assert_eq!(red.tiles[33], 0, "the chun is held back");
+        assert_eq!(red.live[33], 0, "and cannot be drawn for anything else");
+    }
+
+    #[test]
+    fn yakuhai_is_out_of_reach_once_its_copies_are_gone() {
+        // One chun held, so the triplet needs two more.
+        let tiles = hand("234m567p11s C").unwrap();
+        let mut live = [4_u8; 34];
+        live[33] = 3;
+        assert!(Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).is_some());
+        live[33] = 1;
+        assert!(
+            Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).is_none(),
+            "two more needed, one left"
+        );
+    }
+
+    #[test]
+    fn a_mask_yaku_reduces_to_the_same_goal() {
+        let tiles = hand("123m123p11z").unwrap();
+        let red = Yaku::Honitsu(1).reduce(&tiles, &[4; 34], 4, 1).unwrap();
+        assert_eq!((red.mg, red.pg, red.prepaid), (4, 1, 0));
+        assert_eq!(red.committed, None);
+        assert_eq!(red.tiles[0], 0, "manzu struck out");
+        assert_eq!(red.live[0], 0, "and dead to future draws");
+        assert_eq!(red.live[9], 4, "pinzu still drawable");
     }
 
     #[test]

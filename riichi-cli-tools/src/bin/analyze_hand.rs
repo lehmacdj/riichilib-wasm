@@ -4,7 +4,7 @@ use riichi::algo::structure::{
     analyze_hand_with_live, cell_wait_equivalent, enumerate_plans_multi, node_wait_equivalent,
     shape_distance, shape_stats_with_live, unseen_of,
 };
-use riichi::algo::yaku::{Yaku, count_dora, points};
+use riichi::algo::yaku::{Context, Yaku, count_dora, points};
 use riichi::hand::hand;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -86,9 +86,12 @@ LEGEND:
                  times points. Goals beating the plain goal get
                  their own tree below. Value is blind to what it
                  has not been told: no --dora means no dora, and
-                 yakuhai, chanta, toitoi, ittsu and the sanshoku
+                 chanta, junchan, toitoi, ittsu and the sanshoku
                  family are not modelled at all, so every figure
-                 is a floor. --no-value ranks on speed alone
+                 is a floor. --no-value ranks on speed alone.
+                 A yakuhai goal holds its triplet out of the tree
+                 and asks the rest of the hand for one mentsu
+                 fewer, so its 'away' counts both parts
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
@@ -186,6 +189,16 @@ struct Args {
     /// calls are not modelled
     #[arg(long)]
     open: bool,
+
+    /// Seat wind (E/S/W/N). Without it the wind yaku are simply
+    /// not candidates: the analysis is blind to them rather than
+    /// guessing which wind scores
+    #[arg(long)]
+    seat: Option<String>,
+
+    /// Round wind (E/S/W/N), as --seat
+    #[arg(long)]
+    round: Option<String>,
 
     /// Ignore value entirely and rank on speed alone, as when
     /// all that matters is reaching tenpai
@@ -311,6 +324,9 @@ struct ValueGoal {
     /// A yaku restricts the draws that help as much as the tiles
     /// already held, so its unusable tiles are dead: zero here.
     live: [u8; 34],
+    /// A block held out of the analysis — the yakuhai triplet —
+    /// and how many copies it still needs.
+    committed: Option<(u8, u8)>,
     distance: u8,
     han: u8,
     points: i32,
@@ -378,7 +394,16 @@ fn value_goals(
     args: &Args,
     opts: RenderOpts,
 ) -> Vec<ValueGoal> {
-    let closed = !args.open;
+    let wind = |name: &Option<String>| -> Option<u8> {
+        let counts = hand(name.as_deref()?).ok()?;
+        (27..31).find(|&t| counts[t as usize] > 0)
+    };
+    let ctx = Context {
+        closed: !args.open,
+        seat: wind(&args.seat),
+        round: wind(&args.round),
+    };
+    let closed = ctx.closed;
     let dora_indicators: Vec<u8> = args
         .dora
         .as_deref()
@@ -406,6 +431,7 @@ fn value_goals(
         odds: best_completion(&plain, opts),
         yaku: None,
         live: opts.live,
+        committed: None,
         distance: plain_distance,
         han: base_han,
         points: if closed { points(base_han) } else { 0 },
@@ -413,27 +439,66 @@ fn value_goals(
         forced: false,
     }];
 
-    for yaku in Yaku::all() {
-        let tiles = yaku.restrict(tehai);
-        let distance = shape_distance(&tiles, mg, pg);
+    // Anything named on the command line joins the candidates
+    // even when the context says it scores nothing: being told
+    // it is worthless is more use than silence.
+    let mut candidates = Yaku::candidates(ctx);
+    for yaku in &forced {
+        if !candidates.contains(yaku) {
+            candidates.push(*yaku);
+        }
+    }
+    for yaku in candidates {
         let forced = forced.contains(&yaku);
+        // A yaku worth no han is one this seat and round do not
+        // score — a wind that is neither of ours. Asked for by
+        // name it is still shown, priced at nothing, rather than
+        // vanishing as though it had not been asked for.
+        if yaku.han(ctx) == 0 && !forced {
+            continue;
+        }
+        let Some(red) = yaku.reduce(tehai, &opts.live, mg, pg) else {
+            continue;
+        };
+        let distance = red.prepaid + shape_distance(&red.tiles, red.mg, red.pg);
         if !forced && distance > plain_distance.saturating_add(args.yaku_slack) {
             continue;
         }
-        let mut live = opts.live;
-        for (tile, copies) in live.iter_mut().enumerate() {
-            if !yaku.allows(tile as u8) {
-                *copies = 0;
-            }
-        }
-        let goal_opts = RenderOpts { live, ..opts };
-        let root = analyze_hand_with_live(&tiles, mg, pg, style, args.slack.min(1), &live);
-        // Dora among the tiles this goal can actually use.
-        let han = yaku.han(closed) + u8::from(closed) + count_dora(&tiles, &dora_indicators);
+        let goal_opts = RenderOpts {
+            live: red.live,
+            ..opts
+        };
+        let root = analyze_hand_with_live(
+            &red.tiles,
+            red.mg,
+            red.pg,
+            style,
+            args.slack.min(1),
+            &red.live,
+        );
+        // Dora among the tiles this goal can actually use, plus
+        // any sitting in the block it holds back.
+        let held = red.committed.map_or(0, |(tile, needed)| {
+            let mut counts = [0_u8; 34];
+            counts[tile as usize] = 3 - needed;
+            count_dora(&counts, &dora_indicators)
+        });
+        let han =
+            yaku.han(ctx) + u8::from(closed) + count_dora(&red.tiles, &dora_indicators) + held;
+        // The triplet held back still has to arrive, and it
+        // draws from the unrestricted wall, so its odds
+        // multiply the odds of the tree that answers for the
+        // rest of the hand.
+        let triplet_odds = red.committed.map_or(1., |(tile, needed)| {
+            let mut counts = [0_u8; 34];
+            counts[tile as usize] = 3 - needed;
+            PlanScorer::new(&opts.live, opts.unseen, opts.horizon).odds(&counts, (1, 0))
+        });
         goals.push(ValueGoal {
-            odds: best_completion(&root, goal_opts),
+            odds: best_completion(&root, goal_opts) * triplet_odds,
             yaku: Some(yaku),
-            live,
+            live: red.live,
+            committed: red.committed,
             distance,
             han,
             points: points(han),
@@ -472,9 +537,10 @@ fn render_value_table(out: &mut String, goals: &[ValueGoal], args: &Args, opts: 
         "goal", "away", "odds", "han", "points", "ev"
     );
     for goal in goals {
-        let note = match (goal.forced, goal.points) {
-            (_, 0) => "  no yaku: an open hand cannot win on dora alone",
-            (true, _) => "  (asked for)",
+        let note = match (goal.yaku, goal.points, goal.forced) {
+            (None, 0, _) => "  no yaku: an open hand cannot win on dora alone",
+            (Some(_), 0, _) => "  worth nothing here: not this seat's or round's wind",
+            (_, _, true) => "  (asked for)",
             _ => "",
         };
         let _ = writeln!(
@@ -573,11 +639,20 @@ fn main() {
                 out,
                 "{}",
                 opts.color.emphasis(format!(
-                    "Aiming at {}: {} tile(s) away, {} han, {} points{}",
+                    "Aiming at {}: {} tile(s) away, {} han, {} points{}{}",
                     yaku.name(),
                     goal.distance,
                     goal.han,
                     goal.points,
+                    // A yakuhai goal holds its triplet out of the
+                    // tree below, which then answers for one
+                    // mentsu fewer, so the header must say so.
+                    goal.committed
+                        .map_or_else(String::new, |(tile, needed)| format!(
+                            ", holding {} back ({needed} more) and asking the tree below for {}",
+                            format_tiles(&[tile; 3]),
+                            format_share((mg - 1, pg), 0),
+                        )),
                     if args.open {
                         ""
                     } else {
@@ -1369,6 +1444,42 @@ mod tests {
         let closed = value_table(&["23445m234p33667s", "--dora", "1m", "--yaku-slack", "0"]);
         let plain = closed.lines().find(|l| l.contains("plain")).unwrap();
         assert!(!plain.contains("no yaku"), "{closed}");
+    }
+
+    #[test]
+    fn a_dragon_pair_makes_yakuhai_the_better_goal() {
+        // The chun pair is one draw from a triplet, so the
+        // yakuhai goal costs nothing over the plain one and
+        // doubles the han.
+        let out = value_table(&["234m567p11s99sCC3z", "--yaku-slack", "0"]);
+        let rows: Vec<&str> = out.lines().skip(2).collect();
+        assert!(rows[0].contains("yakuhai(C)"), "{out}");
+        assert!(rows[1].contains("plain"), "{out}");
+    }
+
+    #[test]
+    fn a_wind_is_only_a_yaku_once_the_seat_is_known() {
+        let hand_str = "234m567p11s99sEE3z";
+        let blind = value_table(&[hand_str, "--yaku-slack", "0"]);
+        assert!(
+            !blind.contains("yakuhai(E)"),
+            "with no seat or round, East is nobody's yaku: {blind}"
+        );
+        let seated = value_table(&[hand_str, "--yaku-slack", "0", "--seat", "E"]);
+        assert!(seated.contains("yakuhai(E)"), "{seated}");
+        // Seat and round both East is a double East, two han.
+        let double = value_table(&[hand_str, "--yaku-slack", "0", "--seat", "E", "--round", "E"]);
+        let row = |out: &str| {
+            out.lines()
+                .find(|l| l.contains("yakuhai(E)"))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(
+            row(&double).split_whitespace().nth(3).unwrap()
+                > row(&seated).split_whitespace().nth(3).unwrap(),
+            "double East must score more han\n{double}"
+        );
     }
 
     #[test]
