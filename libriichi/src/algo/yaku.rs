@@ -429,11 +429,269 @@ impl Yaku {
         }
     }
 
+    /// Whether a triplet of `tile` is a block this yaku accepts
+    /// as one of its mentsu.
+    pub fn permits_kotsu(self, ctx: Context, tile: u8) -> bool {
+        self.legal_blocks(ctx).map_or_else(
+            || self.allows(tile),
+            |legal| legal.mentsu.contains(&BlockShape::Kotsu(tile)),
+        )
+    }
+
+    /// Whether `self` already implies `other`, so that counting
+    /// both would count one hand's han twice. A flush is the
+    /// case that matters: every chinitsu is a honitsu.
+    pub const fn supersedes(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Chinitsu(a), Self::Honitsu(b)) => a == b,
+            (Self::Junchan, Self::Chanta) => true,
+            _ => false,
+        }
+    }
+
     /// Whether the hand must stay closed to score this yaku at
     /// all. Only pinfu is: the flushes and chanta merely score
     /// better closed.
     pub const fn requires_closed(self) -> bool {
         matches!(self, Self::Pinfu)
+    }
+}
+
+/// One cell of a finished reading of a hand: the tiles it
+/// holds, the share of the goal it is committed to, and the
+/// draws it still owes toward that share.
+///
+/// A plan is a list of these covering the whole hand, which is
+/// what [`Pricer`] prices.
+#[derive(Debug, Clone, Copy)]
+pub struct Cell {
+    pub counts: [u8; 34],
+    pub share: (u8, u8),
+    pub dist: u8,
+    /// Set where the cell is already committed to a triplet of
+    /// this tile — the block a yakuhai goal holds out of its
+    /// tree. Such a cell is not open to interpretation, and
+    /// saying so is load-bearing: an empty cell owing three
+    /// draws otherwise reads as a triplet of *any* tile, which
+    /// hands a hand every yakuhai at once and hands pinfu a
+    /// run it will never get.
+    pub kotsu: Option<u8>,
+}
+
+/// Which yaku a finished reading of a hand reaches, and at what
+/// extra cost.
+///
+/// This is the other half of the module. [`Yaku::distance`]
+/// asks "what would it cost to aim the whole hand at this
+/// yaku"; the pricer asks the reverse — given a reading the
+/// analyzer has already chosen, which yaku come with it for
+/// free. That is the question a plan row needs answered, and it
+/// is the question that lets several yaku be counted at once
+/// instead of one per goal.
+///
+/// It works because every yaku here except yakuhai is a
+/// predicate on blocks, and a plan already partitions the hand
+/// into cells whose blocks never span two cells. So the cost of
+/// a yaku is the sum of what it costs each cell, and a yaku is
+/// free exactly when that sum is the plan's own distance.
+/// Yakuhai is the exception and is handled apart: it is not a
+/// constraint on every block but the demand for one, so it
+/// costs the cheapest cell that can carry it.
+pub struct Pricer {
+    ctx: Context,
+    live: [u8; 34],
+    candidates: Vec<Yaku>,
+    shapes: Vec<(Yaku, ConstrainedShape)>,
+    memo: HashMap<CellKey, u8>,
+}
+
+/// One cell's question to one yaku: the tiles it holds and the
+/// share it owes.
+type CellKey = (Yaku, [u8; 34], (u8, u8));
+
+/// The blocks one group accepts: mentsu, then pairs.
+type GroupBlocks = (Vec<BlockShape>, Vec<BlockShape>);
+
+/// Stands in for "this cell cannot serve this yaku at all".
+const UNREACHABLE: u8 = u8::MAX;
+
+impl Pricer {
+    /// Prices against every yaku worth han in this context.
+    ///
+    /// Note that [`Yaku::suppressed`] does not apply here.
+    /// Toitoi is held out of the *goal* list because the
+    /// analyzer misprices the cost of aiming at it, having no
+    /// model of calls. Crediting a reading that is already all
+    /// triplets involves no such estimate — the reading is in
+    /// front of us — so there is nothing to suppress.
+    pub fn new(ctx: Context, live: &[u8; 34]) -> Self {
+        let mut candidates: Vec<Yaku> = Yaku::all()
+            .chain(
+                [ctx.seat, ctx.round]
+                    .into_iter()
+                    .flatten()
+                    .map(Yaku::Yakuhai),
+            )
+            .filter(|y| y.han(ctx) > 0)
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        let shapes = candidates
+            .iter()
+            .filter_map(|&y| Some((y, ConstrainedShape::new(y, ctx, live)?)))
+            .collect();
+        Self {
+            ctx,
+            live: *live,
+            candidates,
+            shapes,
+            memo: HashMap::new(),
+        }
+    }
+
+    /// The yaku this reading reaches without paying a draw for
+    /// them, with the ones another already implies dropped; see
+    /// [`Yaku::supersedes`].
+    pub fn yaku_of(&mut self, cells: &[Cell]) -> Vec<Yaku> {
+        let dist: u32 = cells.iter().map(|c| u32::from(c.dist)).sum();
+        let mut free: Vec<Yaku> = self
+            .candidates
+            .clone()
+            .into_iter()
+            .filter(|&yaku| !matches!(yaku, Yaku::Yakuhai(_)))
+            .filter(|&yaku| self.cost(yaku, cells) == Some(dist))
+            .collect();
+        free.extend(self.free_yakuhai(cells, dist));
+        let implied: Vec<Yaku> = free
+            .iter()
+            .copied()
+            .filter(|&y| free.iter().any(|&other| other.supersedes(y)))
+            .collect();
+        free.retain(|y| !implied.contains(y));
+        free
+    }
+
+    /// The yakuhai this reading lands, which have to be chosen
+    /// together rather than one at a time.
+    ///
+    /// Each one needs a mentsu of its own, and a cell that owes
+    /// three draws can pay for one honor triplet, not three. So
+    /// the honors are matched to cells: an honor is free only
+    /// while a cell that can carry it is still unspoken for.
+    /// Asked separately, every dragon in turn would point at
+    /// the same three draws and every one of them would look
+    /// free.
+    fn free_yakuhai(&mut self, cells: &[Cell], dist: u32) -> Vec<Yaku> {
+        let honors: Vec<u8> = self
+            .candidates
+            .iter()
+            .filter_map(|y| match y {
+                Yaku::Yakuhai(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let mut taken = vec![false; cells.len()];
+        let mut res = Vec::new();
+        for honor in honors {
+            let Some(cell) = self.cheapest_carrier(honor, cells, dist, &taken) else {
+                continue;
+            };
+            taken[cell] = true;
+            res.push(Yaku::Yakuhai(honor));
+        }
+        res
+    }
+
+    /// The cheapest untaken cell that can supply a triplet of
+    /// `honor` without lengthening the reading, if any.
+    fn cheapest_carrier(
+        &mut self,
+        honor: u8,
+        cells: &[Cell],
+        dist: u32,
+        taken: &[bool],
+    ) -> Option<usize> {
+        let mut best: Option<(u32, usize)> = None;
+        for (i, cell) in cells.iter().enumerate() {
+            if taken[i] {
+                continue;
+            }
+            // A committed triplet is this yakuhai or it is not;
+            // there is no cheaper reading of it to find.
+            if let Some(tile) = cell.kotsu {
+                if tile == honor {
+                    return Some(i);
+                }
+                continue;
+            }
+            let held = cell.counts[honor as usize].min(3);
+            let needed = 3 - held;
+            if cell.share.0 == 0 || self.live[honor as usize] < needed {
+                continue;
+            }
+            let mut rest = cell.counts;
+            rest[honor as usize] = 0;
+            let own = u32::from(needed)
+                + u32::from(super::structure::shape_distance(
+                    &rest,
+                    cell.share.0 - 1,
+                    cell.share.1,
+                ));
+            let total = own + dist - u32::from(cell.dist);
+            if total == dist && best.is_none_or(|(b, _)| own < b) {
+                best = Some((own, i));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// The draws this reading would owe if it also had to score
+    /// `yaku`, or `None` if it cannot.
+    fn cost(&mut self, yaku: Yaku, cells: &[Cell]) -> Option<u32> {
+        let mut total = 0_u32;
+        for cell in cells {
+            let cost = self.cell_cost(yaku, cell);
+            if cost == UNREACHABLE {
+                return None;
+            }
+            total += u32::from(cost);
+        }
+        Some(total)
+    }
+
+    /// Draws `cell` owes toward its share under `yaku`, or
+    /// [`UNREACHABLE`]. A cut cell is discarded before the hand
+    /// is scored, so its tiles constrain nothing.
+    fn cell_cost(&mut self, yaku: Yaku, cell: &Cell) -> u8 {
+        if cell.share == (0, 0) {
+            return 0;
+        }
+        // A committed triplet costs what it costs; all the yaku
+        // gets a say in is whether it will accept the block.
+        if let Some(tile) = cell.kotsu {
+            return if yaku.permits_kotsu(self.ctx, tile) {
+                cell.dist
+            } else {
+                UNREACHABLE
+            };
+        }
+        let key = (yaku, cell.counts, cell.share);
+        if let Some(&hit) = self.memo.get(&key) {
+            return hit;
+        }
+        let (mg, pg) = cell.share;
+        let res = match self.shapes.iter_mut().find(|(y, _)| *y == yaku) {
+            Some((_, shape)) => shape
+                .constrained_distance(&cell.counts, mg, pg)
+                .unwrap_or(UNREACHABLE),
+            None => super::structure::shape_distance(&yaku.restrict(&cell.counts), mg, pg),
+        };
+        self.memo.insert(key, res);
+        res
+    }
+
+    pub const fn context(&self) -> Context {
+        self.ctx
     }
 }
 
@@ -498,7 +756,7 @@ struct LegalBlocks {
 pub struct ConstrainedShape {
     /// Legal mentsu and pairs of each group, in group order:
     /// the three suits, then the honors.
-    groups: [(Vec<BlockShape>, Vec<BlockShape>); 4],
+    groups: [GroupBlocks; 4],
     live: [u8; 34],
     /// `k` mentsu and `p` pairs from a group holding these
     /// copies, as `[k][p]`, with [`NO_COST`] for impossible.
@@ -529,6 +787,25 @@ impl ConstrainedShape {
             live: *live,
             cache: HashMap::new(),
         })
+    }
+
+    /// The goal of one triplet of a single tile, and nothing
+    /// else.
+    ///
+    /// This is what a yakuhai block held out of a tree is
+    /// waiting for, and it has to be asked as its own goal:
+    /// scoring those draws as "some mentsu" lets any tile in
+    /// the wall count toward them, which prices three specific
+    /// honors as though they were three free draws.
+    pub fn kotsu(tile: u8, live: &[u8; 34]) -> Self {
+        let mut groups: [GroupBlocks; 4] = Default::default();
+        let group = if tile < 27 { tile / 9 } else { 3 };
+        groups[group as usize].0.push(BlockShape::Kotsu(tile));
+        Self {
+            groups,
+            live: *live,
+            cache: HashMap::new(),
+        }
     }
 
     /// Minimum draws to reach `mg` mentsu and `pg` pairs using
@@ -1000,6 +1277,154 @@ mod tests {
         assert!(!Yaku::candidates(CLOSED).contains(&Yaku::Toitoi));
         assert!(Yaku::candidates(CLOSED).contains(&Yaku::Pinfu));
         assert_eq!(Yaku::parse("toitoi"), Some(vec![Yaku::Toitoi]));
+    }
+
+    /// A reading of a hand, as (tiles, mentsu share, pair
+    /// share) per cell. Distances come from the cells
+    /// themselves, so a test only has to name the split.
+    fn reading(cells: &[(&str, u8, u8)]) -> Vec<Cell> {
+        cells
+            .iter()
+            .map(|&(tiles, mg, pg)| {
+                let counts = hand(tiles).unwrap();
+                Cell {
+                    counts,
+                    share: (mg, pg),
+                    dist: super::super::structure::shape_distance(&counts, mg, pg),
+                    kotsu: None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reading_is_priced_for_every_yaku_it_lands_at_once() {
+        // 234m 567m 234p 456p 55s: all simples, all runs, a pair
+        // that scores nothing. Tanyao and pinfu both, which is
+        // the whole point — a goal-at-a-time table can only ever
+        // report one of them.
+        let cells = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("456p", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let mut got = pricer.yaku_of(&cells);
+        got.sort_unstable();
+        assert_eq!(got, vec![Yaku::Tanyao, Yaku::Pinfu]);
+    }
+
+    #[test]
+    fn a_kotsu_costs_the_reading_its_pinfu_but_not_its_tanyao() {
+        let cells = reading(&[
+            ("222m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("456p", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        assert_eq!(pricer.yaku_of(&cells), vec![Yaku::Tanyao]);
+    }
+
+    #[test]
+    fn a_cut_cell_constrains_nothing() {
+        // The 1m is being discarded, so it does not cost the
+        // reading its tanyao.
+        let cells = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("456p", 1, 0),
+            ("55s", 0, 1),
+            ("1m", 0, 0),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        assert!(pricer.yaku_of(&cells).contains(&Yaku::Tanyao));
+    }
+
+    #[test]
+    fn yakuhai_is_priced_against_the_cell_that_can_carry_it() {
+        // The chun pair is one draw from the triplet, and that
+        // draw is the reading's own distance, so the yakuhai is
+        // free. The souzu pair carries the hand's pair.
+        let cells = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("CC", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        assert!(pricer.yaku_of(&cells).contains(&Yaku::Yakuhai(33)));
+        // Read the other way — the chun as the pair — the hand
+        // owes a whole triplet elsewhere, so it is not free.
+        let paired = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("55s", 1, 0),
+            ("CC", 0, 1),
+        ]);
+        assert!(!pricer.yaku_of(&paired).contains(&Yaku::Yakuhai(33)));
+    }
+
+    #[test]
+    fn three_dragons_cannot_share_one_cell() {
+        // The honor cell owes three draws and can pay for one
+        // dragon triplet. Asked one at a time, every dragon
+        // points at the same three draws and every one of them
+        // looks free.
+        let cells = reading(&[
+            ("123p", 1, 0),
+            ("456p", 1, 0),
+            ("789p", 1, 0),
+            ("11z", 1, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let dragons = pricer
+            .yaku_of(&cells)
+            .into_iter()
+            .filter(|y| matches!(y, Yaku::Yakuhai(_)))
+            .count();
+        assert_eq!(dragons, 1, "one spare mentsu, one yakuhai");
+    }
+
+    #[test]
+    fn a_flush_is_not_counted_twice() {
+        let cells = reading(&[
+            ("123p", 1, 0),
+            ("456p", 1, 0),
+            ("789p", 1, 0),
+            ("111p", 1, 0),
+            ("99p", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(got.contains(&Yaku::Chinitsu(1)), "{got:?}");
+        assert!(
+            !got.contains(&Yaku::Honitsu(1)),
+            "chinitsu implies it: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_reading_still_short_of_a_yaku_does_not_claim_it() {
+        // One draw from four mentsu and a pair, but the draw it
+        // wants is a 9s: the reading is not tanyao and cannot be
+        // made one for free.
+        let cells = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("99s", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(!got.contains(&Yaku::Tanyao), "{got:?}");
     }
 
     #[test]
