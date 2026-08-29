@@ -507,7 +507,7 @@ fn node_tiles(node: &Node) -> Vec<u8> {
 /// plans, which tells the caller this view cannot serve that
 /// goal. Within a goal, plans are ordered by [`plan_cmp`].
 pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8; 34]) -> Vec<Plan> {
-    enumerate_plans_multi(&[nodes], goals, live, 0)
+    enumerate_plans_multi(&[nodes], goals, live, 0, DEFAULT_PLAN_HORIZON)
         .pop()
         .unwrap_or_default()
 }
@@ -555,12 +555,16 @@ fn plan_candidates(
 /// tiles no kept plan already covers, so each surviving slack
 /// plan earns at least one new tile. Within a view exact plans
 /// come first, then its surviving slack plans (widest
-/// promotions first); within each tier [`plan_cmp`] orders.
+/// promotions first); within each tier [`plan_cmp`] orders,
+/// scoring plans over a lookahead of `horizon` draws — the
+/// draws the player has left, which is what decides whether a
+/// slow shape has time to pay off (see [`plan_score`]).
 pub fn enumerate_plans_multi(
     lists: &[&[Node]],
     goals: &[(u8, u8)],
     live: &[u8; 34],
     slack: u8,
+    horizon: u8,
 ) -> Vec<Vec<Plan>> {
     let Some(first) = lists.first() else {
         return Vec::new();
@@ -608,7 +612,7 @@ pub fn enumerate_plans_multi(
                 .split_off(start)
                 .into_iter()
                 .map(|p| {
-                    let score = plan_score(&p, &child_counts, live, n_unseen, &mut cache);
+                    let score = plan_score(&p, &child_counts, live, n_unseen, horizon, &mut cache);
                     (score, p)
                 })
                 .collect();
@@ -671,6 +675,7 @@ pub fn enumerate_plans_multi(
                 &per_list_counts[li],
                 live,
                 n_unseen,
+                horizon,
                 cache,
             )
         };
@@ -721,10 +726,11 @@ pub fn enumerate_plans_multi(
     per_list
 }
 
-/// Draws of lookahead used when scoring a plan. Mid-hand: far
-/// enough out that a two-step shape has time to pay off, close
-/// enough that every plan has not simply converged to 1.
-const PLAN_HORIZON: u8 = 12;
+/// Draws of lookahead used when scoring a plan if no horizon is
+/// given: turn 6 of 18, far enough out that a two-step shape
+/// has time to pay off, close enough that plans have not all
+/// converged to 1.
+pub const DEFAULT_PLAN_HORIZON: u8 = 12;
 
 /// Memo of completion probabilities, keyed by a cell's tiles
 /// and the share it is committed to. Cells recur constantly
@@ -790,13 +796,14 @@ fn completion_prob(
     res
 }
 
-/// [`completion_prob`] for one cell over the full horizon,
+/// [`completion_prob`] for one cell over `horizon` draws,
 /// memoized across the plans that share the cell.
 fn cell_completion(
     counts: &[u8; 34],
     share: (u8, u8),
     live: &[u8; 34],
     n_unseen: f64,
+    horizon: u8,
     cache: &mut CellCache,
 ) -> f64 {
     if let Some(&hit) = cache.get(&(*counts, share)) {
@@ -808,7 +815,7 @@ fn cell_completion(
         &mut live_buf,
         share,
         n_unseen,
-        PLAN_HORIZON,
+        horizon,
         &mut HashMap::new(),
     );
     cache.insert((*counts, share), res);
@@ -829,12 +836,13 @@ fn plan_score(
     child_counts: &[[u8; 34]],
     live: &[u8; 34],
     n_unseen: f64,
+    horizon: u8,
     cache: &mut CellCache,
 ) -> f64 {
     plan.shares
         .iter()
         .zip(child_counts)
-        .map(|(&share, counts)| cell_completion(counts, share, live, n_unseen, cache))
+        .map(|(&share, counts)| cell_completion(counts, share, live, n_unseen, horizon, cache))
         .product()
 }
 
@@ -1982,7 +1990,16 @@ mod tests {
         let mut cache = CellCache::new();
         let scores: Vec<f64> = plans
             .iter()
-            .map(|p| plan_score(p, &child_counts, &live, n_unseen, &mut cache))
+            .map(|p| {
+                plan_score(
+                    p,
+                    &child_counts,
+                    &live,
+                    n_unseen,
+                    DEFAULT_PLAN_HORIZON,
+                    &mut cache,
+                )
+            })
             .collect();
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
     }
@@ -2271,7 +2288,7 @@ mod tests {
         let root = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1);
         let live = live_counts(&tiles);
         let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
-        let per_view = enumerate_plans_multi(&lists, &root.goals, &live, 1);
+        let per_view = enumerate_plans_multi(&lists, &root.goals, &live, 1, DEFAULT_PLAN_HORIZON);
 
         let imp: BTreeSet<u8> = root.stats.improvements.iter().copied().collect();
         let exact_acc: BTreeSet<u8> = per_view

@@ -124,6 +124,15 @@ struct Args {
     #[arg(long, value_enum, default_value = "plan")]
     mode: Mode,
 
+    /// Current turn, 1-18. Plans are ordered by how likely they
+    /// are to complete in the draws you have left (18 - turn),
+    /// so the turn decides whether a slow but wide shape has
+    /// time to pay off: early, a lone tile two draws from a
+    /// mentsu can outrank a narrow taatsu one draw away; late,
+    /// it cannot
+    #[arg(long, default_value_t = 6)]
+    turn: u8,
+
     /// Slack budget for upside: interpretations and plans up to
     /// this many tiles over the optimal distance surface as
     /// upgrade goal shares («…») and Plan+ rows explaining
@@ -214,6 +223,9 @@ fn main() {
         ViewStyle::Refined
     };
     let slack = args.slack.min(1);
+    // A hand runs 18 turns; the player has that many draws left
+    // minus the ones already taken, and at least one.
+    let horizon = 18_u8.saturating_sub(args.turn).clamp(1, 17);
     let root = analyze_hand_slack(&tehai, mg, pg, style, slack);
 
     let mut live = [0_u8; 34];
@@ -227,6 +239,7 @@ fn main() {
         live,
         slack,
         budget: slack,
+        horizon,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -261,6 +274,9 @@ struct RenderOpts {
     /// `slack` and drops to 0 below a slack plan, so upside
     /// never compounds.
     budget: u8,
+    /// Draws left in the hand, used to order plans by how
+    /// likely they are to complete in the time available.
+    horizon: u8,
 }
 
 /// The views worth showing: by default, views serving only the
@@ -418,15 +434,16 @@ fn render_group_plans(
     opts: RenderOpts,
 ) {
     let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(&lists, goals, &opts.live, opts.budget)
-        .into_iter()
-        .map(|plans| {
-            plans
-                .into_iter()
-                .filter(|p| p.goal != (0, 0))
-                .collect::<Vec<Plan>>()
-        })
-        .collect();
+    let per_view: Vec<Vec<Plan>> =
+        enumerate_plans_multi(&lists, goals, &opts.live, opts.budget, opts.horizon)
+            .into_iter()
+            .map(|plans| {
+                plans
+                    .into_iter()
+                    .filter(|p| p.goal != (0, 0))
+                    .collect::<Vec<Plan>>()
+            })
+            .collect();
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
             render_nodes(out, &v.nodes, indent_level, opts);
@@ -569,7 +586,7 @@ fn sole_committed_plan(
 ) -> Option<(&[Node], Plan)> {
     let views = visible_views(tg, opts.all_views, Some(share), opts.slack > 0);
     let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view = enumerate_plans_multi(&lists, &[share], &opts.live, opts.budget);
+    let per_view = enumerate_plans_multi(&lists, &[share], &opts.live, opts.budget, opts.horizon);
     let mut found: Option<(&[Node], Plan)> = None;
     for (view, plans) in views.iter().zip(per_view) {
         for plan in plans {
@@ -885,6 +902,7 @@ fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riichi::algo::structure::DEFAULT_PLAN_HORIZON;
 
     fn render_slack(
         hand_str: &str,
@@ -908,6 +926,7 @@ mod tests {
             live,
             slack,
             budget: slack,
+            horizon: DEFAULT_PLAN_HORIZON,
         };
         render_group(&mut out, &root, 0, opts, None);
         out
