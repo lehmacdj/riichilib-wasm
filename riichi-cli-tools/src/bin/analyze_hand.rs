@@ -6,6 +6,7 @@ use riichi::algo::structure::{
 };
 use riichi::algo::yaku::{Context, Yaku, count_dora, points};
 use riichi::hand::hand;
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 
@@ -86,12 +87,18 @@ LEGEND:
                  times points. Goals beating the plain goal get
                  their own tree below. Value is blind to what it
                  has not been told: no --dora means no dora, and
-                 chanta, junchan, toitoi, ittsu and the sanshoku
-                 family are not modelled at all, so every figure
+                 toitoi, pinfu, ittsu and the sanshoku family
+                 are not modelled at all, so every figure
                  is a floor. --no-value ranks on speed alone.
                  A yakuhai goal holds its triplet out of the tree
                  and asks the rest of the hand for one mentsu
-                 fewer, so its 'away' counts both parts
+                 fewer, so its 'away' counts both parts. Chanta
+                 and junchan constrain which blocks may be built
+                 rather than which tiles may be held: their
+                 distance is exact, but the ordinary
+                 decomposition would plan blocks they forbid, so
+                 they are priced without odds and left unranked
+                 rather than estimated
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
@@ -319,7 +326,12 @@ fn default_goal(count: u8) -> (u8, u8) {
 /// number falls out of the ordinary analysis of it.
 struct ValueGoal {
     yaku: Option<Yaku>,
-    root: TileGroup,
+    /// The tree that plans this goal, when one can be built.
+    /// Absent for the yaku whose constraint is on block shape:
+    /// their distance is exact, but the ordinary decomposition
+    /// would plan blocks they forbid, so there is nothing
+    /// honest to show below the table.
+    root: Option<TileGroup>,
     /// Copies of each tile still out *and usable by this goal*.
     /// A yaku restricts the draws that help as much as the tiles
     /// already held, so its unusable tiles are dead: zero here.
@@ -330,8 +342,9 @@ struct ValueGoal {
     distance: u8,
     han: u8,
     points: i32,
-    /// Completion odds of this goal's best exact plan.
-    odds: f64,
+    /// Completion odds of this goal's best exact plan, when
+    /// there are plans to score.
+    odds: Option<f64>,
     /// Named on the command line, so shown whatever it costs.
     forced: bool,
 }
@@ -341,8 +354,8 @@ impl ValueGoal {
         self.yaku.map_or_else(|| "plain".to_owned(), Yaku::name)
     }
 
-    fn ev(&self) -> f64 {
-        self.odds * f64::from(self.points)
+    fn ev(&self) -> Option<f64> {
+        Some(self.odds? * f64::from(self.points))
     }
 }
 
@@ -428,14 +441,14 @@ fn value_goals(
     // not rescue it — they are not a yaku.
     let base_han = u8::from(closed) + count_dora(tehai, &dora_indicators);
     let mut goals = vec![ValueGoal {
-        odds: best_completion(&plain, opts),
+        odds: Some(best_completion(&plain, opts)),
         yaku: None,
         live: opts.live,
         committed: None,
         distance: plain_distance,
         han: base_han,
         points: if closed { points(base_han) } else { 0 },
-        root: plain,
+        root: Some(plain),
         forced: false,
     }];
 
@@ -457,13 +470,32 @@ fn value_goals(
         if yaku.han(ctx) == 0 && !forced {
             continue;
         }
-        let Some(red) = yaku.reduce(tehai, &opts.live, mg, pg) else {
+        let Some(distance) = yaku.distance(tehai, &opts.live, mg, pg) else {
             continue;
         };
-        let distance = red.prepaid + shape_distance(&red.tiles, red.mg, red.pg);
         if !forced && distance > plain_distance.saturating_add(args.yaku_slack) {
             continue;
         }
+        // A shape-constrained yaku has an exact distance but no
+        // tree: it is priced, listed and left unranked.
+        let Some(red) = yaku.reduce(tehai, &opts.live, mg, pg) else {
+            let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, &dora_indicators);
+            goals.push(ValueGoal {
+                yaku: Some(yaku),
+                root: None,
+                live: opts.live,
+                committed: None,
+                // A goal already reached needs no draws, which
+                // is the one completion figure we can state
+                // without planning it.
+                odds: (distance == 0).then_some(1.),
+                distance,
+                han,
+                points: points(han),
+                forced,
+            });
+            continue;
+        };
         let goal_opts = RenderOpts {
             live: red.live,
             ..opts
@@ -495,18 +527,23 @@ fn value_goals(
             PlanScorer::new(&opts.live, opts.unseen, opts.horizon).odds(&counts, (1, 0))
         });
         goals.push(ValueGoal {
-            odds: best_completion(&root, goal_opts) * triplet_odds,
+            odds: Some(best_completion(&root, goal_opts) * triplet_odds),
             yaku: Some(yaku),
             live: red.live,
             committed: red.committed,
             distance,
             han,
             points: points(han),
-            root,
+            root: Some(root),
             forced,
         });
     }
-    goals.sort_by(|a, b| b.ev().total_cmp(&a.ev()));
+    goals.sort_by(|a, b| match (a.ev(), b.ev()) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.distance.cmp(&b.distance),
+    });
     goals
 }
 
@@ -537,21 +574,28 @@ fn render_value_table(out: &mut String, goals: &[ValueGoal], args: &Args, opts: 
         "goal", "away", "odds", "han", "points", "ev"
     );
     for goal in goals {
-        let note = match (goal.yaku, goal.points, goal.forced) {
-            (None, 0, _) => "  no yaku: an open hand cannot win on dora alone",
-            (Some(_), 0, _) => "  worth nothing here: not this seat's or round's wind",
-            (_, _, true) => "  (asked for)",
+        let note = match (goal.yaku, goal.points, goal.odds, goal.forced) {
+            (None, 0, _, _) => "  no yaku: an open hand cannot win on dora alone",
+            (Some(_), 0, _, _) => "  worth nothing here: not this seat's or round's wind",
+            (_, _, None, _) => "  exact distance; no plan analysis for this yaku yet",
+            (_, _, _, true) => "  (asked for)",
             _ => "",
+        };
+        // A goal with no tree has no odds and so no expected
+        // value; it still knows its distance and its price.
+        let (odds, ev) = match (goal.odds, goal.ev()) {
+            (Some(odds), Some(ev)) => (format!("{:.1}%", odds * 100.), format!("{ev:.0}")),
+            _ => ("-".to_owned(), "-".to_owned()),
         };
         let _ = writeln!(
             out,
-            "  {:<14}{:>5}{:>7.1}%{:>6}{:>8}{:>9.0}{}",
+            "  {:<14}{:>5}{:>8}{:>6}{:>8}{:>9}{}",
             goal.name(),
             goal.distance,
-            goal.odds * 100.,
+            odds,
             goal.han,
             goal.points,
-            goal.ev(),
+            ev,
             style.neutral(note),
         );
     }
@@ -627,10 +671,14 @@ fn main() {
     let plain_ev = goals
         .iter()
         .find(|g| g.yaku.is_none())
-        .map_or(0., ValueGoal::ev);
+        .and_then(ValueGoal::ev)
+        .unwrap_or(0.);
     for goal in &goals {
-        let shown = goal.yaku.is_none() || goal.forced || goal.ev() > plain_ev;
-        if !shown {
+        let Some(root) = goal.root.as_ref() else {
+            continue;
+        };
+        let beats_plain = goal.ev().is_some_and(|ev| ev > plain_ev);
+        if !(goal.yaku.is_none() || goal.forced || beats_plain) {
             continue;
         }
         let _ = writeln!(out);
@@ -665,7 +713,7 @@ fn main() {
             live: goal.live,
             ..opts
         };
-        render_group(&mut out, &goal.root, 0, goal_opts, None);
+        render_group(&mut out, root, 0, goal_opts, None);
     }
     print!("{out}");
 }
@@ -1480,6 +1528,22 @@ mod tests {
                 > row(&seated).split_whitespace().nth(3).unwrap(),
             "double East must score more han\n{double}"
         );
+    }
+
+    #[test]
+    fn chanta_is_priced_but_left_unranked() {
+        // 123m 789p 111s EEE 99s: every block touches an end,
+        // so chanta is already there and outscores the plain
+        // reading of the same tiles.
+        let out = value_table(&["123m789p111s99sEE1z", "--yaku-slack", "0"]);
+        let chanta = out.lines().find(|l| l.contains("chanta")).unwrap();
+        assert!(chanta.contains("3900"), "{out}");
+        // Junchan is three away and has no plan analysis, so it
+        // is priced without odds rather than guessed at.
+        let far = value_table(&["123m789p111s99sEE1z", "--yaku", "junchan"]);
+        let junchan = far.lines().find(|l| l.contains("junchan")).unwrap();
+        assert!(junchan.contains("7700"), "{far}");
+        assert!(junchan.contains("no plan analysis"), "{far}");
     }
 
     #[test]

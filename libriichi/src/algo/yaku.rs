@@ -52,6 +52,10 @@ pub enum Yaku {
     Chinitsu(u8),
     /// A triplet of a dragon, or of the seat or round wind.
     Yakuhai(u8),
+    /// Every block contains a terminal or an honor.
+    Chanta,
+    /// Every block contains a terminal, and no honors appear.
+    Junchan,
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -108,6 +112,7 @@ impl Yaku {
             .chain((0..3).map(Self::Honitsu))
             .chain((0..3).map(Self::Chinitsu))
             .chain(DRAGONS.map(Self::Yakuhai))
+            .chain([Self::Chanta, Self::Junchan])
     }
 
     /// Every yaku worth considering given what is known. The
@@ -130,6 +135,8 @@ impl Yaku {
             Self::Honitsu(s) => format!("honitsu({})", SUITS[s as usize]),
             Self::Chinitsu(s) => format!("chinitsu({})", SUITS[s as usize]),
             Self::Yakuhai(t) => format!("yakuhai({})", HONORS[(t - 27) as usize]),
+            Self::Chanta => "chanta".to_owned(),
+            Self::Junchan => "junchan".to_owned(),
         }
     }
 
@@ -137,8 +144,11 @@ impl Yaku {
     /// accepts a bare `honitsu`/`chinitsu` as every suit.
     pub fn parse(name: &str) -> Option<Vec<Self>> {
         let name = name.trim().to_lowercase();
-        if name == "tanyao" {
-            return Some(vec![Self::Tanyao]);
+        match name.as_str() {
+            "tanyao" => return Some(vec![Self::Tanyao]),
+            "chanta" => return Some(vec![Self::Chanta]),
+            "junchan" => return Some(vec![Self::Junchan]),
+            _ => {}
         }
         let (kind, suit) = match name.split_once('(') {
             Some((kind, rest)) => (kind, Some(rest.trim_end_matches(')'))),
@@ -173,7 +183,54 @@ impl Yaku {
             Self::Tanyao => tile < 27 && (1..=7).contains(&num),
             Self::Honitsu(s) => tile >= 27 || suit == s,
             Self::Chinitsu(s) => tile < 27 && suit == s,
-            Self::Yakuhai(_) => true,
+            // Yakuhai and chanta constrain which *blocks* may
+            // be built, not which tiles may be held, so neither
+            // forbids a tile outright; see
+            // [`Yaku::legal_blocks`]. Junchan at least bars the
+            // honors.
+            Self::Yakuhai(_) | Self::Chanta => true,
+            Self::Junchan => tile < 27,
+        }
+    }
+
+    /// The blocks this yaku permits, for the yaku whose
+    /// constraint is on block shape. `None` for the rest, whose
+    /// blocks are unrestricted once their tiles are.
+    fn legal_blocks(self) -> Option<LegalBlocks> {
+        let (Self::Chanta | Self::Junchan) = self else {
+            return None;
+        };
+        let honors = self == Self::Chanta;
+        let mut mentsu = Vec::new();
+        let mut pairs = Vec::new();
+        for suit in 0..3_u8 {
+            let (first, last) = (suit * 9, suit * 9 + 8);
+            // Only the runs that reach an end of the suit.
+            mentsu.push(BlockShape::Shuntsu(first));
+            mentsu.push(BlockShape::Shuntsu(last - 2));
+            for &terminal in &[first, last] {
+                mentsu.push(BlockShape::Kotsu(terminal));
+                pairs.push(BlockShape::Pair(terminal));
+            }
+        }
+        if honors {
+            for honor in 27..34_u8 {
+                mentsu.push(BlockShape::Kotsu(honor));
+                pairs.push(BlockShape::Pair(honor));
+            }
+        }
+        Some(LegalBlocks { mentsu, pairs })
+    }
+
+    /// Minimum draws to reach `(mg, pg)` under this yaku, or
+    /// `None` if it cannot be reached at all.
+    pub fn distance(self, counts: &[u8; 34], live: &[u8; 34], mg: u8, pg: u8) -> Option<u8> {
+        match self.legal_blocks() {
+            Some(legal) => constrained_distance(counts, live, &legal, mg, pg),
+            None => {
+                let red = self.reduce(counts, live, mg, pg)?;
+                Some(red.prepaid + super::structure::shape_distance(&red.tiles, red.mg, red.pg))
+            }
         }
     }
 
@@ -186,6 +243,14 @@ impl Yaku {
     /// exact: the triplet costs what it costs, and the tiles it
     /// uses cannot serve the remainder.
     pub fn reduce(self, counts: &[u8; 34], live: &[u8; 34], mg: u8, pg: u8) -> Option<Reduction> {
+        // A yaku that constrains block shape has no reduction:
+        // the ordinary analysis of any tile set would plan
+        // blocks it forbids. Its distance is still exact — see
+        // [`Yaku::distance`] — there is simply no smaller
+        // problem to hand to the planner.
+        if self.legal_blocks().is_some() {
+            return None;
+        }
         let mut restricted_live = *live;
         for (tile, copies) in restricted_live.iter_mut().enumerate() {
             if !self.allows(tile as u8) {
@@ -244,13 +309,14 @@ impl Yaku {
     pub fn han(self, ctx: Context) -> u8 {
         match self {
             Self::Tanyao => 1,
-            Self::Honitsu(_) => 2 + u8::from(ctx.closed),
+            Self::Honitsu(_) | Self::Junchan => 2 + u8::from(ctx.closed),
             Self::Chinitsu(_) => 5 + u8::from(ctx.closed),
             Self::Yakuhai(t) => {
                 u8::from(ctx.seat == Some(t))
                     + u8::from(ctx.round == Some(t))
                     + u8::from(DRAGONS.contains(&t))
             }
+            Self::Chanta => 1 + u8::from(ctx.closed),
         }
     }
 
@@ -261,6 +327,205 @@ impl Yaku {
     pub const fn requires_closed(self) -> bool {
         false
     }
+}
+
+/// A finished block, as a demand for tiles.
+///
+/// The yaku in this module that constrain *shape* rather than
+/// tiles — chanta and junchan — are exactly the yaku whose legal
+/// blocks form a small fixed set, which is what makes an exact
+/// distance cheap to compute. A block is a demand for one or
+/// three copies of tiles, so the cost of a set of blocks is the
+/// demand it makes beyond what the hand already holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockShape {
+    /// A run starting at this tile.
+    Shuntsu(u8),
+    /// Three of this tile.
+    Kotsu(u8),
+    /// Two of this tile.
+    Pair(u8),
+}
+
+impl BlockShape {
+    /// Copies of each tile the block needs, as (tile, copies).
+    fn demand(self) -> Vec<(u8, u8)> {
+        match self {
+            Self::Shuntsu(t) => vec![(t, 1), (t + 1, 1), (t + 2, 1)],
+            Self::Kotsu(t) => vec![(t, 3)],
+            Self::Pair(t) => vec![(t, 2)],
+        }
+    }
+}
+
+/// Blocks a shape-constrained yaku accepts, split into the ones
+/// that count as a mentsu and the ones that can be the pair.
+struct LegalBlocks {
+    mentsu: Vec<BlockShape>,
+    pairs: Vec<BlockShape>,
+}
+
+/// Minimum draws to reach `mg` mentsu and `pg` pairs using only
+/// blocks in `legal`, or `None` when the tiles left in the wall
+/// cannot supply any legal arrangement.
+///
+/// Exact, and it has to be: the tempting shortcut of masking the
+/// hand to the tiles a yaku's blocks happen to use permits
+/// arrangements the yaku forbids — a chanta mask keeps 2m and 3m
+/// for the sake of 123m, and would then happily count 22m as the
+/// pair — which understates the distance without ever saying so.
+///
+/// The search factors by suit. Each suit is asked, on its own,
+/// what it costs to supply `k` mentsu and `p` pairs from its
+/// legal blocks; the suits are then combined against the goal.
+/// Blocks never span suits, so the factoring is exact, and each
+/// suit's question is small enough to enumerate.
+fn constrained_distance(
+    counts: &[u8; 34],
+    live: &[u8; 34],
+    legal: &LegalBlocks,
+    mg: u8,
+    pg: u8,
+) -> Option<u8> {
+    const NONE: u8 = u8::MAX;
+    // group_cost[g][k][p]: cost of k mentsu and p pairs from
+    // group g, where the groups are the three suits and the
+    // honors.
+    let mut group_cost = [[[NONE; 2]; 5]; 4];
+    for (group, slot) in group_cost.iter_mut().enumerate() {
+        let (lo, hi) = if group < 3 {
+            (group as u8 * 9, group as u8 * 9 + 9)
+        } else {
+            (27, 34)
+        };
+        let mentsu: Vec<BlockShape> = legal
+            .mentsu
+            .iter()
+            .copied()
+            .filter(|b| (lo..hi).contains(&block_tile(*b)))
+            .collect();
+        let pairs: Vec<BlockShape> = legal
+            .pairs
+            .iter()
+            .copied()
+            .filter(|b| (lo..hi).contains(&block_tile(*b)))
+            .collect();
+        for (k, row) in slot.iter_mut().enumerate() {
+            for (p, cell) in row.iter_mut().enumerate() {
+                *cell =
+                    group_min_cost(counts, live, &mentsu, &pairs, k as u8, p as u8).unwrap_or(NONE);
+            }
+        }
+    }
+
+    // Spread the goal across the four groups.
+    let mut best = NONE;
+    let mut spread = |cost: u8| best = best.min(cost);
+    for m0 in 0..=mg {
+        for m1 in 0..=(mg - m0) {
+            for m2 in 0..=(mg - m0 - m1) {
+                let m3 = mg - m0 - m1 - m2;
+                for pair_group in 0..4 {
+                    let pairs = [0, 1, 2, 3].map(|g| u8::from(pg > 0 && g == pair_group));
+                    if pg == 0 && pair_group > 0 {
+                        continue;
+                    }
+                    let costs = [
+                        group_cost[0][m0 as usize][pairs[0] as usize],
+                        group_cost[1][m1 as usize][pairs[1] as usize],
+                        group_cost[2][m2 as usize][pairs[2] as usize],
+                        group_cost[3][m3 as usize][pairs[3] as usize],
+                    ];
+                    if costs.contains(&NONE) {
+                        continue;
+                    }
+                    spread(costs.iter().sum());
+                }
+            }
+        }
+    }
+    (best != NONE).then_some(best)
+}
+
+const fn block_tile(block: BlockShape) -> u8 {
+    match block {
+        BlockShape::Shuntsu(t) | BlockShape::Kotsu(t) | BlockShape::Pair(t) => t,
+    }
+}
+
+/// Cheapest way for one suit (or the honors) to supply `k`
+/// mentsu and `p` pairs from `mentsu`/`pairs`, by enumerating
+/// multisets of blocks. `None` when no arrangement fits in the
+/// tiles that exist.
+fn group_min_cost(
+    counts: &[u8; 34],
+    live: &[u8; 34],
+    mentsu: &[BlockShape],
+    pairs: &[BlockShape],
+    k: u8,
+    p: u8,
+) -> Option<u8> {
+    fn walk(
+        counts: &[u8; 34],
+        live: &[u8; 34],
+        blocks: &[BlockShape],
+        from: usize,
+        left: u8,
+        demand: &mut [u8; 34],
+        best: &mut Option<u8>,
+    ) {
+        if left == 0 {
+            let mut cost = 0_u32;
+            for (tile, &want) in demand.iter().enumerate() {
+                let held = counts[tile];
+                if want > held + live[tile] {
+                    return;
+                }
+                cost += u32::from(want.saturating_sub(held));
+            }
+            let cost = cost.min(u32::from(u8::MAX)) as u8;
+            *best = Some(best.map_or(cost, |b: u8| b.min(cost)));
+            return;
+        }
+        // Blocks are chosen in index order, so each multiset is
+        // built exactly once.
+        for (i, &block) in blocks.iter().enumerate().skip(from) {
+            // A block that would ask for a fifth copy of a tile
+            // stops partway, so undo exactly what was applied.
+            let wanted = block.demand();
+            let mut applied = 0;
+            for &(tile, copies) in &wanted {
+                if demand[tile as usize] + copies > 4 {
+                    break;
+                }
+                demand[tile as usize] += copies;
+                applied += 1;
+            }
+            if applied == wanted.len() {
+                walk(counts, live, blocks, i, left - 1, demand, best);
+            }
+            for &(tile, copies) in wanted.iter().take(applied) {
+                demand[tile as usize] -= copies;
+            }
+        }
+    }
+
+    let mut best = None;
+    let mut demand = [0_u8; 34];
+    if p == 0 {
+        walk(counts, live, mentsu, 0, k, &mut demand, &mut best);
+        return best;
+    }
+    for &pair in pairs {
+        for (tile, copies) in pair.demand() {
+            demand[tile as usize] += copies;
+        }
+        walk(counts, live, mentsu, 0, k, &mut demand, &mut best);
+        for (tile, copies) in pair.demand() {
+            demand[tile as usize] -= copies;
+        }
+    }
+    best
 }
 
 /// Value of a hand worth `han`, in points, as a non-dealer ron.
@@ -404,6 +669,50 @@ mod tests {
         assert_eq!(red.tiles[0], 0, "manzu struck out");
         assert_eq!(red.live[0], 0, "and dead to future draws");
         assert_eq!(red.live[9], 4, "pinzu still drawable");
+    }
+
+    #[test]
+    fn chanta_distance_is_zero_on_a_finished_chanta_hand() {
+        // 123m 789p 111s 999s EE: every block touches an end.
+        let tiles = hand("123m789p111999sEE").unwrap();
+        assert_eq!(Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1), Some(0));
+        // The honor pair is what junchan forbids.
+        assert!(Yaku::Junchan.distance(&tiles, &[4; 34], 4, 1) > Some(0));
+    }
+
+    #[test]
+    fn chanta_refuses_the_arrangements_a_tile_mask_would_allow() {
+        // 123m twice keeps 2m and 3m honestly, but the 33m pair
+        // is not a chanta pair, so this hand is not one draw
+        // from chanta the way a {1,2,3,7,8,9} mask would claim.
+        let tiles = hand("112233m789p111s33m").unwrap();
+        let masked_would_say = 0;
+        let actual = Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1).unwrap();
+        assert!(
+            actual > masked_would_say,
+            "a 33m pair cannot be a chanta pair, but got distance {actual}"
+        );
+    }
+
+    #[test]
+    fn chanta_costs_what_the_blocks_cost() {
+        // 123m 789p 111s EE and a lone 9s: the fifth block is a
+        // 9s triplet, two draws away.
+        let tiles = hand("123m789p111s9sEE").unwrap();
+        assert_eq!(Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1), Some(2));
+    }
+
+    #[test]
+    fn a_yaku_out_of_tiles_is_out_of_reach() {
+        let tiles = hand("456m456p456s55p").unwrap();
+        let mut live = [4_u8; 34];
+        // No terminals or honors left anywhere.
+        for tile in 0..34_u8 {
+            if tile >= 27 || tile % 9 == 0 || tile % 9 == 8 {
+                live[tile as usize] = 0;
+            }
+        }
+        assert_eq!(Yaku::Chanta.distance(&tiles, &live, 4, 1), None);
     }
 
     #[test]
