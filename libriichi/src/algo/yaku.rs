@@ -451,6 +451,19 @@ impl Yaku {
         }
     }
 
+    /// Copies of each tile a hand may still draw if it is to
+    /// score every yaku in `set`, given what is left in the
+    /// wall. A tile any of them forbids is dead.
+    pub fn live_for(set: &[Self], live: &[u8; 34]) -> [u8; 34] {
+        let mut res = *live;
+        for (tile, copies) in res.iter_mut().enumerate() {
+            if !set.iter().all(|y| y.allows(tile as u8)) {
+                *copies = 0;
+            }
+        }
+        res
+    }
+
     /// Whether `self` already implies `other`, so that counting
     /// both would count one hand's han twice. A flush is the
     /// case that matters: every chinitsu is a honitsu.
