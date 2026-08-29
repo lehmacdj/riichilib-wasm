@@ -1,10 +1,11 @@
 use clap::{Parser, ValueEnum};
 use riichi::algo::structure::{
-    Block, Node, Plan, PlanScorer, TileGroup, View, ViewStyle, analyze_hand_slack,
-    analyze_hand_with_live, cell_wait_equivalent, enumerate_plans_multi, node_wait_equivalent,
-    shape_distance, shape_stats_with_live, unseen_of,
+    Block, GoalShape, MAX_EXACT_DISTANCE, Node, PlainShape, Plan, PlanScorer, TileGroup, View,
+    ViewStyle, analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent,
+    enumerate_plans_multi, node_wait_equivalent, shape_completion, shape_distance,
+    shape_stats_with_live, unseen_of,
 };
-use riichi::algo::yaku::{Context, Yaku, count_dora, points};
+use riichi::algo::yaku::{ConstrainedShape, Context, Yaku, count_dora, points};
 use riichi::hand::hand;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -445,39 +446,25 @@ impl ValueGoal {
     }
 }
 
-/// The completion odds of a group's best exact plan — the speed
-/// half of the value comparison.
+/// The odds that a goal is reached within the horizon, as one
+/// whole-hand recursion rather than a product over cells.
 ///
-/// Comparing this across goals is rougher than comparing plans
-/// within one: the odds are a product over cells scored as if
-/// each had the draws to itself, and a distant goal has more
-/// unfinished cells for that error to accumulate over. It
-/// flatters slow goals, so read a close EV race as a tie.
-fn best_completion(tg: &TileGroup, opts: RenderOpts) -> f64 {
-    let views = visible_views(tg, opts.all_views, None, opts.slack > 0);
-    let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    if lists.is_empty() {
-        return 0.;
-    }
-    let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
-    enumerate_plans_multi(
-        &lists,
-        &tg.goals,
-        &opts.live,
-        opts.unseen,
-        opts.budget,
-        opts.horizon,
-    )
-    .iter()
-    .zip(&views)
-    .flat_map(|(plans, view)| {
-        plans
-            .iter()
-            .filter(|p| p.goal != (0, 0) && p.slack == 0)
-            .map(move |p| (&view.nodes, p))
-    })
-    .map(|(nodes, p)| scorer.completion(nodes, p))
-    .fold(0., f64::max)
+/// The plan trees score their cells independently, which is
+/// right for ranking plans over the same cells — the error is
+/// common to both sides — and wrong for ranking one goal
+/// against another, because a distant goal has more unfinished
+/// cells for the error to accumulate over. The value table
+/// compares goals, so it asks the whole hand at once, and asks
+/// every goal the same way: the only difference between a plain
+/// goal and a chanta one is which [`GoalShape`] measures the
+/// distance.
+fn goal_odds(
+    shape: &mut dyn GoalShape,
+    counts: &[u8; 34],
+    share: (u8, u8),
+    opts: RenderOpts,
+) -> f64 {
+    shape_completion(shape, counts, share, &opts.live, opts.unseen, opts.horizon)
 }
 
 /// Every goal worth pricing: the plain one, plus each yaku whose
@@ -527,7 +514,7 @@ fn value_goals(
     // not rescue it — they are not a yaku.
     let base_han = u8::from(closed) + count_dora(tehai, &dora_indicators);
     let mut goals = vec![ValueGoal {
-        odds: Some(best_completion(&plain, opts)),
+        odds: Some(goal_odds(&mut PlainShape, tehai, (mg, pg), opts)),
         yaku: None,
         live: opts.live,
         committed: None,
@@ -556,25 +543,26 @@ fn value_goals(
         if yaku.han(ctx) == 0 && !forced {
             continue;
         }
-        let Some(distance) = yaku.distance(tehai, &opts.live, mg, pg) else {
+        let Some(distance) = yaku.distance(ctx, tehai, &opts.live, mg, pg) else {
             continue;
         };
         if !forced && distance > plain_distance.saturating_add(args.yaku_slack) {
             continue;
         }
-        // A shape-constrained yaku has an exact distance but no
-        // tree: it is priced, listed and left unranked.
-        let Some(red) = yaku.reduce(tehai, &opts.live, mg, pg) else {
+        // A shape-constrained yaku has an exact distance and
+        // odds, but no tree: the ordinary decomposition would
+        // plan blocks it forbids, so it is priced and ranked
+        // with nothing shown below the table.
+        let Some(red) = yaku.reduce(ctx, tehai, &opts.live, mg, pg) else {
             let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, &dora_indicators);
+            let odds = ConstrainedShape::new(yaku, ctx, &opts.live)
+                .map(|mut shape| goal_odds(&mut shape, tehai, (mg, pg), opts));
             goals.push(ValueGoal {
                 yaku: Some(yaku),
                 root: None,
                 live: opts.live,
                 committed: None,
-                // A goal already reached needs no draws, which
-                // is the one completion figure we can state
-                // without planning it.
-                odds: (distance == 0).then_some(1.),
+                odds,
                 distance,
                 han,
                 points: points(han),
@@ -613,7 +601,9 @@ fn value_goals(
             PlanScorer::new(&opts.live, opts.unseen, opts.horizon).odds(&counts, (1, 0))
         });
         goals.push(ValueGoal {
-            odds: Some(best_completion(&root, goal_opts) * triplet_odds),
+            odds: Some(
+                goal_odds(&mut PlainShape, &red.tiles, (red.mg, red.pg), goal_opts) * triplet_odds,
+            ),
             yaku: Some(yaku),
             live: red.live,
             committed: red.committed,
@@ -660,13 +650,21 @@ fn render_value_table(out: &mut String, goals: &[ValueGoal], args: &Args, opts: 
         "goal", "away", "odds", "han", "points", "ev"
     );
     for goal in goals {
-        let note = match (goal.yaku, goal.points, goal.odds, goal.forced) {
-            (None, 0, _, _) => "  no yaku: an open hand cannot win on dora alone",
-            (Some(_), 0, _, _) => "  worth nothing here: not this seat's or round's wind",
-            (_, _, None, _) => "  exact distance; no plan analysis for this yaku yet",
-            (_, _, _, true) => "  (asked for)",
+        let reason = match (goal.yaku, goal.points, goal.odds) {
+            (None, 0, _) => "  no yaku: an open hand cannot win on dora alone",
+            (Some(Yaku::Pinfu), 0, _) => "  worth nothing here: pinfu needs a closed hand",
+            (Some(_), 0, _) => "  worth nothing here: not this seat's or round's wind",
+            (_, _, None) => "  exact distance; no odds for this yaku yet",
+            // Past the cutoff every goal reads 0.0%, which is a
+            // lower bound rather than a measurement; saying so
+            // stops a reader treating a tie there as a verdict.
+            (_, _, Some(odds)) if odds == 0. && goal.distance > MAX_EXACT_DISTANCE => {
+                "  further out than the odds are scored: 0.0% is a floor, not a measurement"
+            }
+            (Some(Yaku::Pinfu), ..) => "  blocks only: the two-sided wait is not modelled",
             _ => "",
         };
+        let note = format!("{reason}{}", if goal.forced { "  (asked for)" } else { "" });
         // A goal with no tree has no odds and so no expected
         // value; it still knows its distance and its price.
         let (odds, ev) = match (goal.odds, goal.ev()) {
@@ -1613,8 +1611,8 @@ mod tests {
         // which keeps the test to two analyses.
         let out = value_table(&["23445m234p33667s", "--yaku-slack", "0"]);
         let rows: Vec<&str> = out.lines().skip(2).collect();
-        assert!(rows[0].contains("tanyao"), "{out}");
-        assert!(rows[1].contains("plain"), "{out}");
+        let rank = |name: &str| rows.iter().position(|r| r.contains(name));
+        assert!(rank("tanyao") < rank("plain"), "{out}");
     }
 
     #[test]
@@ -1672,19 +1670,77 @@ mod tests {
     }
 
     #[test]
-    fn chanta_is_priced_but_left_unranked() {
+    fn chanta_is_priced_and_ranked_from_its_own_acceptance() {
         // 123m 789p 111s EEE 99s: every block touches an end,
         // so chanta is already there and outscores the plain
         // reading of the same tiles.
         let out = value_table(&["123m789p111s99sEE1z", "--yaku-slack", "0"]);
         let chanta = out.lines().find(|l| l.contains("chanta")).unwrap();
         assert!(chanta.contains("3900"), "{out}");
-        // Junchan is three away and has no plan analysis, so it
-        // is priced without odds rather than guessed at.
+        assert!(chanta.contains("100.0%"), "{out}");
+        // Junchan has no plan tree either, but it does have
+        // odds: they come from the constrained distance, which
+        // is what its own acceptance is measured against.
         let far = value_table(&["123m789p111s99sEE1z", "--yaku", "junchan"]);
         let junchan = far.lines().find(|l| l.contains("junchan")).unwrap();
         assert!(junchan.contains("7700"), "{far}");
-        assert!(junchan.contains("no plan analysis"), "{far}");
+        assert!(junchan.contains("(asked for)"), "{far}");
+        assert!(!junchan.contains(" -    "), "junchan is ranked now: {far}");
+    }
+
+    #[test]
+    fn toitoi_is_offered_only_when_asked_for() {
+        let hand_str = "11m22p33s44s55s66s7z";
+        assert!(
+            !value_table(&[hand_str]).contains("toitoi"),
+            "toitoi is suppressed by default: calls are not modelled"
+        );
+        let asked = value_table(&[hand_str, "--yaku", "toitoi"]);
+        let row = asked.lines().find(|l| l.contains("toitoi")).unwrap();
+        assert!(row.contains("(asked for)"), "{asked}");
+    }
+
+    #[test]
+    fn pinfu_will_not_pair_a_dragon() {
+        // Four runs are in place; the only pair on offer is a
+        // chun pair, which scores a yakuhai and so is not a
+        // pinfu pair. Pinfu must therefore build one elsewhere.
+        let out = value_table(&["123m456m789m123p CC", "--yaku", "pinfu"]);
+        let pinfu = out.lines().find(|l| l.contains("pinfu")).unwrap();
+        let plain = out.lines().find(|l| l.contains("plain")).unwrap();
+        let away = |row: &str| {
+            row.split_whitespace()
+                .nth(1)
+                .and_then(|d| d.parse::<u8>().ok())
+                .unwrap()
+        };
+        assert_eq!(away(plain), 0, "{out}");
+        assert!(away(pinfu) > 0, "a chun pair is not a pinfu pair: {out}");
+    }
+
+    #[test]
+    fn pinfu_pairs_a_wind_that_scores_nothing_here() {
+        // The same shape with a south pair: worthless as a
+        // yakuhai in the east round from the east seat, and so
+        // a perfectly good pinfu pair — but only once the seat
+        // and round are known.
+        let hand_str = "123m456m789m123p SS";
+        let known = value_table(&[hand_str, "--yaku", "pinfu", "--seat", "E", "--round", "E"]);
+        let blind = value_table(&[hand_str, "--yaku", "pinfu"]);
+        let away = |out: &str| {
+            out.lines()
+                .find(|l| l.contains("pinfu"))
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .and_then(|d| d.parse::<u8>().ok())
+                .unwrap()
+        };
+        assert_eq!(away(&known), 0, "{known}");
+        assert!(
+            away(&blind) > 0,
+            "an unknown wind is treated as one that might score: {blind}"
+        );
     }
 
     #[test]

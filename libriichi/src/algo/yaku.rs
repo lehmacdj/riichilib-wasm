@@ -8,18 +8,36 @@
 //! turns a yaku into a *goal* the rest of the analyzer can plan
 //! toward, alongside the plain "four mentsu and a pair".
 //!
-//! Every yaku here is expressible as a restriction on which
-//! tiles may be used. That is what makes the integration cheap:
-//! a yaku goal is the ordinary analysis run over a restricted
-//! hand, so distances, acceptance, plans and completion odds all
-//! come out of the existing machinery with no new solver. Yaku
-//! that constrain the *shape* of blocks rather than the tiles
-//! they are built from — chanta, toitoi, the sanshoku family —
-//! do not fit this frame and are not modelled; see
-//! [`Yaku::all`].
+//! A yaku constrains a hand in one of two ways, and the module
+//! is organised around the difference.
+//!
+//! Most constrain which *tiles* may be used — the flushes,
+//! tanyao. Those are cheap: the goal is the ordinary analysis
+//! run over a restricted hand, so distance, acceptance, plans
+//! and completion odds all come out of the existing machinery
+//! with no new solver. Yakuhai is nearly as cheap: it holds one
+//! triplet back and asks the rest of the hand for one mentsu
+//! fewer. [`Reduction`] is what both hand to the planner.
+//!
+//! The rest constrain which *blocks* may be built — chanta,
+//! junchan, toitoi, pinfu. A tile mask cannot express them: a
+//! chanta mask keeps 2m and 3m for the sake of 123m and would
+//! then happily count 22m as the pair. They get an exact
+//! distance and an exact acceptance of their own from
+//! [`ConstrainedShape`], which enumerates their legal blocks
+//! per suit, and completion odds from the same recursion the
+//! plain goal uses. What they do not get is a plan tree: the
+//! ordinary decomposition would plan blocks they forbid.
+//!
+//! Cross-block patterns — ittsu, sanshoku, iipeiko — fit
+//! neither frame, because their constraint ties one suit's
+//! blocks to another's, which is exactly the factoring
+//! [`ConstrainedShape`] relies on. They are not modelled.
 
 use super::point::Point;
+use super::structure::GoalShape;
 use crate::tile::Tile;
+use std::collections::HashMap;
 
 /// What the analyzer has been told about the hand's situation.
 ///
@@ -56,6 +74,11 @@ pub enum Yaku {
     Chanta,
     /// Every block contains a terminal, and no honors appear.
     Junchan,
+    /// All triplets: four kotsu and a pair.
+    Toitoi,
+    /// All runs, a pair that scores no yakuhai, and — not
+    /// modelled here — a two-sided wait.
+    Pinfu,
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -96,30 +119,42 @@ const DRAGONS: [u8; 3] = [31, 32, 33];
 const HONORS: [&str; 7] = ["E", "S", "W", "N", "P", "F", "C"];
 
 impl Yaku {
-    /// Every yaku this module can plan toward.
+    /// Every yaku this module can plan toward, whether or not
+    /// it is offered by default; see [`Yaku::suppressed`] and
+    /// [`Yaku::candidates`].
     ///
-    /// Deliberately small. A yaku belongs here only if it can be
-    /// stated as "these tiles are usable and those are not",
-    /// because that is the assumption the rest of the module
-    /// rests on. Chanta and junchan (every *block* must touch a
-    /// terminal), toitoi (every block must be a triplet), the
-    /// sanshoku and ittsu families (specific blocks in specific
-    /// places) and yakuhai (a triplet of one named tile) all
-    /// constrain block structure instead, and would each need a
-    /// constrained decomposition rather than a tile mask.
+    /// Still deliberately small. What is absent is the
+    /// cross-block family — ittsu, the sanshoku pair, iipeiko —
+    /// whose constraint spans suits and so breaks the per-suit
+    /// factoring everything here rests on.
     pub fn all() -> impl Iterator<Item = Self> {
         std::iter::once(Self::Tanyao)
             .chain((0..3).map(Self::Honitsu))
             .chain((0..3).map(Self::Chinitsu))
             .chain(DRAGONS.map(Self::Yakuhai))
-            .chain([Self::Chanta, Self::Junchan])
+            .chain([Self::Chanta, Self::Junchan, Self::Pinfu, Self::Toitoi])
+    }
+
+    /// Yaku left out of the default candidate list, however
+    /// close they are, because the analyzer would price them
+    /// wrongly rather than merely roughly.
+    ///
+    /// Toitoi is the whole list. Its unfinished blocks are pairs
+    /// waiting on two live copies, which is a terrible draw and
+    /// a fine *call* — and calls are not modelled, so the
+    /// analyzer sees only the bad half. Ranked against goals
+    /// whose cost it does model, toitoi would lose every time
+    /// and say nothing true in the process. `--yaku toitoi`
+    /// asks for it anyway, which is the honest way to offer it.
+    pub const fn suppressed(self) -> bool {
+        matches!(self, Self::Toitoi)
     }
 
     /// Every yaku worth considering given what is known. The
     /// dragons are always candidates; the winds only once the
     /// seat or round says which ones score.
     pub fn candidates(ctx: Context) -> Vec<Self> {
-        let mut res: Vec<Self> = Self::all().collect();
+        let mut res: Vec<Self> = Self::all().filter(|y| !y.suppressed()).collect();
         for wind in [ctx.seat, ctx.round].into_iter().flatten() {
             let yaku = Self::Yakuhai(wind);
             if !res.contains(&yaku) {
@@ -137,6 +172,8 @@ impl Yaku {
             Self::Yakuhai(t) => format!("yakuhai({})", HONORS[(t - 27) as usize]),
             Self::Chanta => "chanta".to_owned(),
             Self::Junchan => "junchan".to_owned(),
+            Self::Toitoi => "toitoi".to_owned(),
+            Self::Pinfu => "pinfu".to_owned(),
         }
     }
 
@@ -148,6 +185,8 @@ impl Yaku {
             "tanyao" => return Some(vec![Self::Tanyao]),
             "chanta" => return Some(vec![Self::Chanta]),
             "junchan" => return Some(vec![Self::Junchan]),
+            "toitoi" => return Some(vec![Self::Toitoi]),
+            "pinfu" => return Some(vec![Self::Pinfu]),
             _ => {}
         }
         let (kind, suit) = match name.split_once('(') {
@@ -188,7 +227,7 @@ impl Yaku {
             // forbids a tile outright; see
             // [`Yaku::legal_blocks`]. Junchan at least bars the
             // honors.
-            Self::Yakuhai(_) | Self::Chanta => true,
+            Self::Yakuhai(_) | Self::Chanta | Self::Toitoi | Self::Pinfu => true,
             Self::Junchan => tile < 27,
         }
     }
@@ -196,42 +235,103 @@ impl Yaku {
     /// The blocks this yaku permits, for the yaku whose
     /// constraint is on block shape. `None` for the rest, whose
     /// blocks are unrestricted once their tiles are.
-    fn legal_blocks(self) -> Option<LegalBlocks> {
-        let (Self::Chanta | Self::Junchan) = self else {
-            return None;
-        };
-        let honors = self == Self::Chanta;
+    fn legal_blocks(self, ctx: Context) -> Option<LegalBlocks> {
         let mut mentsu = Vec::new();
         let mut pairs = Vec::new();
-        for suit in 0..3_u8 {
-            let (first, last) = (suit * 9, suit * 9 + 8);
-            // Only the runs that reach an end of the suit.
-            mentsu.push(BlockShape::Shuntsu(first));
-            mentsu.push(BlockShape::Shuntsu(last - 2));
-            for &terminal in &[first, last] {
-                mentsu.push(BlockShape::Kotsu(terminal));
-                pairs.push(BlockShape::Pair(terminal));
+        match self {
+            Self::Chanta | Self::Junchan => {
+                for suit in 0..3_u8 {
+                    let (first, last) = (suit * 9, suit * 9 + 8);
+                    // Only the runs that reach an end of the suit.
+                    mentsu.push(BlockShape::Shuntsu(first));
+                    mentsu.push(BlockShape::Shuntsu(last - 2));
+                    for &terminal in &[first, last] {
+                        mentsu.push(BlockShape::Kotsu(terminal));
+                        pairs.push(BlockShape::Pair(terminal));
+                    }
+                }
+                if self == Self::Chanta {
+                    for honor in 27..34_u8 {
+                        mentsu.push(BlockShape::Kotsu(honor));
+                        pairs.push(BlockShape::Pair(honor));
+                    }
+                }
             }
-        }
-        if honors {
-            for honor in 27..34_u8 {
-                mentsu.push(BlockShape::Kotsu(honor));
-                pairs.push(BlockShape::Pair(honor));
+            Self::Toitoi => {
+                for tile in 0..34_u8 {
+                    mentsu.push(BlockShape::Kotsu(tile));
+                    pairs.push(BlockShape::Pair(tile));
+                }
             }
+            Self::Pinfu => {
+                for suit in 0..3_u8 {
+                    for start in 0..7_u8 {
+                        mentsu.push(BlockShape::Shuntsu(suit * 9 + start));
+                    }
+                    for num in 0..9_u8 {
+                        pairs.push(BlockShape::Pair(suit * 9 + num));
+                    }
+                }
+                // A pair that would score a yakuhai is not a
+                // pinfu pair. An unknown seat or round makes
+                // every wind suspect, so none of them are
+                // offered — blind, and blind in the direction
+                // that understates the hand.
+                for honor in 27..34_u8 {
+                    let scores = DRAGONS.contains(&honor)
+                        || (honor < 31 && (ctx.seat.is_none() || ctx.round.is_none()))
+                        || ctx.seat == Some(honor)
+                        || ctx.round == Some(honor);
+                    if !scores {
+                        pairs.push(BlockShape::Pair(honor));
+                    }
+                }
+            }
+            _ => return None,
         }
         Some(LegalBlocks { mentsu, pairs })
     }
 
     /// Minimum draws to reach `(mg, pg)` under this yaku, or
     /// `None` if it cannot be reached at all.
-    pub fn distance(self, counts: &[u8; 34], live: &[u8; 34], mg: u8, pg: u8) -> Option<u8> {
-        match self.legal_blocks() {
-            Some(legal) => constrained_distance(counts, live, &legal, mg, pg),
+    pub fn distance(
+        self,
+        ctx: Context,
+        counts: &[u8; 34],
+        live: &[u8; 34],
+        mg: u8,
+        pg: u8,
+    ) -> Option<u8> {
+        match ConstrainedShape::new(self, ctx, live) {
+            Some(mut shape) => shape.constrained_distance(counts, mg, pg),
             None => {
-                let red = self.reduce(counts, live, mg, pg)?;
+                let red = self.reduce(ctx, counts, live, mg, pg)?;
                 Some(red.prepaid + super::structure::shape_distance(&red.tiles, red.mg, red.pg))
             }
         }
+    }
+
+    /// Tile types whose draw shortens the road to `(mg, pg)`
+    /// under this yaku's block constraint, for the yaku that
+    /// have one. `None` for the rest, whose acceptance the
+    /// ordinary analysis of their reduction already reports.
+    ///
+    /// Constrained acceptance is genuinely narrower than the
+    /// unconstrained kind, and not a subset of it either: a
+    /// draw that shortens the plain hand can leave a chanta
+    /// hand exactly where it was.
+    pub fn acceptance(
+        self,
+        ctx: Context,
+        counts: &[u8; 34],
+        live: &[u8; 34],
+        mg: u8,
+        pg: u8,
+    ) -> Option<Vec<u8>> {
+        let mut shape = ConstrainedShape::new(self, ctx, live)?;
+        let dist = shape.constrained_distance(counts, mg, pg)?;
+        let mut counts = *counts;
+        Some(shape.acceptance(&mut counts, (mg, pg), dist))
     }
 
     /// The sub-problem of reaching `(mg, pg)` with this yaku,
@@ -242,13 +342,20 @@ impl Yaku {
     /// asks the rest of the hand for one mentsu fewer, which is
     /// exact: the triplet costs what it costs, and the tiles it
     /// uses cannot serve the remainder.
-    pub fn reduce(self, counts: &[u8; 34], live: &[u8; 34], mg: u8, pg: u8) -> Option<Reduction> {
+    pub fn reduce(
+        self,
+        ctx: Context,
+        counts: &[u8; 34],
+        live: &[u8; 34],
+        mg: u8,
+        pg: u8,
+    ) -> Option<Reduction> {
         // A yaku that constrains block shape has no reduction:
         // the ordinary analysis of any tile set would plan
         // blocks it forbids. Its distance is still exact — see
         // [`Yaku::distance`] — there is simply no smaller
         // problem to hand to the planner.
-        if self.legal_blocks().is_some() {
+        if self.legal_blocks(ctx).is_some() {
             return None;
         }
         let mut restricted_live = *live;
@@ -317,15 +424,16 @@ impl Yaku {
                     + u8::from(DRAGONS.contains(&t))
             }
             Self::Chanta => 1 + u8::from(ctx.closed),
+            Self::Toitoi => 2,
+            Self::Pinfu => u8::from(ctx.closed),
         }
     }
 
     /// Whether the hand must stay closed to score this yaku at
-    /// all. None of the tile-mask yaku are closed-only — the
-    /// flushes merely score better closed — but plans still
-    /// carry the flag so callers can say so.
+    /// all. Only pinfu is: the flushes and chanta merely score
+    /// better closed.
     pub const fn requires_closed(self) -> bool {
-        false
+        matches!(self, Self::Pinfu)
     }
 }
 
@@ -365,86 +473,160 @@ struct LegalBlocks {
     pairs: Vec<BlockShape>,
 }
 
-/// Minimum draws to reach `mg` mentsu and `pg` pairs using only
-/// blocks in `legal`, or `None` when the tiles left in the wall
-/// cannot supply any legal arrangement.
+/// A goal whose legal blocks are constrained, as a
+/// [`GoalShape`] the completion DP can be run against.
 ///
-/// Exact, and it has to be: the tempting shortcut of masking the
-/// hand to the tiles a yaku's blocks happen to use permits
-/// arrangements the yaku forbids — a chanta mask keeps 2m and 3m
-/// for the sake of 123m, and would then happily count 22m as the
-/// pair — which understates the distance without ever saying so.
+/// The distance it reports is exact, and it has to be: the
+/// tempting shortcut of masking the hand to the tiles a yaku's
+/// blocks happen to use permits arrangements the yaku forbids —
+/// a chanta mask keeps 2m and 3m for the sake of 123m, and
+/// would then happily count 22m as the pair — which understates
+/// the distance without ever saying so.
 ///
 /// The search factors by suit. Each suit is asked, on its own,
 /// what it costs to supply `k` mentsu and `p` pairs from its
 /// legal blocks; the suits are then combined against the goal.
 /// Blocks never span suits, so the factoring is exact, and each
 /// suit's question is small enough to enumerate.
-fn constrained_distance(
-    counts: &[u8; 34],
-    live: &[u8; 34],
-    legal: &LegalBlocks,
-    mg: u8,
-    pg: u8,
-) -> Option<u8> {
-    const NONE: u8 = u8::MAX;
-    // group_cost[g][k][p]: cost of k mentsu and p pairs from
-    // group g, where the groups are the three suits and the
-    // honors.
-    let mut group_cost = [[[NONE; 2]; 5]; 4];
-    for (group, slot) in group_cost.iter_mut().enumerate() {
-        let (lo, hi) = if group < 3 {
-            (group as u8 * 9, group as u8 * 9 + 9)
-        } else {
-            (27, 34)
-        };
-        let mentsu: Vec<BlockShape> = legal
-            .mentsu
-            .iter()
-            .copied()
-            .filter(|b| (lo..hi).contains(&block_tile(*b)))
-            .collect();
-        let pairs: Vec<BlockShape> = legal
-            .pairs
-            .iter()
-            .copied()
-            .filter(|b| (lo..hi).contains(&block_tile(*b)))
-            .collect();
-        for (k, row) in slot.iter_mut().enumerate() {
-            for (p, cell) in row.iter_mut().enumerate() {
-                *cell =
-                    group_min_cost(counts, live, &mentsu, &pairs, k as u8, p as u8).unwrap_or(NONE);
-            }
-        }
+///
+/// That factoring is also what makes the DP affordable. A draw
+/// touches one group, so the other three groups' answers are
+/// unchanged — cached per group, one enumeration serves every
+/// state the DP reaches through its neighbours, and a distance
+/// costs four table lookups and the spread over the goal
+/// instead of a fresh enumeration.
+pub struct ConstrainedShape {
+    /// Legal mentsu and pairs of each group, in group order:
+    /// the three suits, then the honors.
+    groups: [(Vec<BlockShape>, Vec<BlockShape>); 4],
+    live: [u8; 34],
+    /// `k` mentsu and `p` pairs from a group holding these
+    /// copies, as `[k][p]`, with [`NO_COST`] for impossible.
+    cache: HashMap<(u8, [u8; 9]), [[u8; 2]; 5]>,
+}
+
+/// Stands in for "no arrangement fits" in a cost table.
+const NO_COST: u8 = u8::MAX;
+
+impl ConstrainedShape {
+    /// The shape `yaku` constrains its blocks to, or `None`
+    /// when it constrains tiles rather than blocks.
+    pub fn new(yaku: Yaku, ctx: Context, live: &[u8; 34]) -> Option<Self> {
+        let legal = yaku.legal_blocks(ctx)?;
+        let groups = std::array::from_fn(|group| {
+            let (lo, hi) = group_range(group as u8);
+            let pick = |blocks: &Vec<BlockShape>| -> Vec<BlockShape> {
+                blocks
+                    .iter()
+                    .copied()
+                    .filter(|b| (lo..hi).contains(&block_tile(*b)))
+                    .collect()
+            };
+            (pick(&legal.mentsu), pick(&legal.pairs))
+        });
+        Some(Self {
+            groups,
+            live: *live,
+            cache: HashMap::new(),
+        })
     }
 
-    // Spread the goal across the four groups.
-    let mut best = NONE;
-    let mut spread = |cost: u8| best = best.min(cost);
-    for m0 in 0..=mg {
-        for m1 in 0..=(mg - m0) {
-            for m2 in 0..=(mg - m0 - m1) {
-                let m3 = mg - m0 - m1 - m2;
-                for pair_group in 0..4 {
-                    let pairs = [0, 1, 2, 3].map(|g| u8::from(pg > 0 && g == pair_group));
-                    if pg == 0 && pair_group > 0 {
-                        continue;
+    /// Minimum draws to reach `mg` mentsu and `pg` pairs using
+    /// only legal blocks, or `None` when the tiles left in the
+    /// wall cannot supply any legal arrangement.
+    pub fn constrained_distance(&mut self, counts: &[u8; 34], mg: u8, pg: u8) -> Option<u8> {
+        let group_cost: [[[u8; 2]; 5]; 4] =
+            std::array::from_fn(|g| self.group_costs(counts, g as u8));
+
+        // Spread the goal across the four groups.
+        let mut best = NO_COST;
+        for m0 in 0..=mg {
+            for m1 in 0..=(mg - m0) {
+                for m2 in 0..=(mg - m0 - m1) {
+                    let m3 = mg - m0 - m1 - m2;
+                    let mentsu = [m0, m1, m2, m3];
+                    for pair_group in 0..4 {
+                        if pg == 0 && pair_group > 0 {
+                            continue;
+                        }
+                        let mut total = 0_u8;
+                        let mut ok = true;
+                        for g in 0..4 {
+                            let p = usize::from(pg > 0 && g == pair_group);
+                            let cost = group_cost[g][mentsu[g] as usize][p];
+                            if cost == NO_COST {
+                                ok = false;
+                                break;
+                            }
+                            total = total.saturating_add(cost);
+                        }
+                        if ok {
+                            best = best.min(total);
+                        }
                     }
-                    let costs = [
-                        group_cost[0][m0 as usize][pairs[0] as usize],
-                        group_cost[1][m1 as usize][pairs[1] as usize],
-                        group_cost[2][m2 as usize][pairs[2] as usize],
-                        group_cost[3][m3 as usize][pairs[3] as usize],
-                    ];
-                    if costs.contains(&NONE) {
-                        continue;
-                    }
-                    spread(costs.iter().sum());
                 }
             }
         }
+        (best != NO_COST).then_some(best)
     }
-    (best != NONE).then_some(best)
+
+    /// The cost table of one group, computed once per set of
+    /// copies it holds.
+    fn group_costs(&mut self, counts: &[u8; 34], group: u8) -> [[u8; 2]; 5] {
+        let (lo, hi) = group_range(group);
+        let mut key = [0_u8; 9];
+        key[..(hi - lo) as usize].copy_from_slice(&counts[lo as usize..hi as usize]);
+        if let Some(hit) = self.cache.get(&(group, key)) {
+            return *hit;
+        }
+        let (mentsu, pairs) = &self.groups[group as usize];
+        let mut table = [[NO_COST; 2]; 5];
+        for (k, row) in table.iter_mut().enumerate() {
+            for (p, cell) in row.iter_mut().enumerate() {
+                *cell = group_min_cost(counts, &self.live, mentsu, pairs, k as u8, p as u8)
+                    .unwrap_or(NO_COST);
+            }
+        }
+        self.cache.insert((group, key), table);
+        table
+    }
+}
+
+impl GoalShape for ConstrainedShape {
+    /// [`NO_COST`] for a goal this hand can no longer reach,
+    /// which the DP reads as "further away than any horizon".
+    fn distance(&mut self, counts: &[u8; 34], share: (u8, u8)) -> u8 {
+        self.constrained_distance(counts, share.0, share.1)
+            .unwrap_or(NO_COST)
+    }
+
+    fn acceptance(&mut self, counts: &mut [u8; 34], share: (u8, u8), dist: u8) -> Vec<u8> {
+        let mut res = Vec::new();
+        if dist == 0 {
+            return res;
+        }
+        for tile in 0..34_usize {
+            if counts[tile] >= 4 || self.live[tile] == 0 {
+                continue;
+            }
+            counts[tile] += 1;
+            let closer = self.distance(counts, share) < dist;
+            counts[tile] -= 1;
+            if closer {
+                res.push(tile as u8);
+            }
+        }
+        res
+    }
+}
+
+/// The tiles of one group: a suit, or the honors.
+const fn group_range(group: u8) -> (u8, u8) {
+    if group < 3 {
+        (group * 9, group * 9 + 9)
+    } else {
+        (27, 34)
+    }
 }
 
 const fn block_tile(block: BlockShape) -> u8 {
@@ -638,7 +820,9 @@ mod tests {
         // four, with the chun struck out of it.
         let tiles = hand("234m567p11s CC").unwrap();
         let live = [4_u8; 34];
-        let red = Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).unwrap();
+        let red = Yaku::Yakuhai(33)
+            .reduce(CLOSED, &tiles, &live, 4, 1)
+            .unwrap();
         assert_eq!(red.prepaid, 1);
         assert_eq!(red.committed, Some((33, 1)));
         assert_eq!((red.mg, red.pg), (3, 1));
@@ -652,10 +836,16 @@ mod tests {
         let tiles = hand("234m567p11s C").unwrap();
         let mut live = [4_u8; 34];
         live[33] = 3;
-        assert!(Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).is_some());
+        assert!(
+            Yaku::Yakuhai(33)
+                .reduce(CLOSED, &tiles, &live, 4, 1)
+                .is_some()
+        );
         live[33] = 1;
         assert!(
-            Yaku::Yakuhai(33).reduce(&tiles, &live, 4, 1).is_none(),
+            Yaku::Yakuhai(33)
+                .reduce(CLOSED, &tiles, &live, 4, 1)
+                .is_none(),
             "two more needed, one left"
         );
     }
@@ -663,7 +853,9 @@ mod tests {
     #[test]
     fn a_mask_yaku_reduces_to_the_same_goal() {
         let tiles = hand("123m123p11z").unwrap();
-        let red = Yaku::Honitsu(1).reduce(&tiles, &[4; 34], 4, 1).unwrap();
+        let red = Yaku::Honitsu(1)
+            .reduce(CLOSED, &tiles, &[4; 34], 4, 1)
+            .unwrap();
         assert_eq!((red.mg, red.pg, red.prepaid), (4, 1, 0));
         assert_eq!(red.committed, None);
         assert_eq!(red.tiles[0], 0, "manzu struck out");
@@ -675,9 +867,12 @@ mod tests {
     fn chanta_distance_is_zero_on_a_finished_chanta_hand() {
         // 123m 789p 111s 999s EE: every block touches an end.
         let tiles = hand("123m789p111999sEE").unwrap();
-        assert_eq!(Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1), Some(0));
+        assert_eq!(
+            Yaku::Chanta.distance(CLOSED, &tiles, &[4; 34], 4, 1),
+            Some(0)
+        );
         // The honor pair is what junchan forbids.
-        assert!(Yaku::Junchan.distance(&tiles, &[4; 34], 4, 1) > Some(0));
+        assert!(Yaku::Junchan.distance(CLOSED, &tiles, &[4; 34], 4, 1) > Some(0));
     }
 
     #[test]
@@ -687,7 +882,9 @@ mod tests {
         // from chanta the way a {1,2,3,7,8,9} mask would claim.
         let tiles = hand("112233m789p111s33m").unwrap();
         let masked_would_say = 0;
-        let actual = Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1).unwrap();
+        let actual = Yaku::Chanta
+            .distance(CLOSED, &tiles, &[4; 34], 4, 1)
+            .unwrap();
         assert!(
             actual > masked_would_say,
             "a 33m pair cannot be a chanta pair, but got distance {actual}"
@@ -699,7 +896,110 @@ mod tests {
         // 123m 789p 111s EE and a lone 9s: the fifth block is a
         // 9s triplet, two draws away.
         let tiles = hand("123m789p111s9sEE").unwrap();
-        assert_eq!(Yaku::Chanta.distance(&tiles, &[4; 34], 4, 1), Some(2));
+        assert_eq!(
+            Yaku::Chanta.distance(CLOSED, &tiles, &[4; 34], 4, 1),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn toitoi_counts_the_pairs_it_still_owes() {
+        // Four pairs and a fifth block: four of them become
+        // triplets (one draw each) and one stays the pair.
+        let tiles = hand("11m22p33s44s55s6z7z").unwrap();
+        assert_eq!(
+            Yaku::Toitoi.distance(CLOSED, &tiles, &[4; 34], 4, 1),
+            Some(4)
+        );
+        // A run is worth nothing to toitoi, which has to build
+        // all five blocks from scratch around it.
+        // A run is worth nothing to toitoi as a run: each of
+        // its tiles is one copy toward a kotsu and no more.
+        let runs = hand("123m456p789s11z22z").unwrap();
+        assert_eq!(
+            Yaku::Toitoi.distance(CLOSED, &runs, &[4; 34], 4, 1),
+            Some(7),
+            "two honor pairs cost one each, two kotsu two each, a new pair one"
+        );
+    }
+
+    #[test]
+    fn pinfu_refuses_a_kotsu_and_a_yakuhai_pair() {
+        // Four runs plus a chun pair: a complete hand, and not
+        // a pinfu one, because the pair scores a yakuhai.
+        let tiles = hand("123m456m789m123pCC").unwrap();
+        assert_eq!(
+            super::super::structure::shape_distance(&tiles, 4, 1),
+            0,
+            "the plain goal is met"
+        );
+        assert_eq!(
+            Yaku::Pinfu.distance(CLOSED, &tiles, &[4; 34], 4, 1),
+            Some(2),
+            "every tile is spoken for by a run, so the pair is built from scratch"
+        );
+        // The same shape with a south pair is pinfu once the
+        // seat and round say south scores nothing.
+        let south = hand("123m456m789m123pSS").unwrap();
+        let east = Context {
+            seat: Some(27),
+            round: Some(27),
+            ..CLOSED
+        };
+        assert_eq!(Yaku::Pinfu.distance(east, &south, &[4; 34], 4, 1), Some(0));
+        assert!(
+            Yaku::Pinfu.distance(CLOSED, &south, &[4; 34], 4, 1) > Some(0),
+            "with no seat or round, every wind is treated as one that might score"
+        );
+        // A triplet is not a pinfu block however finished it is.
+        let kotsu = hand("111m456m789m123p55p").unwrap();
+        assert!(Yaku::Pinfu.distance(CLOSED, &kotsu, &[4; 34], 4, 1) > Some(0));
+    }
+
+    #[test]
+    fn constrained_acceptance_is_not_the_plain_hands_acceptance() {
+        // 123m 789p 111s 99s and a 45m taatsu. The plain hand
+        // is one draw from four mentsu and a pair, and 6m is
+        // one of the two draws; chanta cannot build 456m at
+        // all, so 6m leaves it exactly where it was. It is not
+        // a subset the other way either: an east makes chanta
+        // a fifth block that the plain hand, already one away,
+        // has no use for.
+        let tiles = hand("123m45m789p111s99s").unwrap();
+        let acc = Yaku::Chanta
+            .acceptance(CLOSED, &tiles, &[4; 34], 4, 1)
+            .unwrap();
+        let plain = super::super::structure::shape_stats(&tiles, &[(4, 1)]);
+        let (six_man, east) = (5_u8, 27_u8);
+        assert!(
+            plain.acceptance.contains(&six_man),
+            "{:?}",
+            plain.acceptance
+        );
+        assert!(
+            !acc.contains(&six_man),
+            "456m is not a chanta block: {acc:?}"
+        );
+        assert!(acc.contains(&east), "{acc:?}");
+        assert!(!plain.acceptance.contains(&east), "{:?}", plain.acceptance);
+    }
+
+    #[test]
+    fn a_yaku_that_constrains_tiles_has_no_constrained_acceptance() {
+        let tiles = hand("123m123p11z").unwrap();
+        assert!(
+            Yaku::Honitsu(1)
+                .acceptance(CLOSED, &tiles, &[4; 34], 4, 1)
+                .is_none(),
+            "its reduction is an ordinary hand; the ordinary analysis answers"
+        );
+    }
+
+    #[test]
+    fn toitoi_is_suppressed_but_still_reachable_by_name() {
+        assert!(!Yaku::candidates(CLOSED).contains(&Yaku::Toitoi));
+        assert!(Yaku::candidates(CLOSED).contains(&Yaku::Pinfu));
+        assert_eq!(Yaku::parse("toitoi"), Some(vec![Yaku::Toitoi]));
     }
 
     #[test]
@@ -712,7 +1012,7 @@ mod tests {
                 live[tile as usize] = 0;
             }
         }
-        assert_eq!(Yaku::Chanta.distance(&tiles, &live, 4, 1), None);
+        assert_eq!(Yaku::Chanta.distance(CLOSED, &tiles, &live, 4, 1), None);
     }
 
     #[test]

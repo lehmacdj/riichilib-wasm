@@ -753,11 +753,12 @@ pub const DEFAULT_PLAN_HORIZON: u8 = 12;
 /// across the plans of one view, so this does most of the work.
 type CellCache = HashMap<([u8; 34], (u8, u8)), f64>;
 
-/// How far a cell may be from its share before the analyzer
-/// declines to score it.
+/// How far a shape may be from its goal before the analyzer
+/// declines to score it — a cell from its share, or a whole
+/// hand from a yaku.
 ///
 /// The recursion's state space is every multiset of tiles the
-/// cell might pick up on the way, so it grows sharply with the
+/// shape might pick up on the way, so it grows sharply with the
 /// distance left: four draws out is cheap, eight is not.
 ///
 /// Past the limit the answer is 0 rather than an estimate. That
@@ -767,7 +768,37 @@ type CellCache = HashMap<([u8; 34], (u8, u8)), f64>;
 /// ranked a goal six draws away above one two draws away. An
 /// honest zero costs only that such plans sort last, which is
 /// where they belong, and it cannot invert an ordering.
-const MAX_EXACT_DISTANCE: u8 = 4;
+pub const MAX_EXACT_DISTANCE: u8 = 4;
+
+/// The goal a completion DP measures progress against.
+///
+/// The ordinary goal is "any four mentsu and a pair", whose
+/// distance is [`shape_distance`] and whose acceptance is every
+/// tile that shortens it. A yaku constraining which *blocks* may
+/// be built answers both questions differently while the
+/// recursion around them is unchanged, so the DP takes them as
+/// an interface rather than hardcoding the plain answers.
+pub trait GoalShape {
+    /// Draws still needed for `counts` to reach `share`.
+    fn distance(&mut self, counts: &[u8; 34], share: (u8, u8)) -> u8;
+
+    /// Tile types whose draw would reduce that distance, given
+    /// that it is currently `dist`.
+    fn acceptance(&mut self, counts: &mut [u8; 34], share: (u8, u8), dist: u8) -> Vec<u8>;
+}
+
+/// The unconstrained goal: any blocks at all.
+pub struct PlainShape;
+
+impl GoalShape for PlainShape {
+    fn distance(&mut self, counts: &[u8; 34], share: (u8, u8)) -> u8 {
+        shape_distance(counts, share.0, share.1)
+    }
+
+    fn acceptance(&mut self, counts: &mut [u8; 34], share: (u8, u8), dist: u8) -> Vec<u8> {
+        acceptance_tiles(counts, &[share], &[dist])
+    }
+}
 
 /// Probability that a cell holding `counts` reaches `share`
 /// within `k` draws, drawing uniformly from `n_unseen` tiles
@@ -786,6 +817,7 @@ const MAX_EXACT_DISTANCE: u8 = 4;
 /// the error is small and identical across the plans being
 /// compared.
 fn completion_prob(
+    shape: &mut dyn GoalShape,
     counts: &mut [u8; 34],
     live: &mut [u8; 34],
     share: (u8, u8),
@@ -793,7 +825,7 @@ fn completion_prob(
     k: u8,
     memo: &mut HashMap<([u8; 34], u8), f64>,
 ) -> f64 {
-    let dist = shape_distance(counts, share.0, share.1);
+    let dist = shape.distance(counts, share);
     if dist == 0 {
         return 1.;
     }
@@ -808,7 +840,7 @@ fn completion_prob(
 
     let mut advance = 0.;
     let mut weight = 0.;
-    for tile in acceptance_tiles(counts, &[share], &[dist]) {
+    for tile in shape.acceptance(counts, share, dist) {
         let copies = live[tile as usize] as f64;
         if copies == 0. {
             continue;
@@ -816,12 +848,13 @@ fn completion_prob(
         weight += copies;
         counts[tile as usize] += 1;
         live[tile as usize] -= 1;
-        advance += copies / n_unseen * completion_prob(counts, live, share, n_unseen, k - 1, memo);
+        advance +=
+            copies / n_unseen * completion_prob(shape, counts, live, share, n_unseen, k - 1, memo);
         counts[tile as usize] -= 1;
         live[tile as usize] += 1;
     }
     let stay = (1. - weight / n_unseen).max(0.)
-        * completion_prob(counts, live, share, n_unseen, k - 1, memo);
+        * completion_prob(shape, counts, live, share, n_unseen, k - 1, memo);
 
     let res = advance + stay;
     memo.insert((*counts, k), res);
@@ -843,6 +876,7 @@ fn cell_completion(
     }
     let (mut counts_buf, mut live_buf) = (*counts, *live);
     let res = completion_prob(
+        &mut PlainShape,
         &mut counts_buf,
         &mut live_buf,
         share,
@@ -852,6 +886,35 @@ fn cell_completion(
     );
     cache.insert((*counts, share), res);
     res
+}
+
+/// Odds that `counts` reaches `share` within `horizon` draws,
+/// measured against an arbitrary [`GoalShape`].
+///
+/// This is the whole-hand form of [`completion_prob`]: one
+/// shape, no cells, and so none of the independence
+/// approximation that [`plan_score`] makes. It is what a goal
+/// with no plan tree — a yaku whose blocks are constrained — is
+/// scored with, and what the plain goal is scored with when the
+/// two must be compared on the same footing.
+pub fn shape_completion(
+    shape: &mut dyn GoalShape,
+    counts: &[u8; 34],
+    share: (u8, u8),
+    live: &[u8; 34],
+    unseen: u16,
+    horizon: u8,
+) -> f64 {
+    let (mut counts_buf, mut live_buf) = (*counts, *live);
+    completion_prob(
+        shape,
+        &mut counts_buf,
+        &mut live_buf,
+        share,
+        f64::from(unseen).max(1.),
+        horizon,
+        &mut HashMap::new(),
+    )
 }
 
 /// Probability that every cell of the plan reaches its share
