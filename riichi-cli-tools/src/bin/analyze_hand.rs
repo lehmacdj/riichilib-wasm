@@ -113,21 +113,28 @@ LEGEND:
                  familiar four-tile kanchan and eight-tile
                  ryanmen. Cells one draw from their share are
                  skipped, since their number only restates their
-                 live-copy count — --score=all shows them anyway,
-                 --score=plans and --score=share drop cell odds
-                 entirely. The trailing % on a plan row is that
-                 plan's odds against the best plan in the same
-                 group — a ratio, not a probability: cells are
-                 scored as if each had the draws to itself, so
-                 only the comparison is sound. --score=share
-                 divides by the group's total instead, so the
-                 column splits 100% across its exact plans; that
-                 reads the concentration of the field, but is no
-                 more a probability than the default, since the
-                 plans overlap (several complete on the same
-                 draws) and the set is only the plans on show, so
-                 the numbers move as view and slack options
-                 change what is listed
+                 live-copy count — 'all' shows them anyway
+  % (--score)    the trailing % on a plan row is that plan's odds
+                 against the best plan in the same group — a
+                 ratio, not a probability: cells are scored as if
+                 each had the draws to itself, so only the
+                 comparison is sound. 'split' divides by the
+                 group's total instead, so the column shares 100%
+                 out across its exact plans; that reads the
+                 concentration of the field, but is no more a
+                 probability than the default, since the plans
+                 overlap (several complete on the same draws) and
+                 the set is only the plans on show, so the
+                 numbers move as view and slack options change
+                 what is listed. 'cumulative' multiplies each row
+                 through the plans it is nested under, so a
+                 nested row is quoted against the hand rather
+                 than against its siblings
+  --score list   the score entries are comma-separated and
+                 independent: --score=split,all is the split
+                 percentage with every cell annotated, and bare
+                 --score means 'plans,cells'. --no-score (or
+                 --score=none) shows neither column
   imp=tiles×N    tiles that don't shorten the path but strictly
                  widen the weighted acceptance (second-order
                  improvement)
@@ -185,18 +192,34 @@ struct Args {
     #[arg(long, default_value_t = 6)]
     turn: u8,
 
-    /// Show the completion odds the plan ordering is based on:
-    /// 'cells' (the default when the flag is given bare) writes
-    /// each cell more than one draw from its share as the width
-    /// of a one-draw-away wait with the same odds, so the scale
-    /// is the familiar four-tile kanchan and eight-tile ryanmen;
-    /// 'all' annotates one-draw cells too, whose number is just
-    /// their live-copy count; 'plans' shows only the trailing
-    /// per-plan percentage; 'share' is 'plans' with those
-    /// percentages normalized to sum to 100% within a group
-    /// rather than quoted against its best plan
-    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "cells")]
-    score: Option<Score>,
+    /// Which completion odds to show, as a comma-separated list
+    /// attached with '=' (bare --score means 'plans,cells';
+    /// 'none' or --no-score shows nothing). 'plans' is the trailing per-plan
+    /// percentage, quoted against the best plan in the group;
+    /// 'split' normalizes those percentages to sum to 100%
+    /// within the group instead; 'cumulative' multiplies each
+    /// plan's percentage through the plans it is nested under.
+    /// 'cells' writes each cell more than one draw from its
+    /// share as the width of a one-draw-away wait with the same
+    /// odds, so the scale is the familiar four-tile kanchan and
+    /// eight-tile ryanmen; 'all' annotates one-draw cells too,
+    /// whose number is just their live-copy count
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        num_args = 0..=1,
+        // Without this a bare --score before the positional
+        // hand would swallow it as the score list.
+        require_equals = true,
+        default_missing_values = ["plans", "cells"],
+        conflicts_with = "no_score"
+    )]
+    score: Vec<ScoreKind>,
+
+    /// Show no completion odds at all. The same as --score=none
+    #[arg(long)]
+    no_score: bool,
 
     /// Dora indicators, as tiles (e.g. --dora 3m5p). Without
     /// them the analysis is simply dora-blind: every plan is
@@ -249,33 +272,73 @@ struct Args {
     slack: u8,
 }
 
+/// One entry of the `--score` list. The entries are
+/// independent: 'plans' and 'cells' turn on separate columns,
+/// and 'split' and 'cumulative' modify the plan percentage
+/// (turning it on if it wasn't).
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-enum Score {
-    /// Only the trailing per-plan percentage
+enum ScoreKind {
+    /// Nothing. Wins over every other entry in the list
+    None,
+    /// The trailing per-plan percentage, each plan quoted
+    /// against the best plan in the same group
     Plans,
-    /// As 'plans', but the percentages of a group's exact plans
-    /// are normalized to sum to 100% instead of being quoted
-    /// against the best of them
-    Share,
-    /// Per-plan percentage, plus the odds of every cell that is
-    /// more than one draw from its share
+    /// Normalize a group's plan percentages to sum to 100%
+    /// instead of quoting them against its best plan
+    Split,
+    /// Multiply each plan's percentage through the plans it is
+    /// nested under, so a nested row reads against the whole
+    /// hand rather than against its siblings
+    Cumulative,
+    /// The odds of every cell more than one draw from its share
     Cells,
     /// As 'cells', and also the one-draw cells whose odds are
     /// just their live-copy count restated
     All,
 }
 
+/// The `--score` list resolved into what to render. The default
+/// is silence: no plan percentages, no cell odds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Score {
+    /// Whether plan rows carry a trailing percentage.
+    plans: bool,
+    /// Normalize a group's percentages to sum to 100% rather
+    /// than quoting them against its best plan.
+    split: bool,
+    /// Carry each plan's percentage into the plans nested below
+    /// it as a multiplier.
+    cumulative: bool,
+    /// The smallest distance-from-share a cell must be at to be
+    /// annotated, or `None` to annotate no cells. One-draw cells
+    /// are derivable — the number is the count of live copies —
+    /// so they are noise unless asked for.
+    cells: Option<u8>,
+}
+
 impl Score {
-    /// Whether a cell that many draws from its share is worth
-    /// annotating. One-draw cells are derivable — the number is
-    /// the count of live copies — so they are noise unless asked
-    /// for.
-    const fn annotates(self, dist: u8) -> bool {
-        match self {
-            Self::Plans | Self::Share => false,
-            Self::Cells => dist >= 2,
-            Self::All => dist >= 1,
+    fn from_kinds(kinds: &[ScoreKind]) -> Self {
+        if kinds.contains(&ScoreKind::None) {
+            return Self::default();
         }
+        let mut score = Self::default();
+        for kind in kinds {
+            match kind {
+                ScoreKind::None => unreachable!("handled above"),
+                ScoreKind::Plans => score.plans = true,
+                ScoreKind::Split => (score.plans, score.split) = (true, true),
+                ScoreKind::Cumulative => (score.plans, score.cumulative) = (true, true),
+                ScoreKind::Cells => score.cells = Some(score.cells.map_or(2, |d| d.min(2))),
+                ScoreKind::All => score.cells = Some(1),
+            }
+        }
+        score
+    }
+
+    /// Whether a cell that many draws from its share is worth
+    /// annotating.
+    fn annotates(self, dist: u8) -> bool {
+        self.cells.is_some_and(|min| dist >= min)
     }
 }
 
@@ -664,7 +727,12 @@ fn main() {
         budget: slack,
         horizon,
         unseen: unseen_of(&live),
-        score: args.score,
+        score: if args.no_score {
+            Score::default()
+        } else {
+            Score::from_kinds(&args.score)
+        },
+        inherited: 1.,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -787,7 +855,11 @@ struct RenderOpts {
     /// and those tiles are still in the wall.
     unseen: u16,
     /// Which completion odds to show, if any.
-    score: Option<Score>,
+    score: Score,
+    /// Under `score.cumulative`, the product of the percentages
+    /// of the plans this subtree is nested under; 1.0 at the
+    /// root and whenever the modifier is off.
+    inherited: f64,
 }
 
 /// The views worth showing: by default, views serving only the
@@ -969,22 +1041,25 @@ fn render_group_plans(
     }
     // Exact plans are quoted against a denominator taken from
     // the same set: by default the best of them, so the column
-    // reads as "how much worse than the leader"; under
-    // --score=share their total, so the column splits 100%
-    // across the plans on show.
+    // reads as "how much worse than the leader"; under 'split'
+    // their total, so the column divides 100% between the plans
+    // on show. A lone plan needs neither — it is its own
+    // denominator — unless 'cumulative' has an inherited factor
+    // to carry into it.
     let n_exact = per_view
         .iter()
         .flat_map(|plans| plans.iter().filter(|p| p.slack == 0))
         .count();
     let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
-    let denom = (opts.score.is_some() && n_exact > 1)
+    let worth_quoting = n_exact > 1 || (opts.score.cumulative && opts.inherited < 1.);
+    let denom = (opts.score.plans && worth_quoting)
         .then(|| {
             let odds = views
                 .iter()
                 .zip(&per_view)
                 .flat_map(|(v, plans)| plans.iter().filter(|p| p.slack == 0).map(|p| (&v.nodes, p)))
                 .map(|(nodes, p)| scorer.completion(nodes, p));
-            if opts.score == Some(Score::Share) {
+            if opts.score.split {
                 odds.sum()
             } else {
                 odds.fold(0_f64, f64::max)
@@ -1022,13 +1097,22 @@ fn render_plan_row(
     indent_level: usize,
     opts: RenderOpts,
     // This plan's completion odds over the group's denominator
-    // — the best plan shown, or under --score=share the total
-    // over the plans shown — if scores are being shown.
+    // — the best plan shown, or under 'split' the total over the
+    // plans shown — if scores are being shown.
     ratio: Option<f64>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    // Under 'cumulative' a nested plan is quoted against the
+    // whole hand, so this row's odds multiply into everything
+    // below it. A slack plan carries no ratio of its own and so
+    // passes the factor through unchanged.
     let child_opts = RenderOpts {
         budget: opts.budget - plan.slack,
+        inherited: if opts.score.cumulative {
+            opts.inherited * ratio.unwrap_or(1.)
+        } else {
+            1.
+        },
         ..opts
     };
     let goal_prefix = if goals.len() > 1 {
@@ -1058,7 +1142,9 @@ fn render_plan_row(
         )
     };
     let odds = match ratio {
-        Some(r) => opts.color.neutral(format!("  {:.0}%", r * 100.)),
+        Some(r) => opts
+            .color
+            .neutral(format!("  {:.0}%", r * opts.inherited * 100.)),
         None => String::new(),
     };
     let _ = writeln!(
@@ -1244,7 +1330,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     };
     // A cut cell owes nothing and a finished one is already
     // there; only a cell with work left has odds worth stating.
-    if share == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
+    if share == (0, 0) || !opts.score.annotates(dist) {
         return token;
     }
     let wait = node_wait_equivalent(node, share, &opts.live, opts.unseen, opts.horizon);
@@ -1337,7 +1423,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
     // cells, so shape mode can be read without plans.
     let odds = |m: u8, p: u8| {
         let dist = shape_distance(&counts, m, p);
-        if (m, p) == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
+        if (m, p) == (0, 0) || !opts.score.annotates(dist) {
             return String::new();
         }
         let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.unseen, opts.horizon);
@@ -1509,7 +1595,8 @@ mod tests {
             budget: 0,
             horizon: DEFAULT_PLAN_HORIZON,
             unseen: unseen_of(&live),
-            score: None,
+            score: Score::default(),
+            inherited: 1.,
         };
         let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
         let goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts);
@@ -1636,7 +1723,8 @@ mod tests {
             budget: slack,
             horizon: DEFAULT_PLAN_HORIZON,
             unseen: unseen_of(&live),
-            score: None,
+            score: Score::default(),
+            inherited: 1.,
         };
         render_group(&mut out, &root, 0, opts, None);
         out
@@ -1659,7 +1747,8 @@ mod tests {
             budget: 0,
             horizon: DEFAULT_PLAN_HORIZON,
             unseen: unseen_of(&live),
-            score: Some(score),
+            score,
+            inherited: 1.,
         };
         render_group(&mut out, &root, 0, opts, None);
         out
@@ -1675,18 +1764,64 @@ mod tests {
     }
 
     #[test]
-    fn share_scoring_splits_a_group_instead_of_quoting_its_leader() {
+    fn split_scoring_divides_a_group_instead_of_quoting_its_leader() {
         // Two uneven exact plans, so summing and maxing differ.
-        let leader = plan_percentages(&render_scored("44578m", 2, 0, Score::Plans));
+        let kinds = |k: &[ScoreKind]| Score::from_kinds(k);
+        let leader = plan_percentages(&render_scored("44578m", 2, 0, kinds(&[ScoreKind::Plans])));
         assert_eq!(leader.len(), 2, "{leader:?}");
         assert_eq!(leader.iter().copied().max(), Some(100), "{leader:?}");
-        let share = plan_percentages(&render_scored("44578m", 2, 0, Score::Share));
-        assert_eq!(share.len(), 2, "{share:?}");
-        let total: u32 = share.iter().sum();
-        assert!((99..=101).contains(&total), "{share:?} sums to {total}");
+        let split = plan_percentages(&render_scored("44578m", 2, 0, kinds(&[ScoreKind::Split])));
+        assert_eq!(split.len(), 2, "{split:?}");
+        let total: u32 = split.iter().sum();
+        assert!((99..=101).contains(&total), "{split:?} sums to {total}");
         assert!(
-            share[0] > share[1],
-            "the leader keeps the larger share: {share:?}"
+            split[0] > split[1],
+            "the leader keeps the larger split: {split:?}"
+        );
+    }
+
+    #[test]
+    fn score_kinds_are_independent_switches() {
+        assert_eq!(Score::from_kinds(&[]), Score::default());
+        let bare = Score::from_kinds(&[ScoreKind::Plans, ScoreKind::Cells]);
+        assert!(bare.plans && !bare.split && !bare.cumulative);
+        assert!(!bare.annotates(1) && bare.annotates(2));
+        let all = Score::from_kinds(&[ScoreKind::All]);
+        assert!(!all.plans, "cell odds do not drag in the plan column");
+        assert!(all.annotates(1) && all.annotates(2));
+        // Both modifiers imply the column they modify.
+        let modifiers = Score::from_kinds(&[ScoreKind::Split, ScoreKind::Cumulative]);
+        assert!(modifiers.plans && modifiers.split && modifiers.cumulative);
+        // 'none' wins wherever it appears in the list.
+        assert_eq!(
+            Score::from_kinds(&[ScoreKind::All, ScoreKind::None]),
+            Score::default()
+        );
+    }
+
+    #[test]
+    fn cumulative_scoring_multiplies_through_the_nesting() {
+        let hand = "1345678m2456p9s11z";
+        let flat = plan_percentages(&render_scored(
+            hand,
+            4,
+            1,
+            Score::from_kinds(&[ScoreKind::Plans]),
+        ));
+        let deep = plan_percentages(&render_scored(
+            hand,
+            4,
+            1,
+            Score::from_kinds(&[ScoreKind::Plans, ScoreKind::Cumulative]),
+        ));
+        assert_eq!(flat.len(), deep.len(), "{flat:?} vs {deep:?}");
+        assert!(
+            flat.iter().zip(&deep).any(|(f, d)| d < f),
+            "nesting under a sub-100% plan must shrink the row: {flat:?} vs {deep:?}"
+        );
+        assert!(
+            flat.iter().zip(&deep).all(|(f, d)| d <= f),
+            "a cumulative row is never larger than its group-local one: {flat:?} vs {deep:?}"
         );
     }
 
