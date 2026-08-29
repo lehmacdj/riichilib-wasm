@@ -1,9 +1,10 @@
 use clap::{Parser, ValueEnum};
 use riichi::algo::structure::{
-    Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_slack, cell_wait_equivalent,
-    enumerate_plans_multi, node_wait_equivalent, plan_completion, shape_distance,
-    shape_stats_with_live,
+    Block, Node, Plan, PlanScorer, TileGroup, View, ViewStyle, analyze_hand_slack,
+    analyze_hand_with_live, cell_wait_equivalent, enumerate_plans_multi, node_wait_equivalent,
+    shape_distance, shape_stats_with_live, unseen_of,
 };
+use riichi::algo::yaku::{Yaku, count_dora, points};
 use riichi::hand::hand;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
@@ -74,6 +75,20 @@ LEGEND:
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
                  complement to the plan tree
+  Value          the goals the hand can aim at, best expected
+                 value first: the plain shape goal, plus each
+                 yaku whose restricted hand is within
+                 --yaku-slack tiles of it. A yaku goal is the
+                 ordinary analysis of the hand with the tiles it
+                 forbids struck out, so 'away' is the price of
+                 aiming at it. 'odds' is that goal's best plan
+                 completing within the draws left, 'ev' is odds
+                 times points. Goals beating the plain goal get
+                 their own tree below. Value is blind to what it
+                 has not been told: no --dora means no dora, and
+                 yakuhai, chanta, toitoi, ittsu and the sanshoku
+                 family are not modelled at all, so every figure
+                 is a floor. --no-value ranks on speed alone
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
@@ -158,6 +173,37 @@ struct Args {
     /// per-plan percentage
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "cells")]
     score: Option<Score>,
+
+    /// Dora indicators, as tiles (e.g. --dora 3m5p). Without
+    /// them the analysis is simply dora-blind: every plan is
+    /// valued as if it held none
+    #[arg(long)]
+    dora: Option<String>,
+
+    /// Value the hand as one you intend to open. Costs the
+    /// riichi han the closed assumption grants, and scores the
+    /// flushes one lower. Does not yet change completion odds —
+    /// calls are not modelled
+    #[arg(long)]
+    open: bool,
+
+    /// Ignore value entirely and rank on speed alone, as when
+    /// all that matters is reaching tenpai
+    #[arg(long)]
+    no_value: bool,
+
+    /// Analyse this yaku whatever it costs, bypassing the slack
+    /// and value filters (e.g. --yaku chinitsu(s)). Repeatable;
+    /// a bare 'honitsu' or 'chinitsu' means every suit
+    #[arg(long)]
+    yaku: Vec<String>,
+
+    /// How many tiles over the plain goal's distance a yaku goal
+    /// may cost before it is dropped unanalysed. Generous by
+    /// design: cheap goals are filtered afterwards on value, so
+    /// this only bounds the work
+    #[arg(long, default_value_t = 4)]
+    yaku_slack: u8,
 
     /// Slack budget for upside: interpretations and plans up to
     /// this many tiles over the optimal distance surface as
@@ -253,6 +299,198 @@ fn default_goal(count: u8) -> (u8, u8) {
     (mg, pg)
 }
 
+/// One goal the hand can aim at: the plain shape goal, or a
+/// yaku goal, whose tiles are the hand restricted to what that
+/// yaku can use. A restricted hand is a smaller hand, so its
+/// distance is the price of aiming at the yaku and every other
+/// number falls out of the ordinary analysis of it.
+struct ValueGoal {
+    yaku: Option<Yaku>,
+    root: TileGroup,
+    /// Copies of each tile still out *and usable by this goal*.
+    /// A yaku restricts the draws that help as much as the tiles
+    /// already held, so its unusable tiles are dead: zero here.
+    live: [u8; 34],
+    distance: u8,
+    han: u8,
+    points: i32,
+    /// Completion odds of this goal's best exact plan.
+    odds: f64,
+    /// Named on the command line, so shown whatever it costs.
+    forced: bool,
+}
+
+impl ValueGoal {
+    fn name(&self) -> String {
+        self.yaku.map_or_else(|| "plain".to_owned(), Yaku::name)
+    }
+
+    fn ev(&self) -> f64 {
+        self.odds * f64::from(self.points)
+    }
+}
+
+/// The completion odds of a group's best exact plan — the speed
+/// half of the value comparison.
+///
+/// Comparing this across goals is rougher than comparing plans
+/// within one: the odds are a product over cells scored as if
+/// each had the draws to itself, and a distant goal has more
+/// unfinished cells for that error to accumulate over. It
+/// flatters slow goals, so read a close EV race as a tie.
+fn best_completion(tg: &TileGroup, opts: RenderOpts) -> f64 {
+    let views = visible_views(tg, opts.all_views, None, opts.slack > 0);
+    let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
+    if lists.is_empty() {
+        return 0.;
+    }
+    let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
+    enumerate_plans_multi(
+        &lists,
+        &tg.goals,
+        &opts.live,
+        opts.unseen,
+        opts.budget,
+        opts.horizon,
+    )
+    .iter()
+    .zip(&views)
+    .flat_map(|(plans, view)| {
+        plans
+            .iter()
+            .filter(|p| p.goal != (0, 0) && p.slack == 0)
+            .map(move |p| (&view.nodes, p))
+    })
+    .map(|(nodes, p)| scorer.completion(nodes, p))
+    .fold(0., f64::max)
+}
+
+/// Every goal worth pricing: the plain one, plus each yaku whose
+/// restricted hand is within `yaku_slack` tiles of the plain
+/// distance, plus any named on the command line however far off
+/// they are.
+fn value_goals(
+    tehai: &[u8; 34],
+    plain: TileGroup,
+    mg: u8,
+    pg: u8,
+    style: ViewStyle,
+    args: &Args,
+    opts: RenderOpts,
+) -> Vec<ValueGoal> {
+    let closed = !args.open;
+    let dora_indicators: Vec<u8> = args
+        .dora
+        .as_deref()
+        .and_then(|s| hand(s).ok())
+        .map(|counts| {
+            (0..34_u8)
+                .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let forced: Vec<Yaku> = args
+        .yaku
+        .iter()
+        .filter_map(|name| Yaku::parse(name))
+        .flatten()
+        .collect();
+
+    let plain_distance = plain.stats.distance;
+    // A closed hand can always riichi, so the plain goal is
+    // never worth nothing. An open one cannot: with no yaku
+    // there is no legal win, however fast the shape. Dora do
+    // not rescue it — they are not a yaku.
+    let base_han = u8::from(closed) + count_dora(tehai, &dora_indicators);
+    let mut goals = vec![ValueGoal {
+        odds: best_completion(&plain, opts),
+        yaku: None,
+        live: opts.live,
+        distance: plain_distance,
+        han: base_han,
+        points: if closed { points(base_han) } else { 0 },
+        root: plain,
+        forced: false,
+    }];
+
+    for yaku in Yaku::all() {
+        let tiles = yaku.restrict(tehai);
+        let distance = shape_distance(&tiles, mg, pg);
+        let forced = forced.contains(&yaku);
+        if !forced && distance > plain_distance.saturating_add(args.yaku_slack) {
+            continue;
+        }
+        let mut live = opts.live;
+        for (tile, copies) in live.iter_mut().enumerate() {
+            if !yaku.allows(tile as u8) {
+                *copies = 0;
+            }
+        }
+        let goal_opts = RenderOpts { live, ..opts };
+        let root = analyze_hand_with_live(&tiles, mg, pg, style, args.slack.min(1), &live);
+        // Dora among the tiles this goal can actually use.
+        let han = yaku.han(closed) + u8::from(closed) + count_dora(&tiles, &dora_indicators);
+        goals.push(ValueGoal {
+            odds: best_completion(&root, goal_opts),
+            yaku: Some(yaku),
+            live,
+            distance,
+            han,
+            points: points(han),
+            root,
+            forced,
+        });
+    }
+    goals.sort_by(|a, b| b.ev().total_cmp(&a.ev()));
+    goals
+}
+
+/// The value table: one row per goal considered, best expected
+/// value first.
+fn render_value_table(out: &mut String, goals: &[ValueGoal], args: &Args, opts: RenderOpts) {
+    let style = opts.color;
+    let context = [
+        Some(if args.open { "open" } else { "closed, riichi" }.to_owned()),
+        args.dora.as_ref().map(|d| format!("dora {d}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
+    let _ = writeln!(
+        out,
+        "Value ({context}){}",
+        if args.dora.is_none() {
+            style.neutral("  [no dora given: every goal priced without dora]")
+        } else {
+            String::new()
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  {:<14}{:>5}{:>8}{:>6}{:>8}{:>9}",
+        "goal", "away", "odds", "han", "points", "ev"
+    );
+    for goal in goals {
+        let note = match (goal.forced, goal.points) {
+            (_, 0) => "  no yaku: an open hand cannot win on dora alone",
+            (true, _) => "  (asked for)",
+            _ => "",
+        };
+        let _ = writeln!(
+            out,
+            "  {:<14}{:>5}{:>7.1}%{:>6}{:>8}{:>9.0}{}",
+            goal.name(),
+            goal.distance,
+            goal.odds * 100.,
+            goal.han,
+            goal.points,
+            goal.ev(),
+            style.neutral(note),
+        );
+    }
+}
+
 fn main() {
     let args = Args::parse();
 
@@ -292,6 +530,7 @@ fn main() {
         slack,
         budget: slack,
         horizon,
+        unseen: unseen_of(&live),
         score: args.score,
     };
     let mut out = String::new();
@@ -308,7 +547,51 @@ fn main() {
             format!("  ({} tile(s) away)", root.stats.distance)
         }
     );
-    render_group(&mut out, &root, 0, opts, None);
+    if args.no_value {
+        render_group(&mut out, &root, 0, opts, None);
+        print!("{out}");
+        return;
+    }
+
+    let goals = value_goals(&tehai, root, mg, pg, style, &args, opts);
+    render_value_table(&mut out, &goals, &args, opts);
+    // The plain goal always renders: it is the hand you have.
+    // A yaku goal earns its tree by beating the plain goal's
+    // expected value, or by being asked for.
+    let plain_ev = goals
+        .iter()
+        .find(|g| g.yaku.is_none())
+        .map_or(0., ValueGoal::ev);
+    for goal in &goals {
+        let shown = goal.yaku.is_none() || goal.forced || goal.ev() > plain_ev;
+        if !shown {
+            continue;
+        }
+        let _ = writeln!(out);
+        if let Some(yaku) = goal.yaku {
+            let _ = writeln!(
+                out,
+                "{}",
+                opts.color.emphasis(format!(
+                    "Aiming at {}: {} tile(s) away, {} han, {} points{}",
+                    yaku.name(),
+                    goal.distance,
+                    goal.han,
+                    goal.points,
+                    if args.open {
+                        ""
+                    } else {
+                        " (needs to stay closed for the riichi han)"
+                    },
+                )),
+            );
+        }
+        let goal_opts = RenderOpts {
+            live: goal.live,
+            ..opts
+        };
+        render_group(&mut out, &goal.root, 0, goal_opts, None);
+    }
     print!("{out}");
 }
 
@@ -330,6 +613,10 @@ struct RenderOpts {
     /// Draws left in the hand, used to order plans by how
     /// likely they are to complete in the time available.
     horizon: u8,
+    /// Tiles not yet seen. Held apart from `live` because a
+    /// yaku goal zeroes the live count of tiles it cannot use,
+    /// and those tiles are still in the wall.
+    unseen: u16,
     /// Which completion odds to show, if any.
     score: Option<Score>,
 }
@@ -489,16 +776,22 @@ fn render_group_plans(
     opts: RenderOpts,
 ) {
     let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view: Vec<Vec<Plan>> =
-        enumerate_plans_multi(&lists, goals, &opts.live, opts.budget, opts.horizon)
+    let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(
+        &lists,
+        goals,
+        &opts.live,
+        opts.unseen,
+        opts.budget,
+        opts.horizon,
+    )
+    .into_iter()
+    .map(|plans| {
+        plans
             .into_iter()
-            .map(|plans| {
-                plans
-                    .into_iter()
-                    .filter(|p| p.goal != (0, 0))
-                    .collect::<Vec<Plan>>()
-            })
-            .collect();
+            .filter(|p| p.goal != (0, 0))
+            .collect::<Vec<Plan>>()
+    })
+    .collect();
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
             render_nodes(out, &v.nodes, indent_level, opts);
@@ -511,23 +804,20 @@ fn render_group_plans(
         .iter()
         .flat_map(|plans| plans.iter().filter(|p| p.slack == 0))
         .count();
+    let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
     let best = (opts.score.is_some() && n_exact > 1)
         .then(|| {
             views
                 .iter()
                 .zip(&per_view)
-                .flat_map(|(v, plans)| {
-                    plans
-                        .iter()
-                        .filter(|p| p.slack == 0)
-                        .map(|p| plan_completion(&v.nodes, p, &opts.live, opts.horizon))
-                })
+                .flat_map(|(v, plans)| plans.iter().filter(|p| p.slack == 0).map(|p| (&v.nodes, p)))
+                .map(|(nodes, p)| scorer.completion(nodes, p))
                 .fold(0_f64, f64::max)
         })
         .filter(|&b| b > 0.);
     for (v, plans) in views.iter().zip(&per_view) {
         for plan in plans.iter().filter(|p| p.slack == 0) {
-            let ratio = best.map(|b| plan_completion(&v.nodes, plan, &opts.live, opts.horizon) / b);
+            let ratio = best.map(|b| scorer.completion(&v.nodes, plan) / b);
             render_plan_row(out, &v.nodes, plan, goals, indent_level, opts, ratio);
         }
     }
@@ -672,7 +962,14 @@ fn sole_committed_plan(
 ) -> Option<(&[Node], Plan)> {
     let views = visible_views(tg, opts.all_views, Some(share), opts.slack > 0);
     let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view = enumerate_plans_multi(&lists, &[share], &opts.live, opts.budget, opts.horizon);
+    let per_view = enumerate_plans_multi(
+        &lists,
+        &[share],
+        &opts.live,
+        opts.unseen,
+        opts.budget,
+        opts.horizon,
+    );
     let mut found: Option<(&[Node], Plan)> = None;
     for (view, plans) in views.iter().zip(per_view) {
         for plan in plans {
@@ -773,7 +1070,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     if share == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
         return token;
     }
-    let wait = node_wait_equivalent(node, share, &opts.live, opts.horizon);
+    let wait = node_wait_equivalent(node, share, &opts.live, opts.unseen, opts.horizon);
     format!("{token}{}", opts.color.neutral(format!("≈{wait:.1}")))
 }
 
@@ -866,7 +1163,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
         if (m, p) == (0, 0) || !opts.score.is_some_and(|s| s.annotates(dist)) {
             return String::new();
         }
-        let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.horizon);
+        let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.unseen, opts.horizon);
         format!("≈{wait:.1}")
     };
     let goals = tg
@@ -1019,6 +1316,73 @@ mod tests {
     use super::*;
     use riichi::algo::structure::DEFAULT_PLAN_HORIZON;
 
+    fn value_table(argv: &[&str]) -> String {
+        let args = Args::parse_from(std::iter::once("analyze_hand").chain(argv.iter().copied()));
+        let tehai = hand(&args.hand).unwrap();
+        let mut live = [0_u8; 34];
+        for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+            *l = 4_u8.saturating_sub(c);
+        }
+        let opts = RenderOpts {
+            color: ColorStyle::disabled(),
+            all_views: false,
+            mode: Mode::Plan,
+            live,
+            slack: 0,
+            budget: 0,
+            horizon: DEFAULT_PLAN_HORIZON,
+            unseen: unseen_of(&live),
+            score: None,
+        };
+        let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+        let goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts);
+        let mut out = String::new();
+        render_value_table(&mut out, &goals, &args, opts);
+        out
+    }
+
+    #[test]
+    fn tanyao_outranks_the_plain_goal_when_it_costs_nothing() {
+        // Every tile is already a simple, so aiming at tanyao
+        // restricts nothing: same distance, one more han.
+        // Slack 0: only goals as close as the plain one,
+        // which keeps the test to two analyses.
+        let out = value_table(&["23445m234p33667s", "--yaku-slack", "0"]);
+        let rows: Vec<&str> = out.lines().skip(2).collect();
+        assert!(rows[0].contains("tanyao"), "{out}");
+        assert!(rows[1].contains("plain"), "{out}");
+    }
+
+    #[test]
+    fn an_open_hand_with_no_yaku_is_worth_nothing() {
+        let out = value_table(&[
+            "23445m234p33667s",
+            "--open",
+            "--dora",
+            "1m",
+            "--yaku-slack",
+            "0",
+        ]);
+        let plain = out.lines().find(|l| l.contains("plain")).unwrap();
+        assert!(plain.contains("no yaku"), "{out}");
+        // Closed, the same hand can always riichi.
+        let closed = value_table(&["23445m234p33667s", "--dora", "1m", "--yaku-slack", "0"]);
+        let plain = closed.lines().find(|l| l.contains("plain")).unwrap();
+        assert!(!plain.contains("no yaku"), "{closed}");
+    }
+
+    #[test]
+    fn a_named_yaku_is_analysed_however_far_off_it_is() {
+        let hand_str = "3m123456p2278s11z";
+        assert!(
+            !value_table(&[hand_str]).contains("chinitsu"),
+            "chinitsu is far too distant to volunteer"
+        );
+        let forced = value_table(&[hand_str, "--yaku", "chinitsu(p)"]);
+        assert!(forced.contains("chinitsu(p)"), "{forced}");
+        assert!(forced.contains("(asked for)"), "{forced}");
+    }
+
     fn render_slack(
         hand_str: &str,
         mg: u8,
@@ -1042,6 +1406,7 @@ mod tests {
             slack,
             budget: slack,
             horizon: DEFAULT_PLAN_HORIZON,
+            unseen: unseen_of(&live),
             score: None,
         };
         render_group(&mut out, &root, 0, opts, None);

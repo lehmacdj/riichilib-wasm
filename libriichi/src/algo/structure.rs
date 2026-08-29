@@ -280,7 +280,15 @@ pub fn shape_stats_with_live(counts: &[u8; 34], goals: &[(u8, u8)], live: &[u8; 
         .collect();
     let distance = dists.iter().copied().min().unwrap_or(0);
 
-    let acceptance = acceptance_tiles(&mut counts, goals, &dists);
+    // A tile with no copies left cannot be drawn, so it is not
+    // acceptance however much it would help. This matters
+    // beyond the obvious case of holding all four: a goal that
+    // restricts which tiles it can use marks the rest dead by
+    // zeroing their live count.
+    let acceptance: Vec<u8> = acceptance_tiles(&mut counts, goals, &dists)
+        .into_iter()
+        .filter(|&tile| live[tile as usize] > 0)
+        .collect();
     let acceptance_count = weigh(&acceptance, live);
 
     let mut improvements = Vec::new();
@@ -507,9 +515,16 @@ fn node_tiles(node: &Node) -> Vec<u8> {
 /// plans, which tells the caller this view cannot serve that
 /// goal. Within a goal, plans are ordered by [`plan_cmp`].
 pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8; 34]) -> Vec<Plan> {
-    enumerate_plans_multi(&[nodes], goals, live, 0, DEFAULT_PLAN_HORIZON)
-        .pop()
-        .unwrap_or_default()
+    enumerate_plans_multi(
+        &[nodes],
+        goals,
+        live,
+        unseen_of(live),
+        0,
+        DEFAULT_PLAN_HORIZON,
+    )
+    .pop()
+    .unwrap_or_default()
 }
 
 /// Candidate shares for every node, restricted to those a plan
@@ -563,6 +578,7 @@ pub fn enumerate_plans_multi(
     lists: &[&[Node]],
     goals: &[(u8, u8)],
     live: &[u8; 34],
+    unseen: u16,
     slack: u8,
     horizon: u8,
 ) -> Vec<Vec<Plan>> {
@@ -582,7 +598,7 @@ pub fn enumerate_plans_multi(
         .collect();
     let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
 
-    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
+    let n_unseen = f64::from(unseen).max(1.);
     let mut cache = CellCache::new();
     let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
     let mut per_list_counts: Vec<Vec<[u8; 34]>> = Vec::with_capacity(lists.len());
@@ -737,6 +753,22 @@ pub const DEFAULT_PLAN_HORIZON: u8 = 12;
 /// across the plans of one view, so this does most of the work.
 type CellCache = HashMap<([u8; 34], (u8, u8)), f64>;
 
+/// How far a cell may be from its share before the analyzer
+/// declines to score it.
+///
+/// The recursion's state space is every multiset of tiles the
+/// cell might pick up on the way, so it grows sharply with the
+/// distance left: four draws out is cheap, eight is not.
+///
+/// Past the limit the answer is 0 rather than an estimate. That
+/// is a strict lower bound, and the choice is deliberate: a
+/// cheap estimate has to assume the cell stays as wide as it is
+/// now, which is wildly optimistic for a cell that far out — it
+/// ranked a goal six draws away above one two draws away. An
+/// honest zero costs only that such plans sort last, which is
+/// where they belong, and it cannot invert an ordering.
+const MAX_EXACT_DISTANCE: u8 = 4;
+
 /// Probability that a cell holding `counts` reaches `share`
 /// within `k` draws, drawing uniformly from `n_unseen` tiles
 /// of which `live` gives the copies of each type still out.
@@ -765,9 +797,9 @@ fn completion_prob(
     if dist == 0 {
         return 1.;
     }
-    // Out of draws, or further from the share than the draws
-    // remaining could possibly cover.
-    if k == 0 || dist > k {
+    // Out of draws, further from the share than the draws left
+    // could cover, or further out than we are willing to score.
+    if k == 0 || dist > k || dist > MAX_EXACT_DISTANCE {
         return 0.;
     }
     if let Some(&hit) = memo.get(&(*counts, k)) {
@@ -846,6 +878,64 @@ fn plan_score(
         .product()
 }
 
+/// Scores plans, reusing one cell cache across every plan it is
+/// asked about.
+///
+/// Cells recur relentlessly — the same block appears in most of
+/// a view's plans, and most plans of a goal share most of their
+/// cells — so a scorer that outlives a single question does far
+/// less work than repeated calls to the standalone functions,
+/// each of which starts from an empty cache.
+pub struct PlanScorer {
+    live: [u8; 34],
+    n_unseen: f64,
+    horizon: u8,
+    cache: CellCache,
+}
+
+impl PlanScorer {
+    /// `unseen` is every tile you might still draw, which is not
+    /// the sum of `live` when a goal has marked tiles unusable;
+    /// see [`unseen_of`].
+    pub fn new(live: &[u8; 34], unseen: u16, horizon: u8) -> Self {
+        Self {
+            live: *live,
+            n_unseen: f64::from(unseen).max(1.),
+            horizon,
+            cache: CellCache::new(),
+        }
+    }
+
+    /// See [`plan_completion`].
+    pub fn completion(&mut self, nodes: &[Node], plan: &Plan) -> f64 {
+        plan.shares
+            .iter()
+            .zip(nodes)
+            .map(|(&share, node)| self.wait_odds(&counts_of(&node_tiles(node)), share))
+            .product()
+    }
+
+    /// See [`cell_wait_equivalent`].
+    pub fn wait_equivalent(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
+        let odds = self.wait_odds(counts, share);
+        if odds >= 1. {
+            return self.n_unseen;
+        }
+        self.n_unseen * (1. - (1. - odds).powf(1. / self.horizon.max(1) as f64))
+    }
+
+    fn wait_odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
+        cell_completion(
+            counts,
+            share,
+            &self.live,
+            self.n_unseen,
+            self.horizon,
+            &mut self.cache,
+        )
+    }
+}
+
 /// A cell's completion odds expressed as the width of a
 /// one-draw-away wait with the same odds over `horizon` draws.
 ///
@@ -863,42 +953,42 @@ pub fn cell_wait_equivalent(
     counts: &[u8; 34],
     share: (u8, u8),
     live: &[u8; 34],
+    unseen: u16,
     horizon: u8,
 ) -> f64 {
-    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
-    let odds = cell_completion(
-        counts,
-        share,
-        live,
-        n_unseen,
-        horizon,
-        &mut CellCache::new(),
-    );
-    if odds >= 1. {
-        return n_unseen;
-    }
-    n_unseen * (1. - (1. - odds).powf(1. / horizon.max(1) as f64))
+    PlanScorer::new(live, unseen, horizon).wait_equivalent(counts, share)
 }
 
 /// [`cell_wait_equivalent`] for the tiles of one node.
-pub fn node_wait_equivalent(node: &Node, share: (u8, u8), live: &[u8; 34], horizon: u8) -> f64 {
-    cell_wait_equivalent(&counts_of(&node_tiles(node)), share, live, horizon)
+pub fn node_wait_equivalent(
+    node: &Node,
+    share: (u8, u8),
+    live: &[u8; 34],
+    unseen: u16,
+    horizon: u8,
+) -> f64 {
+    cell_wait_equivalent(&counts_of(&node_tiles(node)), share, live, unseen, horizon)
+}
+
+/// Tiles you might still draw, when every remaining copy is one
+/// you could use. Callers whose `live` has been masked — a goal
+/// that forbids some tiles zeroes them — must pass the true wall
+/// size instead, or every draw looks likelier than it is.
+pub fn unseen_of(live: &[u8; 34]) -> u16 {
+    live.iter().map(|&c| u16::from(c)).sum()
 }
 
 /// The plan's own completion odds — the product [`plan_score`]
 /// sorts on. Meaningful only as a ratio against the other plans
 /// over the same cells; see [`plan_score`] for why.
-pub fn plan_completion(nodes: &[Node], plan: &Plan, live: &[u8; 34], horizon: u8) -> f64 {
-    let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
-    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
-    plan_score(
-        plan,
-        &child_counts,
-        live,
-        n_unseen,
-        horizon,
-        &mut CellCache::new(),
-    )
+pub fn plan_completion(
+    nodes: &[Node],
+    plan: &Plan,
+    live: &[u8; 34],
+    unseen: u16,
+    horizon: u8,
+) -> f64 {
+    PlanScorer::new(live, unseen, horizon).completion(nodes, plan)
 }
 
 /// Order of two scored plans serving the same goal, best first:
@@ -1276,6 +1366,28 @@ pub fn analyze_hand_slack(
     style: ViewStyle,
     slack: u8,
 ) -> TileGroup {
+    analyze_hand_with_live(tiles, mg, pg, style, slack, &live_counts(tiles))
+}
+
+/// [`analyze_hand_slack`] with the remaining copies supplied
+/// rather than derived from `tiles`.
+///
+/// Two callers need this. One holds more tiles than it is
+/// analysing — a sub-hand's live counts must account for the
+/// whole hand — and one is analysing a hand under a restriction
+/// that also binds its future draws: zeroing the live count of a
+/// tile the goal cannot use stops it being counted as
+/// acceptance, which is what makes a yaku goal mean "reach this
+/// with tiles the yaku allows" rather than "reach this from
+/// these tiles".
+pub fn analyze_hand_with_live(
+    tiles: &[u8; 34],
+    mg: u8,
+    pg: u8,
+    style: ViewStyle,
+    slack: u8,
+    live: &[u8; 34],
+) -> TileGroup {
     let suit_res = [
         decompose_suit(&tiles[0..9], false, 0),
         decompose_suit(&tiles[9..18], false, 9),
@@ -1329,13 +1441,12 @@ pub fn analyze_hand_slack(
         }
     }
     let goals = vec![(mg, pg)];
-    let live = live_counts(tiles);
     let nodes = build_tile_group(
         global_tiles.clone(),
         interpretations.into_iter().collect(),
         &goals,
         &[],
-        &live,
+        live,
         style,
     );
 
@@ -1344,7 +1455,7 @@ pub fn analyze_hand_slack(
     {
         return *tg.clone();
     }
-    let stats = shape_stats_with_live(tiles, &goals, &live);
+    let stats = shape_stats_with_live(tiles, &goals, live);
     let root_view = View {
         nodes,
         goals: goals.clone(),
@@ -2041,7 +2152,7 @@ mod tests {
             .map(|n| counts_of(&node_tiles(n)))
             .collect();
         let live = live_counts(&tiles);
-        let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>();
+        let n_unseen = f64::from(unseen_of(&live));
         let mut cache = CellCache::new();
         let scores: Vec<f64> = plans
             .iter()
@@ -2343,7 +2454,14 @@ mod tests {
         let root = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1);
         let live = live_counts(&tiles);
         let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
-        let per_view = enumerate_plans_multi(&lists, &root.goals, &live, 1, DEFAULT_PLAN_HORIZON);
+        let per_view = enumerate_plans_multi(
+            &lists,
+            &root.goals,
+            &live,
+            unseen_of(&live),
+            1,
+            DEFAULT_PLAN_HORIZON,
+        );
 
         let imp: BTreeSet<u8> = root.stats.improvements.iter().copied().collect();
         let exact_acc: BTreeSet<u8> = per_view
