@@ -114,12 +114,20 @@ LEGEND:
                  ryanmen. Cells one draw from their share are
                  skipped, since their number only restates their
                  live-copy count — --score=all shows them anyway,
-                 --score=plans drops cell odds entirely. The
-                 trailing % on a plan row is that plan's odds
-                 against the best plan in the same group — a
-                 ratio, not a probability: cells are scored as if
-                 each had the draws to itself, so only the
-                 comparison is sound
+                 --score=plans and --score=share drop cell odds
+                 entirely. The trailing % on a plan row is that
+                 plan's odds against the best plan in the same
+                 group — a ratio, not a probability: cells are
+                 scored as if each had the draws to itself, so
+                 only the comparison is sound. --score=share
+                 divides by the group's total instead, so the
+                 column splits 100% across its exact plans; that
+                 reads the concentration of the field, but is no
+                 more a probability than the default, since the
+                 plans overlap (several complete on the same
+                 draws) and the set is only the plans on show, so
+                 the numbers move as view and slack options
+                 change what is listed
   imp=tiles×N    tiles that don't shorten the path but strictly
                  widen the weighted acceptance (second-order
                  improvement)
@@ -184,7 +192,9 @@ struct Args {
     /// is the familiar four-tile kanchan and eight-tile ryanmen;
     /// 'all' annotates one-draw cells too, whose number is just
     /// their live-copy count; 'plans' shows only the trailing
-    /// per-plan percentage
+    /// per-plan percentage; 'share' is 'plans' with those
+    /// percentages normalized to sum to 100% within a group
+    /// rather than quoted against its best plan
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "cells")]
     score: Option<Score>,
 
@@ -243,6 +253,10 @@ struct Args {
 enum Score {
     /// Only the trailing per-plan percentage
     Plans,
+    /// As 'plans', but the percentages of a group's exact plans
+    /// are normalized to sum to 100% instead of being quoted
+    /// against the best of them
+    Share,
     /// Per-plan percentage, plus the odds of every cell that is
     /// more than one draw from its share
     Cells,
@@ -258,7 +272,7 @@ impl Score {
     /// for.
     const fn annotates(self, dist: u8) -> bool {
         match self {
-            Self::Plans => false,
+            Self::Plans | Self::Share => false,
             Self::Cells => dist >= 2,
             Self::All => dist >= 1,
         }
@@ -953,26 +967,33 @@ fn render_group_plans(
         }
         return;
     }
-    // Exact plans are quoted relative to the best of them, so
-    // the column reads as "how much worse than the leader".
+    // Exact plans are quoted against a denominator taken from
+    // the same set: by default the best of them, so the column
+    // reads as "how much worse than the leader"; under
+    // --score=share their total, so the column splits 100%
+    // across the plans on show.
     let n_exact = per_view
         .iter()
         .flat_map(|plans| plans.iter().filter(|p| p.slack == 0))
         .count();
     let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
-    let best = (opts.score.is_some() && n_exact > 1)
+    let denom = (opts.score.is_some() && n_exact > 1)
         .then(|| {
-            views
+            let odds = views
                 .iter()
                 .zip(&per_view)
                 .flat_map(|(v, plans)| plans.iter().filter(|p| p.slack == 0).map(|p| (&v.nodes, p)))
-                .map(|(nodes, p)| scorer.completion(nodes, p))
-                .fold(0_f64, f64::max)
+                .map(|(nodes, p)| scorer.completion(nodes, p));
+            if opts.score == Some(Score::Share) {
+                odds.sum()
+            } else {
+                odds.fold(0_f64, f64::max)
+            }
         })
         .filter(|&b| b > 0.);
     for (v, plans) in views.iter().zip(&per_view) {
         for plan in plans.iter().filter(|p| p.slack == 0) {
-            let ratio = best.map(|b| scorer.completion(&v.nodes, plan) / b);
+            let ratio = denom.map(|b| scorer.completion(&v.nodes, plan) / b);
             render_plan_row(out, &v.nodes, plan, goals, indent_level, opts, ratio);
         }
     }
@@ -1000,8 +1021,9 @@ fn render_plan_row(
     goals: &[(u8, u8)],
     indent_level: usize,
     opts: RenderOpts,
-    // This plan's completion odds over the best plan shown in
-    // the same group, if scores are being shown.
+    // This plan's completion odds over the group's denominator
+    // — the best plan shown, or under --score=share the total
+    // over the plans shown — if scores are being shown.
     ratio: Option<f64>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
@@ -1618,6 +1640,54 @@ mod tests {
         };
         render_group(&mut out, &root, 0, opts, None);
         out
+    }
+
+    fn render_scored(hand_str: &str, mg: u8, pg: u8, score: Score) -> String {
+        let tehai = hand(hand_str).unwrap();
+        let root = analyze_hand_slack(&tehai, mg, pg, ViewStyle::Refined, 0);
+        let mut live = [0_u8; 34];
+        for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+            *l = 4_u8.saturating_sub(c);
+        }
+        let mut out = String::new();
+        let opts = RenderOpts {
+            color: ColorStyle::disabled(),
+            all_views: false,
+            mode: Mode::Plan,
+            live,
+            slack: 0,
+            budget: 0,
+            horizon: DEFAULT_PLAN_HORIZON,
+            unseen: unseen_of(&live),
+            score: Some(score),
+        };
+        render_group(&mut out, &root, 0, opts, None);
+        out
+    }
+
+    /// The trailing percentages of every plan row, in order.
+    fn plan_percentages(rendered: &str) -> Vec<u32> {
+        rendered
+            .lines()
+            .filter_map(|l| l.trim_end().strip_suffix('%'))
+            .filter_map(|l| l.rsplit(' ').next()?.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn share_scoring_splits_a_group_instead_of_quoting_its_leader() {
+        // Two uneven exact plans, so summing and maxing differ.
+        let leader = plan_percentages(&render_scored("44578m", 2, 0, Score::Plans));
+        assert_eq!(leader.len(), 2, "{leader:?}");
+        assert_eq!(leader.iter().copied().max(), Some(100), "{leader:?}");
+        let share = plan_percentages(&render_scored("44578m", 2, 0, Score::Share));
+        assert_eq!(share.len(), 2, "{share:?}");
+        let total: u32 = share.iter().sum();
+        assert!((99..=101).contains(&total), "{share:?} sums to {total}");
+        assert!(
+            share[0] > share[1],
+            "the leader keeps the larger share: {share:?}"
+        );
     }
 
     fn render_opts(hand_str: &str, mg: u8, pg: u8, all_views: bool, mode: Mode) -> String {
