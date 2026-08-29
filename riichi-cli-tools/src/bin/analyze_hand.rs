@@ -61,7 +61,7 @@ LEGEND:
                  rows name their shapes, so each stands alone.
                  By default (--mode=plan) each plan is its own
                  subtree: every group below is committed to its
-                 share (Group: 55779s →1m+1p:1), with views,
+                 share (Group: 55779s 1m+1p:1), with views,
                  sub-plans
                  and stats filtered to that choice; a committed
                  group left with one single-block reading renders
@@ -1356,9 +1356,7 @@ fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Strin
         counts[t as usize] += 1;
     }
     let stats = shape_stats_with_live(&counts, &[share], &opts.live);
-    let mut summary = opts
-        .color
-        .neutral(format!("→{}", format_share(share, stats.distance)));
+    let mut summary = opts.color.neutral(format_share(share, stats.distance));
     let stats_part = committed_stats(tg, share, opts);
     if !stats_part.is_empty() {
         let _ = write!(summary, "  {stats_part}");
@@ -2084,7 +2082,7 @@ mod tests {
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("Group: 2355779s →2m:2 acc=145678s×20"),
+            collapsed.contains("Group: 2355779s 2m:2 acc=145678s×20"),
             "output:\n{out}"
         );
         // ...while cut, complete and one-away shapes stay in
@@ -2111,17 +2109,20 @@ mod tests {
             collapsed.contains("Plan: (34m) [789m] ~77p (23s) 55779s→1m+1p:1 acc=25m14578s×24"),
             "output:\n{out}"
         );
-        assert!(!out.contains("Group: 2355779s  →2m+1p:2"), "output:\n{out}");
+        assert!(
+            !collapsed.contains("Group: 2355779s 2m+1p:2"),
+            "output:\n{out}"
+        );
         // One-away shapes resolving into more than one block
         // still expand: 1m+1p must show which tiles take the
         // pair.
         assert!(
-            collapsed.contains("Group: 2355779s →1m+1p:1"),
+            collapsed.contains("Group: 2355779s 1m+1p:1"),
             "output:\n{out}"
         );
         assert!(
             collapsed
-                .contains("Group: 55779s →1m+1p:1 acc=578s×8 imp=3469s×14\nPlan: <55s> 779s→1m:1"),
+                .contains("Group: 55779s 1m+1p:1 acc=578s×8 imp=3469s×14\nPlan: <55s> 779s→1m:1"),
             "output:\n{out}"
         );
     }
@@ -2178,7 +2179,7 @@ mod tests {
         );
         // The committed upgrade subtree shows exact realizations.
         assert!(
-            collapsed.contains("Group: 344567899s →3m+1p:2 acc=234569s×17"),
+            collapsed.contains("Group: 344567899s 3m+1p:2 acc=234569s×17"),
             "output:\n{out}"
         );
         assert!(
