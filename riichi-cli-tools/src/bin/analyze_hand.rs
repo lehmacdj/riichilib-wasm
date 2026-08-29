@@ -5,7 +5,9 @@ use riichi::algo::structure::{
     enumerate_plans_multi, node_wait_equivalent, shape_completion, shape_distance,
     shape_stats_with_live, unseen_of,
 };
-use riichi::algo::yaku::{Cell, ConstrainedShape, Context, Pricer, Yaku, count_dora, points};
+use riichi::algo::yaku::{
+    Arrangement, Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
+};
 use riichi::hand::hand;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
@@ -77,7 +79,8 @@ LEGEND:
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
                  complement to the plan tree
-  Readings       every way the hand can be read, in one list,
+  Readings (--value)
+                 every way the hand can be read, in one list,
                  best expected value first. A Plan row is one
                  reading: its cells, then how far off it is, its
                  own odds of arriving (p=), what it pays (ev=)
@@ -109,8 +112,10 @@ LEGEND:
                  sanshoku family are not modelled at all, and
                  pinfu is credited on its blocks alone because
                  the two-sided wait is not modelled.
-                 --no-value ranks on speed alone, and a hand
-                 shorter than 13 tiles is always ranked that way
+                 Off unless --value is passed: by default the
+                 tool ranks on speed alone and shows the hand's
+                 own plan tree, and a hand shorter than 13
+                 tiles is always ranked that way
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
@@ -252,12 +257,14 @@ struct Args {
     #[arg(long)]
     round: Option<String>,
 
-    /// Ignore value entirely and rank on speed alone, as when
-    /// all that matters is reaching tenpai: no prices, no yaku
-    /// goals, just the hand's own plan tree. Implied for a hand
-    /// shorter than 13 tiles, which has no value to speak of
+    /// Rank the hand's readings by what they are worth rather
+    /// than by speed alone: one list of every way to read the
+    /// hand, priced by the yaku it lands. Off by default, which
+    /// ranks on speed and shows the hand's own plan tree; never
+    /// available for a hand shorter than 13 tiles, which has no
+    /// value to speak of
     #[arg(long)]
-    no_value: bool,
+    value: bool,
 
     /// Analyse this yaku whatever it costs, bypassing the slack
     /// and value filters (e.g. --yaku chinitsu(s)). Repeatable;
@@ -434,6 +441,13 @@ struct ValueGoal {
     /// A block held out of the analysis — the yakuhai triplet —
     /// and how many copies it still needs.
     committed: Option<(u8, u8)>,
+    /// The ways a block-constrained yaku can read this hand.
+    /// It has no tree — the ordinary decomposition would plan
+    /// blocks it forbids — but the constraint is what makes
+    /// that unnecessary: its legal blocks are a fixed list, so
+    /// the readings can simply be enumerated, and each one is
+    /// already a plan with nothing left to interpret below it.
+    arrangements: Vec<Arrangement>,
     /// Tiles of the hand this goal's tree does not contain,
     /// because aiming at it means discarding them. They are
     /// part of the reading and are shown as cut cells, so a
@@ -565,6 +579,7 @@ fn value_goals(
         points: if closed { points(base_han) } else { 0 },
         root: Some(plain),
         forced: false,
+        arrangements: Vec::new(),
         cut: Vec::new(),
         pricing: Some(Pricing {
             ctx,
@@ -604,8 +619,14 @@ fn value_goals(
         // with nothing shown below the table.
         let Some(red) = yaku.reduce(ctx, tehai, &opts.live, mg, pg) else {
             let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, &dora_indicators);
-            let odds = ConstrainedShape::new(yaku, ctx, &opts.live)
-                .map(|mut shape| goal_odds(&mut shape, tehai, (mg, pg), opts));
+            let mut shape = ConstrainedShape::new(yaku, ctx, &opts.live);
+            let odds = shape
+                .as_mut()
+                .map(|shape| goal_odds(shape, tehai, (mg, pg), opts));
+            let arrangements = shape
+                .as_mut()
+                .map(|shape| shape.arrangements(tehai, mg, pg))
+                .unwrap_or_default();
             goals.push(ValueGoal {
                 yaku: Some(yaku),
                 root: None,
@@ -616,8 +637,14 @@ fn value_goals(
                 han,
                 points: points(han),
                 forced,
+                arrangements,
                 cut: Vec::new(),
-                pricing: None,
+                pricing: Some(Pricing {
+                    ctx,
+                    dora: dora_counts,
+                    hand_odds: odds.unwrap_or(0.),
+                    held: None,
+                }),
             });
             continue;
         };
@@ -670,6 +697,7 @@ fn value_goals(
             points: points(han),
             root: Some(root),
             forced,
+            arrangements: Vec::new(),
             cut: cut_tiles(tehai, &red.tiles, red.committed),
             pricing: Some(Pricing {
                 ctx,
@@ -709,6 +737,13 @@ fn reading_header(args: &Args, style: ColorStyle) -> String {
     )
 }
 
+/// How many readings one restricted goal may contribute. Its
+/// readings differ only in how the same restriction resolves,
+/// and the list is for choosing between restrictions; the hand
+/// as it stands is exempt, since those readings are the choice
+/// in front of you.
+const PER_GOAL: usize = 3;
+
 /// One row of the reading list: a plan of some goal's tree,
 /// expanded with its cells and subtrees, or a goal quoted on
 /// one line because it lost the comparison or has no tree to
@@ -719,6 +754,13 @@ enum Row<'a> {
         nodes: &'a [Node],
         plan: &'a Plan,
         price: &'a Price,
+    },
+    /// One arrangement of a block-constrained yaku: a reading
+    /// with cells like any other, and nothing below it.
+    Blocks {
+        goal: &'a ValueGoal,
+        arrangement: &'a Arrangement,
+        price: Price,
     },
     /// A goal quoted on one line, with the numbers its own
     /// readings give it where it has any and the ones its name
@@ -735,6 +777,7 @@ impl Row<'_> {
     fn ev(&self) -> f64 {
         match self {
             Self::Plan { price, .. } => price.ev,
+            Self::Blocks { price, .. } => price.ev,
             Self::Goal { ev, .. } => *ev,
         }
     }
@@ -748,6 +791,155 @@ struct GoalPlans<'a> {
     views: Vec<&'a View>,
     per_view: Vec<Vec<Plan>>,
     exact: Vec<ScoredPlan>,
+}
+
+/// The readings a block-constrained yaku offers, priced.
+///
+/// Its arrangements divide its odds the way a tree's plans
+/// divide a goal's: each is scored on the blocks it still owes,
+/// and takes its share of the whole.
+fn priced_arrangements<'a>(
+    goal: &'a ValueGoal,
+    opts: RenderOpts,
+    pricer: &mut Pricer,
+    indicators: &[u8],
+) -> Vec<(&'a Arrangement, Price)> {
+    let Some(pricing) = goal.pricing else {
+        return Vec::new();
+    };
+    let odds: Vec<f64> = goal
+        .arrangements
+        .iter()
+        .map(|a| a.odds(&opts.live, opts.unseen, opts.horizon))
+        .collect();
+    let total: f64 = odds.iter().sum();
+    goal.arrangements
+        .iter()
+        .zip(&odds)
+        .map(|(arrangement, &own)| {
+            let cells = arrangement_cells(arrangement);
+            let yaku = pricer.yaku_of(&cells);
+            let mut kept = [0_u8; 34];
+            for block in &arrangement.blocks {
+                for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+                    *k += h;
+                }
+            }
+            let dora = count_dora(&kept, indicators);
+            let han: u8 = yaku.iter().map(|y| y.han(pricing.ctx)).sum::<u8>()
+                + u8::from(pricing.ctx.closed)
+                + dora;
+            let scores = pricing.ctx.closed || !yaku.is_empty();
+            let points = if scores { points(han) } else { 0 };
+            let share = if total > 0. { own / total } else { 0. };
+            let price = Price {
+                yaku,
+                han,
+                points,
+                dora,
+                odds: pricing.hand_odds * share,
+                ev: pricing.hand_odds * share * f64::from(points),
+            };
+            (arrangement, price)
+        })
+        .collect()
+}
+
+/// An arrangement as cells the pricer can read: one per block,
+/// each committed to the block it is, plus what it throws away.
+fn arrangement_cells(arrangement: &Arrangement) -> Vec<Cell> {
+    arrangement
+        .blocks
+        .iter()
+        .map(|block| Cell {
+            counts: block.held,
+            share: block.share,
+            dist: block.need(),
+            block: Some(block.want),
+        })
+        .chain(std::iter::once(Cell {
+            counts: arrangement.cut,
+            share: (0, 0),
+            dist: 0,
+            block: None,
+        }))
+        .collect()
+}
+
+/// One arrangement's row: its blocks, what it still wants, and
+/// what it pays.
+fn blocks_row(
+    goal: &ValueGoal,
+    arrangement: &Arrangement,
+    price: &Price,
+    opts: RenderOpts,
+) -> String {
+    let style = opts.color;
+    let ctx = goal.pricing.map_or_else(Context::default, |p| p.ctx);
+    let mut cells: Vec<String> = arrangement.blocks.iter().map(block_cell).collect();
+    let cut = expand_counts(&arrangement.cut);
+    if !cut.is_empty() {
+        cells.push(style.neutral(format!("~{}", format_tiles(&cut))));
+    }
+    let (tiles, count) = arrangement.acceptance(&opts.live);
+    format!(
+        "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}  {}",
+        style.neutral("Plan:"),
+        cells.join("  "),
+        format_acceptance("acc", &tiles, count, style),
+        style.neutral(format!(
+            "{} away  p={:.1}%",
+            arrangement.cost,
+            price.odds * 100.
+        )),
+        style.emphasis(format!("ev={:.0}", price.ev)),
+        style.neutral(if price.points == 0 {
+            price.credits(ctx)
+        } else {
+            format!("{} {} han {}", price.credits(ctx), price.han, price.points)
+        }),
+    )
+}
+
+/// One block of an arrangement, as a plan cell.
+///
+/// A block the hand has not started shows the tiles it wants
+/// rather than the ones it holds, since it holds none: `(EEE)`
+/// is a triplet of east from nothing, three draws out.
+fn block_cell(block: &PlannedBlock) -> String {
+    let held = block.held_tiles();
+    if held.is_empty() {
+        let tiles = format_tiles(&block.want_tiles());
+        return if block.share == (0, 1) {
+            format!("{{{tiles}}}")
+        } else {
+            format!("({tiles})")
+        };
+    }
+    block_of(&held).map_or_else(
+        || format_tiles(&held),
+        |b| format_block_token(&b, Some(block.share)),
+    )
+}
+
+/// The block a cell's tiles already form.
+fn block_of(tiles: &[u8]) -> Option<Block> {
+    match tiles {
+        [a, b, c] if a == b && b == c => Some(Block::Kotsu(*a)),
+        [a, _, _] => Some(Block::Shuntsu(*a)),
+        [a, b] if a == b => Some(Block::Pair(*a)),
+        [a, b] if *b == a + 2 => Some(Block::Kanchan(*a, *b)),
+        [a, b] if a % 9 == 0 || b % 9 == 8 => Some(Block::Penchan(*a, *b)),
+        [a, b] => Some(Block::Ryanmen(*a, *b)),
+        [a] => Some(Block::Isolated(*a)),
+        _ => None,
+    }
+}
+
+fn expand_counts(counts: &[u8; 34]) -> Vec<u8> {
+    (0..34_u8)
+        .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
+        .collect()
 }
 
 /// Every reading of the hand, in one list ordered by expected
@@ -801,13 +993,6 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
     });
 
     let mut rows: Vec<Row> = Vec::new();
-    /// How many readings one restricted goal may contribute.
-    /// Its readings differ only in how the same restriction
-    /// resolves, and the list is for choosing between
-    /// restrictions; the hand as it stands is exempt, since
-    /// those readings are the choice in front of you.
-    const PER_GOAL: usize = 3;
-
     fn expand<'a>(entry: &'a GoalPlans<'a>, rows: &mut Vec<Row<'a>>) {
         let cap = if entry.goal.yaku.is_none() {
             usize::MAX
@@ -837,6 +1022,7 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
         .iter()
         .filter_map(|row| match row {
             Row::Plan { price, .. } => Some(price.yaku.iter().copied()),
+            Row::Blocks { price, .. } => Some(price.yaku.iter().copied()),
             Row::Goal { .. } => None,
         })
         .flatten()
@@ -877,13 +1063,38 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
             });
         }
     }
+    // A yaku with no tree has arrangements instead: the same
+    // rules decide whether they are shown as readings or the
+    // goal is quoted on one line.
+    let mut pricer = goals
+        .iter()
+        .find_map(|g| g.pricing)
+        .map(|p| (Pricer::new(p.ctx, &opts.live), p.indicators()));
     for goal in goals.iter().filter(|g| g.root.is_none()) {
-        if goal.yaku.is_none_or(|y| !landed.contains(&y)) || goal.forced {
+        if goal.yaku.is_some_and(|y| landed.contains(&y)) && !goal.forced {
+            continue;
+        }
+        let priced = pricer
+            .as_mut()
+            .map_or_else(Vec::new, |(pricer, indicators)| {
+                priced_arrangements(goal, opts, pricer, indicators)
+            });
+        let best = priced.iter().map(|(_, p)| p.ev).fold(0., f64::max);
+        if best > 0. && (goal.forced || best > bar) {
+            for (arrangement, price) in priced.into_iter().take(PER_GOAL) {
+                rows.push(Row::Blocks {
+                    goal,
+                    arrangement,
+                    price,
+                });
+            }
+        } else {
+            let top = priced.first().map(|(_, p)| p);
             rows.push(Row::Goal {
                 goal,
-                han: goal.han,
-                points: goal.points,
-                ev: goal.ev().unwrap_or(0.),
+                han: top.map_or(goal.han, |p| p.han),
+                points: top.map_or(goal.points, |p| p.points),
+                ev: priced.iter().map(|(_, p)| p.ev).sum::<f64>(),
             });
         }
     }
@@ -942,6 +1153,13 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 ev,
             } => {
                 let _ = writeln!(out, "{}", goal_row(goal, *han, *points, *ev, opts));
+            }
+            Row::Blocks {
+                goal,
+                arrangement,
+                price,
+            } => {
+                let _ = writeln!(out, "{}", blocks_row(goal, arrangement, price, opts));
             }
         }
     }
@@ -1025,7 +1243,9 @@ fn goal_row(goal: &ValueGoal, han: u8, points: i32, ev: f64, opts: RenderOpts) -
             "  further out than the odds are scored: 0.0% is a floor, not a measurement"
         }
         (Some(Yaku::Pinfu), ..) => "  blocks only: the two-sided wait is not modelled",
-        (_, _, _) if goal.root.is_none() => "  no plan tree: its blocks are not the ordinary ones",
+        (_, _, _) if goal.root.is_none() && goal.arrangements.is_empty() => {
+            "  no reading to show: its blocks are not the ordinary ones"
+        }
         _ => "",
     };
     format!(
@@ -1113,7 +1333,7 @@ fn main() {
     // A fragment has no yaku to reach and no points to name, so
     // it is ranked on speed alone whatever the value flags say.
     let partial = count < FULL_HAND;
-    if partial {
+    if !args.value || partial {
         let ignored: Vec<&str> = [
             ("--dora", args.dora.is_some()),
             ("--open", args.open),
@@ -1125,14 +1345,15 @@ fn main() {
         .filter_map(|(flag, given)| given.then_some(flag))
         .collect();
         if !ignored.is_empty() {
-            eprintln!(
-                "Note: {} ignored: {count} tiles is short of a \
-                 full hand, which is valued; ranking on speed alone",
-                ignored.join(", "),
-            );
+            let why = if partial {
+                format!("{count} tiles is short of a full hand, which is what --value prices")
+            } else {
+                "pass --value to rank the hand's readings by what they are worth".to_owned()
+            };
+            eprintln!("Note: {} ignored: {why}", ignored.join(", "));
         }
     }
-    if args.no_value || partial {
+    if !args.value || partial {
         render_group(&mut out, &root, 0, opts, None);
         print!("{out}");
         return;
@@ -1390,17 +1611,19 @@ fn scored_plans(
                 counts: node_counts(node),
                 share,
                 dist,
-                kotsu: None,
+                block: None,
             })
             .collect();
         if let Some((tile, needed)) = pricing.held {
             let mut counts = [0_u8; 34];
             counts[tile as usize] = 3 - needed;
+            let mut want = [0_u8; 34];
+            want[tile as usize] = 3;
             cells.push(Cell {
                 counts,
                 share: (1, 0),
                 dist: needed,
-                kotsu: Some(tile),
+                block: Some(want),
             });
         }
         let yaku = pricer.yaku_of(&cells);
@@ -2169,7 +2392,11 @@ mod tests {
 
     /// The reading list a hand renders, as a string.
     fn value_report(argv: &[&str]) -> String {
-        let args = Args::parse_from(std::iter::once("analyze_hand").chain(argv.iter().copied()));
+        let args = Args::parse_from(
+            std::iter::once("analyze_hand")
+                .chain(argv.iter().copied())
+                .chain(std::iter::once("--value")),
+        );
         let tehai = hand(&args.hand).unwrap();
         let mut live = [0_u8; 34];
         for (l, &c) in live.iter_mut().zip(tehai.iter()) {
@@ -2303,31 +2530,41 @@ mod tests {
     }
 
     #[test]
-    fn a_yaku_with_no_tree_is_quoted_on_one_line() {
-        // 123m 789p 111s EEE 99s: every block touches an end,
-        // so chanta is already there. It has no plan tree of
-        // its own — the ordinary decomposition would plan
-        // blocks it forbids — so it is quoted rather than
-        // expanded, and says why.
+    fn a_block_constrained_yaku_shows_its_blocks() {
+        // 123m 789p 111s EEE 99s: every block touches an end.
+        // Chanta has no decomposition — the ordinary one would
+        // plan blocks it forbids — but its legal blocks are a
+        // fixed list, so the reading can be named outright.
+        let out = value_report(&["123m789p111s99sEE1z"]);
+        let chanta = readings(&out)
+            .into_iter()
+            .find(|l| l.contains("chanta"))
+            .unwrap_or_else(|| panic!("{out}"));
+        for block in ["[123m]", "[789p]", "[111s]", "<99s>", "[111z]"] {
+            assert!(chanta.contains(block), "{block} missing from {out}");
+        }
+        assert!(chanta.contains("0 away"), "{out}");
+    }
+
+    #[test]
+    fn an_unfinished_arrangement_says_what_it_still_wants() {
+        // 123m 789p 111s EE and a lone 9s: the 9s triplet is
+        // the fifth block and it owes two draws.
         let out = value_report(&[
-            "123m789p111s99sEE1z",
+            "123m789p111s9sEE",
             "--yaku",
             "chanta",
-            "--yaku",
-            "junchan",
+            "--mg",
+            "4",
+            "--pg",
+            "1",
         ]);
-        let chanta = out
-            .lines()
-            .find(|l| l.starts_with("  chanta:"))
+        let chanta = readings(&out)
+            .into_iter()
+            .find(|l| l.contains("chanta"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(chanta.contains("p=100.0%"), "{out}");
-        assert!(chanta.contains("no plan tree"), "{out}");
-        let junchan = out
-            .lines()
-            .find(|l| l.starts_with("  junchan:"))
-            .unwrap_or_else(|| panic!("{out}"));
-        assert!(junchan.contains("(asked for)"), "{out}");
-        assert!(!junchan.contains("p=-"), "it does have odds: {out}");
+        assert!(chanta.contains("2 away"), "{out}");
+        assert!(chanta.contains("acc="), "{out}");
     }
 
     #[test]
@@ -2348,11 +2585,11 @@ mod tests {
         assert!(asked.contains("toitoi"), "{asked}");
     }
 
-    /// The draws a goal row says it still owes.
+    /// How far off the best reading crediting `name` is.
     fn away_of(out: &str, name: &str) -> u8 {
         let row = out
             .lines()
-            .find(|l| l.starts_with(&format!("  {name}:")))
+            .find(|l| l.contains(name))
             .unwrap_or_else(|| panic!("no {name} row in:\n{out}"));
         let words: Vec<&str> = row.split_whitespace().collect();
         let at = words.iter().position(|w| *w == "away").unwrap();
@@ -2363,12 +2600,18 @@ mod tests {
     fn pinfu_will_not_pair_a_dragon() {
         // Four runs are in place; the only pair on offer is a
         // chun pair, which scores a yakuhai and so is not a
-        // pinfu pair. Pinfu must therefore build one elsewhere.
-        let out = value_report(&["123m456m789m123p CC", "--yaku", "pinfu"]);
+        // pinfu pair. The finished reading is therefore not a
+        // pinfu one, and every reading that is costs draws.
+        let out = value_report(&["123m456m789m123p CC"]);
+        let done = readings(&out)
+            .into_iter()
+            .find(|l| l.contains("0 away"))
+            .unwrap_or_else(|| panic!("{out}"));
         assert!(
-            away_of(&out, "pinfu") > 0,
+            !done.contains("pinfu"),
             "a chun pair is not a pinfu pair: {out}"
         );
+        assert!(away_of(&out, "pinfu") > 0, "{out}");
     }
 
     #[test]
@@ -2378,11 +2621,19 @@ mod tests {
         // a perfectly good pinfu pair — but only once the seat
         // and round are known.
         let hand_str = "123m456m789m123p SS";
-        let known = value_report(&[hand_str, "--yaku", "pinfu", "--seat", "E", "--round", "E"]);
-        let blind = value_report(&[hand_str, "--yaku", "pinfu"]);
-        assert_eq!(away_of(&known, "pinfu"), 0, "{known}");
+        let known = value_report(&[hand_str, "--seat", "E", "--round", "E"]);
+        let done = readings(&known)
+            .into_iter()
+            .find(|l| l.contains("0 away"))
+            .unwrap_or_else(|| panic!("{known}"));
+        assert!(done.contains("pinfu"), "{known}");
+        let blind = value_report(&[hand_str]);
+        let done = readings(&blind)
+            .into_iter()
+            .find(|l| l.contains("0 away"))
+            .unwrap_or_else(|| panic!("{blind}"));
         assert!(
-            away_of(&blind, "pinfu") > 0,
+            !done.contains("pinfu"),
             "an unknown wind is treated as one that might score: {blind}"
         );
     }

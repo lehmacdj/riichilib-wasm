@@ -429,13 +429,26 @@ impl Yaku {
         }
     }
 
-    /// Whether a triplet of `tile` is a block this yaku accepts
-    /// as one of its mentsu.
-    pub fn permits_kotsu(self, ctx: Context, tile: u8) -> bool {
-        self.legal_blocks(ctx).map_or_else(
-            || self.allows(tile),
-            |legal| legal.mentsu.contains(&BlockShape::Kotsu(tile)),
-        )
+    /// Whether `want` — a finished block, as copies of each
+    /// tile — is one this yaku accepts in the role `share`
+    /// gives it.
+    ///
+    /// A yaku that constrains tiles accepts any block built
+    /// from tiles it allows; one that constrains blocks accepts
+    /// only the blocks on its own list, and cares which of them
+    /// is the pair.
+    pub fn permits_block(self, ctx: Context, want: &[u8; 34], share: (u8, u8)) -> bool {
+        match self.legal_blocks(ctx) {
+            None => (0..34_u8).all(|t| want[t as usize] == 0 || self.allows(t)),
+            Some(legal) => {
+                let candidates = if share.1 > 0 {
+                    &legal.pairs
+                } else {
+                    &legal.mentsu
+                };
+                candidates.iter().any(|b| b.counts() == *want)
+            }
+        }
     }
 
     /// Whether `self` already implies `other`, so that counting
@@ -468,14 +481,16 @@ pub struct Cell {
     pub counts: [u8; 34],
     pub share: (u8, u8),
     pub dist: u8,
-    /// Set where the cell is already committed to a triplet of
-    /// this tile — the block a yakuhai goal holds out of its
-    /// tree. Such a cell is not open to interpretation, and
-    /// saying so is load-bearing: an empty cell owing three
-    /// draws otherwise reads as a triplet of *any* tile, which
-    /// hands a hand every yakuhai at once and hands pinfu a
-    /// run it will never get.
-    pub kotsu: Option<u8>,
+    /// The finished block this cell is already committed to,
+    /// as copies of each tile, where it is committed to one —
+    /// the triplet a yakuhai goal holds out of its tree, or a
+    /// block a constrained arrangement has chosen.
+    ///
+    /// Saying so is load-bearing: a cell owing three draws and
+    /// holding nothing otherwise reads as *any* block, which
+    /// hands a hand every yakuhai at once and hands pinfu a run
+    /// it is never going to get.
+    pub block: Option<[u8; 34]>,
 }
 
 /// Which yaku a finished reading of a hand reaches, and at what
@@ -503,6 +518,11 @@ pub struct Pricer {
     candidates: Vec<Yaku>,
     shapes: Vec<(Yaku, ConstrainedShape)>,
     memo: HashMap<CellKey, u8>,
+    /// The intersected shape of a set of yaku, kept because
+    /// the same sets recur across every reading of a hand and
+    /// because each shape's own cost tables stay warm inside
+    /// it.
+    joint: HashMap<Vec<Yaku>, Option<ConstrainedShape>>,
 }
 
 /// One cell's question to one yaku: the tiles it holds and the
@@ -546,6 +566,7 @@ impl Pricer {
             candidates,
             shapes,
             memo: HashMap::new(),
+            joint: HashMap::new(),
         }
     }
 
@@ -562,13 +583,123 @@ impl Pricer {
             .filter(|&yaku| self.cost(yaku, cells) == Some(dist))
             .collect();
         free.extend(self.free_yakuhai(cells, dist));
-        let implied: Vec<Yaku> = free
+
+        // Free one at a time is not free together. A cell that
+        // has not decided what it is looks free to toitoi and
+        // free to pinfu; a hand that took both would be all
+        // triplets and all runs at once. So the set is built up
+        // rather than collected, richest first, and a yaku
+        // joins it only while the whole set still fits one
+        // reading.
+        let ctx = self.ctx;
+        free.sort_by_key(|y| std::cmp::Reverse(y.han(ctx)));
+        let mut kept: Vec<Yaku> = Vec::new();
+        for yaku in free {
+            kept.push(yaku);
+            if !self.jointly_free(&kept, cells, dist) {
+                kept.pop();
+            }
+        }
+        let implied: Vec<Yaku> = kept
             .iter()
             .copied()
-            .filter(|&y| free.iter().any(|&other| other.supersedes(y)))
+            .filter(|&y| kept.iter().any(|&other| other.supersedes(y)))
             .collect();
-        free.retain(|y| !implied.contains(y));
-        free
+        kept.retain(|y| !implied.contains(y));
+        kept.sort_unstable();
+        kept
+    }
+
+    /// Whether one reading of `cells` satisfies every yaku in
+    /// `set` at once, without paying a draw for any of them.
+    fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
+        if set.len() < 2 {
+            return true;
+        }
+        let honors: Vec<u8> = set
+            .iter()
+            .filter_map(|y| match y {
+                Yaku::Yakuhai(t) => Some(*t),
+                _ => None,
+            })
+            .collect();
+        let rest: Vec<Yaku> = set
+            .iter()
+            .copied()
+            .filter(|y| !matches!(y, Yaku::Yakuhai(_)))
+            .collect();
+        let mut shape = self
+            .joint
+            .remove(&rest)
+            .unwrap_or_else(|| ConstrainedShape::intersect(&rest, self.ctx, &self.live));
+        let mut total = 0_u32;
+        let mut reachable = true;
+        for cell in cells {
+            let cost = Self::joint_cell_cost(self.ctx, &rest, shape.as_mut(), cell);
+            if cost == UNREACHABLE {
+                reachable = false;
+                break;
+            }
+            total += u32::from(cost);
+        }
+        self.joint.insert(rest.clone(), shape);
+        if !reachable || total != dist {
+            return false;
+        }
+        // Each yakuhai still needs a cell of its own, and one
+        // the rest of the set will accept as a triplet.
+        let mut taken = vec![false; cells.len()];
+        for honor in honors {
+            let mut want = [0_u8; 34];
+            want[honor as usize] = 3;
+            if !rest
+                .iter()
+                .all(|y| y.permits_block(self.ctx, &want, (1, 0)))
+            {
+                return false;
+            }
+            let Some(cell) = self.cheapest_carrier(honor, cells, dist, &taken) else {
+                return false;
+            };
+            taken[cell] = true;
+        }
+        true
+    }
+
+    /// What one cell owes under every yaku in `rest` at once.
+    fn joint_cell_cost(
+        ctx: Context,
+        rest: &[Yaku],
+        shape: Option<&mut ConstrainedShape>,
+        cell: &Cell,
+    ) -> u8 {
+        if cell.share == (0, 0) {
+            return 0;
+        }
+        if let Some(want) = cell.block.as_ref() {
+            return if rest.iter().all(|y| y.permits_block(ctx, want, cell.share)) {
+                cell.dist
+            } else {
+                UNREACHABLE
+            };
+        }
+        let (mg, pg) = cell.share;
+        match shape {
+            Some(shape) => shape
+                .constrained_distance(&cell.counts, mg, pg)
+                .unwrap_or(UNREACHABLE),
+            // Nothing in the set constrains blocks, so what is
+            // left is the intersection of their tile masks.
+            None => {
+                let mut counts = cell.counts;
+                for (tile, held) in counts.iter_mut().enumerate() {
+                    if !rest.iter().all(|y| y.allows(tile as u8)) {
+                        *held = 0;
+                    }
+                }
+                super::structure::shape_distance(&counts, mg, pg)
+            }
+        }
     }
 
     /// The yakuhai this reading lands, which have to be chosen
@@ -616,10 +747,10 @@ impl Pricer {
             if taken[i] {
                 continue;
             }
-            // A committed triplet is this yakuhai or it is not;
+            // A committed block is this yakuhai or it is not;
             // there is no cheaper reading of it to find.
-            if let Some(tile) = cell.kotsu {
-                if tile == honor {
+            if let Some(want) = cell.block.as_ref() {
+                if want[honor as usize] == 3 && want.iter().sum::<u8>() == 3 {
                     return Some(i);
                 }
                 continue;
@@ -666,10 +797,10 @@ impl Pricer {
         if cell.share == (0, 0) {
             return 0;
         }
-        // A committed triplet costs what it costs; all the yaku
-        // gets a say in is whether it will accept the block.
-        if let Some(tile) = cell.kotsu {
-            return if yaku.permits_kotsu(self.ctx, tile) {
+        // A committed block costs what it costs; all the yaku
+        // gets a say in is whether it will accept it.
+        if let Some(want) = cell.block.as_ref() {
+            return if yaku.permits_block(self.ctx, want, cell.share) {
                 cell.dist
             } else {
                 UNREACHABLE
@@ -714,6 +845,15 @@ enum BlockShape {
 }
 
 impl BlockShape {
+    /// The finished block, as copies of each tile.
+    fn counts(self) -> [u8; 34] {
+        let mut res = [0_u8; 34];
+        for (tile, copies) in self.demand() {
+            res[tile as usize] += copies;
+        }
+        res
+    }
+
     /// Copies of each tile the block needs, as (tile, copies).
     fn demand(self) -> Vec<(u8, u8)> {
         match self {
@@ -770,23 +910,7 @@ impl ConstrainedShape {
     /// The shape `yaku` constrains its blocks to, or `None`
     /// when it constrains tiles rather than blocks.
     pub fn new(yaku: Yaku, ctx: Context, live: &[u8; 34]) -> Option<Self> {
-        let legal = yaku.legal_blocks(ctx)?;
-        let groups = std::array::from_fn(|group| {
-            let (lo, hi) = group_range(group as u8);
-            let pick = |blocks: &Vec<BlockShape>| -> Vec<BlockShape> {
-                blocks
-                    .iter()
-                    .copied()
-                    .filter(|b| (lo..hi).contains(&block_tile(*b)))
-                    .collect()
-            };
-            (pick(&legal.mentsu), pick(&legal.pairs))
-        });
-        Some(Self {
-            groups,
-            live: *live,
-            cache: HashMap::new(),
-        })
+        Some(Self::of_legal(&yaku.legal_blocks(ctx)?, live))
     }
 
     /// The goal of one triplet of a single tile, and nothing
@@ -798,9 +922,99 @@ impl ConstrainedShape {
     /// the wall count toward them, which prices three specific
     /// honors as though they were three free draws.
     pub fn kotsu(tile: u8, live: &[u8; 34]) -> Self {
+        let mut want = [0_u8; 34];
+        want[tile as usize] = 3;
+        Self::of_block(&want, live).expect("a triplet is a block")
+    }
+
+    /// The goal of one named block and nothing else, from the
+    /// finished block's tile counts.
+    pub fn of_block(want: &[u8; 34], live: &[u8; 34]) -> Option<Self> {
+        let tiles = expand(want);
+        let shape = match tiles.as_slice() {
+            [a, b, c] if a == b && b == c => BlockShape::Kotsu(*a),
+            [a, b, c] if *b == a + 1 && *c == a + 2 && *a < 27 && a / 9 == c / 9 => {
+                BlockShape::Shuntsu(*a)
+            }
+            [a, b] if a == b => BlockShape::Pair(*a),
+            _ => return None,
+        };
         let mut groups: [GroupBlocks; 4] = Default::default();
-        let group = if tile < 27 { tile / 9 } else { 3 };
-        groups[group as usize].0.push(BlockShape::Kotsu(tile));
+        let group = group_of(block_tile(shape)) as usize;
+        if matches!(shape, BlockShape::Pair(_)) {
+            groups[group].1.push(shape);
+        } else {
+            groups[group].0.push(shape);
+        }
+        Some(Self {
+            groups,
+            live: *live,
+            cache: HashMap::new(),
+        })
+    }
+
+    /// The shape a *set* of yaku jointly constrains blocks to,
+    /// or `None` when none of them constrains blocks at all.
+    ///
+    /// Yaku are not independent, and asked one at a time they
+    /// will happily contradict each other: a cell that has not
+    /// decided what it is looks free to toitoi and free to
+    /// pinfu, and a hand ends up credited with all triplets and
+    /// all runs at once. The intersection is the honest
+    /// question — which blocks satisfy every one of them — and
+    /// an empty answer is how a contradiction announces itself.
+    pub fn intersect(yaku: &[Yaku], ctx: Context, live: &[u8; 34]) -> Option<Self> {
+        let mut legal: Option<LegalBlocks> = None;
+        for y in yaku {
+            let Some(next) = y.legal_blocks(ctx) else {
+                continue;
+            };
+            legal = Some(match legal {
+                None => next,
+                Some(have) => LegalBlocks {
+                    mentsu: have
+                        .mentsu
+                        .into_iter()
+                        .filter(|b| next.mentsu.contains(b))
+                        .collect(),
+                    pairs: have
+                        .pairs
+                        .into_iter()
+                        .filter(|b| next.pairs.contains(b))
+                        .collect(),
+                },
+            });
+        }
+        let legal = legal?;
+        // A block whose tiles one of them forbids is out too,
+        // however happy the others are with its shape.
+        let allowed = |block: &BlockShape| {
+            let counts = block.counts();
+            (0..34_u8).all(|t| counts[t as usize] == 0 || yaku.iter().all(|y| y.allows(t)))
+        };
+        let mut shape = Self::of_legal(
+            &LegalBlocks {
+                mentsu: legal.mentsu.into_iter().filter(allowed).collect(),
+                pairs: legal.pairs.into_iter().filter(allowed).collect(),
+            },
+            live,
+        );
+        shape.cache.clear();
+        Some(shape)
+    }
+
+    fn of_legal(legal: &LegalBlocks, live: &[u8; 34]) -> Self {
+        let groups = std::array::from_fn(|group| {
+            let (lo, hi) = group_range(group as u8);
+            let pick = |blocks: &Vec<BlockShape>| -> Vec<BlockShape> {
+                blocks
+                    .iter()
+                    .copied()
+                    .filter(|b| (lo..hi).contains(&block_tile(*b)))
+                    .collect()
+            };
+            (pick(&legal.mentsu), pick(&legal.pairs))
+        });
         Self {
             groups,
             live: *live,
@@ -897,6 +1111,11 @@ impl GoalShape for ConstrainedShape {
     }
 }
 
+/// The group a tile belongs to: its suit, or the honors.
+const fn group_of(tile: u8) -> u8 {
+    if tile < 27 { tile / 9 } else { 3 }
+}
+
 /// The tiles of one group: a suit, or the honors.
 const fn group_range(group: u8) -> (u8, u8) {
     if group < 3 {
@@ -910,6 +1129,350 @@ const fn block_tile(block: BlockShape) -> u8 {
     match block {
         BlockShape::Shuntsu(t) | BlockShape::Kotsu(t) | BlockShape::Pair(t) => t,
     }
+}
+
+/// One block of a finished hand under a block-constrained
+/// yaku: what the block will be, what the hand already holds
+/// toward it, and therefore what it still owes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedBlock {
+    /// Copies of each tile the finished block uses.
+    pub want: [u8; 34],
+    /// Copies of those the hand already holds.
+    pub held: [u8; 34],
+    /// The share this block fills: one mentsu, or the pair.
+    pub share: (u8, u8),
+}
+
+impl PlannedBlock {
+    /// Draws this block still owes.
+    pub fn need(&self) -> u8 {
+        self.want
+            .iter()
+            .zip(self.held.iter())
+            .map(|(w, h)| w - h)
+            .sum()
+    }
+
+    /// The tiles it holds, and the tiles it wants, expanded.
+    pub fn held_tiles(&self) -> Vec<u8> {
+        expand(&self.held)
+    }
+
+    pub fn want_tiles(&self) -> Vec<u8> {
+        expand(&self.want)
+    }
+
+    /// The odds this block arrives within `horizon` draws.
+    ///
+    /// It is asked as its own goal, for the same reason a
+    /// yakuhai triplet is: this block wants these tiles, and
+    /// scoring it as "some block" would let the whole wall
+    /// count toward it.
+    pub fn odds(&self, live: &[u8; 34], unseen: u16, horizon: u8) -> f64 {
+        if self.need() == 0 {
+            return 1.;
+        }
+        let Some(mut shape) = ConstrainedShape::of_block(&self.want, live) else {
+            return 0.;
+        };
+        super::structure::shape_completion(
+            &mut shape, &self.held, self.share, live, unseen, horizon,
+        )
+    }
+}
+
+/// One complete way to read a hand under a block-constrained
+/// yaku: five blocks and whatever is left over.
+///
+/// This is what such a yaku has instead of a decomposition. The
+/// ordinary one cannot be used — it would plan blocks the yaku
+/// forbids — but it is also not needed, because the constraint
+/// is what makes the answer small: the legal blocks are a fixed
+/// list, so the arrangements can simply be enumerated, and each
+/// one is already a plan. There is nothing left to interpret
+/// below it, which is why these readings have no subtrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrangement {
+    pub blocks: Vec<PlannedBlock>,
+    /// Tiles no block uses.
+    pub cut: [u8; 34],
+    /// Draws the whole arrangement owes.
+    pub cost: u8,
+}
+
+impl Arrangement {
+    /// Tile types this arrangement still wants and could still
+    /// draw, with the copies of each left in the wall.
+    pub fn acceptance(&self, live: &[u8; 34]) -> (Vec<u8>, u8) {
+        let mut tiles = Vec::new();
+        let mut count = 0_u8;
+        for (tile, &left) in live.iter().enumerate() {
+            let owed: u8 = self
+                .blocks
+                .iter()
+                .map(|b| b.want[tile] - b.held[tile])
+                .sum();
+            if owed > 0 && left > 0 {
+                tiles.push(tile as u8);
+                count += left;
+            }
+        }
+        (tiles, count)
+    }
+
+    /// The odds every block of it arrives within `horizon`
+    /// draws, with the blocks treated as independent — the same
+    /// approximation an ordinary plan makes between its cells,
+    /// and used the same way: to divide one goal's odds between
+    /// the arrangements that serve it.
+    pub fn odds(&self, live: &[u8; 34], unseen: u16, horizon: u8) -> f64 {
+        self.blocks
+            .iter()
+            .map(|b| b.odds(live, unseen, horizon))
+            .product()
+    }
+
+    fn key(&self) -> Vec<(Vec<u8>, (u8, u8))> {
+        self.blocks
+            .iter()
+            .map(|b| (b.want_tiles(), b.share))
+            .collect()
+    }
+}
+
+fn expand(counts: &[u8; 34]) -> Vec<u8> {
+    (0..34_u8)
+        .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
+        .collect()
+}
+
+/// One group's cheapest answer: the cost, and the block
+/// multisets that achieve it.
+type GroupWays = (u8, Vec<Vec<BlockShape>>);
+
+/// How many arrangements one group may offer, and how many the
+/// whole hand may. Ties are common — a hand two draws from
+/// chanta is usually two draws from several chantas — and past
+/// a handful they stop being alternatives a reader is choosing
+/// between.
+const GROUP_ALTERNATIVES: usize = 6;
+const HAND_ARRANGEMENTS: usize = 8;
+
+impl ConstrainedShape {
+    /// Every cheapest way to reach `mg` mentsu and `pg` pairs
+    /// from legal blocks, up to [`HAND_ARRANGEMENTS`] of them.
+    ///
+    /// The same search [`Self::constrained_distance`] runs,
+    /// keeping the blocks instead of only their cost.
+    pub fn arrangements(&mut self, counts: &[u8; 34], mg: u8, pg: u8) -> Vec<Arrangement> {
+        // group_best[g][k][p]: cheapest ways for group g to
+        // supply k mentsu and p pairs.
+        let mut best: [[[Option<GroupWays>; 2]; 5]; 4] = Default::default();
+        for (group, slot) in best.iter_mut().enumerate() {
+            let (mentsu, pairs) = &self.groups[group];
+            for (k, row) in slot.iter_mut().enumerate() {
+                for (p, cell) in row.iter_mut().enumerate() {
+                    *cell = group_best(counts, &self.live, mentsu, pairs, k as u8, p as u8);
+                }
+            }
+        }
+
+        let Some(target) = self.constrained_distance(counts, mg, pg) else {
+            return Vec::new();
+        };
+        let mut chosen: Vec<Vec<BlockShape>> = Vec::new();
+        for m0 in 0..=mg {
+            for m1 in 0..=(mg - m0) {
+                for m2 in 0..=(mg - m0 - m1) {
+                    let mentsu = [m0, m1, m2, mg - m0 - m1 - m2];
+                    for pair_group in 0..4 {
+                        if pg == 0 && pair_group > 0 {
+                            continue;
+                        }
+                        let picks: Option<Vec<&GroupWays>> = (0..4)
+                            .map(|g| {
+                                let p = usize::from(pg > 0 && g == pair_group);
+                                best[g][mentsu[g] as usize][p].as_ref()
+                            })
+                            .collect();
+                        let Some(picks) = picks else { continue };
+                        if picks.iter().map(|(c, _)| u16::from(*c)).sum::<u16>()
+                            != u16::from(target)
+                        {
+                            continue;
+                        }
+                        combine(&picks, &mut chosen);
+                    }
+                }
+            }
+        }
+
+        let mut res: Vec<Arrangement> = chosen
+            .iter()
+            .map(|blocks| assign(counts, blocks, pg))
+            .collect();
+        res.sort_by_key(Arrangement::key);
+        res.dedup_by_key(|a| a.key());
+        res.truncate(HAND_ARRANGEMENTS);
+        res
+    }
+}
+
+/// Every combination of one block set per group, capped.
+fn combine(picks: &[&GroupWays], out: &mut Vec<Vec<BlockShape>>) {
+    let mut acc: Vec<Vec<BlockShape>> = vec![Vec::new()];
+    for (_, options) in picks {
+        let mut next = Vec::new();
+        for base in &acc {
+            for option in options {
+                let mut blocks = base.clone();
+                blocks.extend(option.iter().copied());
+                next.push(blocks);
+            }
+        }
+        next.truncate(HAND_ARRANGEMENTS * 2);
+        acc = next;
+    }
+    for blocks in acc {
+        if out.len() < HAND_ARRANGEMENTS * 2 {
+            out.push(blocks);
+        }
+    }
+}
+
+/// Hand the tiles out to the blocks that want them.
+///
+/// The cost model counts a tile once however many blocks ask
+/// for it, so an arrangement's blocks have to be told which
+/// copies are theirs before any of them can say what it still
+/// owes. First come, first served is enough: the total is fixed
+/// by the demand either way, and a copy is a copy.
+fn assign(counts: &[u8; 34], blocks: &[BlockShape], pg: u8) -> Arrangement {
+    let mut left = *counts;
+    let mut planned: Vec<PlannedBlock> = Vec::new();
+    let mut pair_seen = false;
+    for &block in blocks {
+        let want = block.counts();
+        let is_pair = matches!(block, BlockShape::Pair(_));
+        let share = if is_pair && pg > 0 && !pair_seen {
+            pair_seen = true;
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let mut held = [0_u8; 34];
+        for tile in 0..34_usize {
+            let take = want[tile].min(left[tile]);
+            held[tile] = take;
+            left[tile] -= take;
+        }
+        planned.push(PlannedBlock { want, held, share });
+    }
+    // The same five blocks reached by two different splits of
+    // the goal across the suits are one arrangement, not two,
+    // so they are put in tile order before anyone compares them.
+    planned.sort_by_key(|b| (b.want_tiles(), b.share));
+    let cost = planned.iter().map(|b| u16::from(b.need())).sum::<u16>();
+    Arrangement {
+        blocks: planned,
+        cut: left,
+        cost: cost.min(u16::from(u8::MAX)) as u8,
+    }
+}
+
+/// Cheapest arrangements of one group, as their shared cost and
+/// the block multisets that achieve it.
+fn group_best(
+    counts: &[u8; 34],
+    live: &[u8; 34],
+    mentsu: &[BlockShape],
+    pairs: &[BlockShape],
+    k: u8,
+    p: u8,
+) -> Option<GroupWays> {
+    /// The multiset being built and the best found so far.
+    struct Search {
+        chosen: Vec<BlockShape>,
+        best: Option<GroupWays>,
+    }
+
+    fn walk(
+        counts: &[u8; 34],
+        live: &[u8; 34],
+        blocks: &[BlockShape],
+        from: usize,
+        left: u8,
+        demand: &mut [u8; 34],
+        acc: &mut Search,
+    ) {
+        if left == 0 {
+            let mut cost = 0_u32;
+            for (tile, &want) in demand.iter().enumerate() {
+                let held = counts[tile];
+                if want > held + live[tile] {
+                    return;
+                }
+                cost += u32::from(want.saturating_sub(held));
+            }
+            let cost = cost.min(u32::from(u8::MAX)) as u8;
+            match &mut acc.best {
+                Some((b, ways)) if *b == cost => {
+                    if ways.len() < GROUP_ALTERNATIVES {
+                        ways.push(acc.chosen.clone());
+                    }
+                }
+                Some((b, _)) if *b < cost => {}
+                _ => acc.best = Some((cost, vec![acc.chosen.clone()])),
+            }
+            return;
+        }
+        // Blocks are chosen in index order, so each multiset is
+        // built exactly once.
+        for (i, &block) in blocks.iter().enumerate().skip(from) {
+            // A block that would ask for a fifth copy of a tile
+            // stops partway, so undo exactly what was applied.
+            let wanted = block.demand();
+            let mut applied = 0;
+            for &(tile, copies) in &wanted {
+                if demand[tile as usize] + copies > 4 {
+                    break;
+                }
+                demand[tile as usize] += copies;
+                applied += 1;
+            }
+            if applied == wanted.len() {
+                acc.chosen.push(block);
+                walk(counts, live, blocks, i, left - 1, demand, acc);
+                acc.chosen.pop();
+            }
+            for &(tile, copies) in wanted.iter().take(applied) {
+                demand[tile as usize] -= copies;
+            }
+        }
+    }
+
+    let mut acc = Search {
+        chosen: Vec::new(),
+        best: None,
+    };
+    let mut demand = [0_u8; 34];
+    if p == 0 {
+        walk(counts, live, mentsu, 0, k, &mut demand, &mut acc);
+        return acc.best;
+    }
+    for &pair in pairs {
+        for (tile, copies) in pair.demand() {
+            demand[tile as usize] += copies;
+        }
+        acc.chosen.push(pair);
+        walk(counts, live, mentsu, 0, k, &mut demand, &mut acc);
+        acc.chosen.pop();
+        for (tile, copies) in pair.demand() {
+            demand[tile as usize] -= copies;
+        }
+    }
+    acc.best
 }
 
 /// Cheapest way for one suit (or the honors) to supply `k`
@@ -1291,7 +1854,7 @@ mod tests {
                     counts,
                     share: (mg, pg),
                     dist: super::super::structure::shape_distance(&counts, mg, pg),
-                    kotsu: None,
+                    block: None,
                 }
             })
             .collect()
@@ -1393,6 +1956,32 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_is_not_all_triplets_and_all_runs_at_once() {
+        // A cell four draws from four mentsu has not decided
+        // what it will be, so toitoi and pinfu each look free
+        // in it. They cannot both be.
+        let cells = reading(&[("22p", 0, 1), ("33445566s", 4, 0)]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            !(got.contains(&Yaku::Toitoi) && got.contains(&Yaku::Pinfu)),
+            "{got:?}"
+        );
+        assert!(got.contains(&Yaku::Tanyao), "still all simples: {got:?}");
+    }
+
+    #[test]
+    fn the_richer_of_two_incompatible_yaku_wins() {
+        let cells = reading(&[("22p", 0, 1), ("33445566s", 4, 0)]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            got.contains(&Yaku::Toitoi),
+            "toitoi is two han and pinfu one: {got:?}"
+        );
+    }
+
+    #[test]
     fn a_flush_is_not_counted_twice() {
         let cells = reading(&[
             ("123p", 1, 0),
@@ -1425,6 +2014,101 @@ mod tests {
         let mut pricer = Pricer::new(CLOSED, &[4; 34]);
         let got = pricer.yaku_of(&cells);
         assert!(!got.contains(&Yaku::Tanyao), "{got:?}");
+    }
+
+    /// An arrangement written the way a plan row shows it.
+    fn blocks_of(a: &Arrangement) -> Vec<String> {
+        let name = |tiles: &[u8]| {
+            tiles
+                .iter()
+                .map(|&t| {
+                    let (num, suit) = if t < 27 {
+                        (t % 9 + 1, ["m", "p", "s"][(t / 9) as usize])
+                    } else {
+                        (t - 26, "z")
+                    };
+                    format!("{num}{suit}")
+                })
+                .collect::<String>()
+        };
+        a.blocks.iter().map(|b| name(&b.want_tiles())).collect()
+    }
+
+    #[test]
+    fn chanta_arranges_a_finished_hand_into_its_blocks() {
+        // 123m 789p 111s EEE 99s: every block touches an end,
+        // and the arrangement names all five of them.
+        let tiles = hand("123m789p111s99sEE1z").unwrap();
+        let mut shape = ConstrainedShape::new(Yaku::Chanta, CLOSED, &[4; 34]).unwrap();
+        let plans = shape.arrangements(&tiles, 4, 1);
+        assert!(!plans.is_empty());
+        let done = plans.iter().find(|a| a.cost == 0).unwrap();
+        let mut got = blocks_of(done);
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["1m2m3m", "1s1s1s", "1z1z1z", "7p8p9p", "9s9s"],
+            "{got:?}"
+        );
+        assert_eq!(done.cut.iter().sum::<u8>(), 0, "nothing left over");
+    }
+
+    #[test]
+    fn an_arrangement_owes_exactly_the_goals_distance() {
+        // 123m 789p 111s EE and a lone 9s, two draws from
+        // chanta. Every arrangement it offers is two draws out.
+        let tiles = hand("123m789p111s9sEE").unwrap();
+        let mut shape = ConstrainedShape::new(Yaku::Chanta, CLOSED, &[4; 34]).unwrap();
+        let distance = shape.constrained_distance(&tiles, 4, 1).unwrap();
+        assert_eq!(distance, 2);
+        let plans = shape.arrangements(&tiles, 4, 1);
+        assert!(!plans.is_empty());
+        for plan in &plans {
+            assert_eq!(plan.cost, distance, "{:?}", blocks_of(plan));
+            let owed: u8 = plan.blocks.iter().map(PlannedBlock::need).sum();
+            assert_eq!(owed, distance);
+        }
+    }
+
+    #[test]
+    fn an_arrangement_uses_each_copy_once() {
+        // 123m twice: the second 123m may not borrow the first
+        // one's tiles, so it has to owe three draws of its own.
+        let tiles = hand("123m789p111s99sEE").unwrap();
+        let mut shape = ConstrainedShape::new(Yaku::Chanta, CLOSED, &[4; 34]).unwrap();
+        for plan in shape.arrangements(&tiles, 4, 1) {
+            let mut used = [0_u8; 34];
+            for block in &plan.blocks {
+                for (u, h) in used.iter_mut().zip(block.held.iter()) {
+                    *u += h;
+                }
+            }
+            for (tile, &count) in used.iter().enumerate() {
+                assert!(
+                    count + plan.cut[tile] <= tiles[tile],
+                    "tile {tile} handed out {count} times of {}",
+                    tiles[tile]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pinfu_arranges_itself_out_of_runs_alone() {
+        let tiles = hand("123m456m789m123p55p").unwrap();
+        let east = Context {
+            seat: Some(27),
+            round: Some(27),
+            ..CLOSED
+        };
+        let mut shape = ConstrainedShape::new(Yaku::Pinfu, east, &[4; 34]).unwrap();
+        let plans = shape.arrangements(&tiles, 4, 1);
+        let done = plans.iter().find(|a| a.cost == 0).unwrap();
+        for block in &done.blocks {
+            let tiles = block.want_tiles();
+            let run = tiles.len() == 3 && tiles[1] == tiles[0] + 1 && tiles[2] == tiles[0] + 2;
+            assert!(run || block.share == (0, 1), "{:?}", blocks_of(done));
+        }
     }
 
     #[test]
