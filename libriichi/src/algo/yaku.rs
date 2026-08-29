@@ -928,6 +928,14 @@ pub struct ConstrainedShape {
     /// the game. An anchor lives in one group, so this is true
     /// of the other three; see [`Self::holdout_exact`].
     ///
+    /// Only [`Self::anchored`] ever sets one, and it must stay
+    /// that way: the shortcut is right because an anchored goal
+    /// permits every block, so a group its anchor does not
+    /// touch is genuinely the ordinary question. A shape that
+    /// both pins blocks and narrows the legal ones — what
+    /// [`Self::intersect`] would build for ittsu beside chanta
+    /// — has to enumerate every group.
+    ///
     /// [`shape_distance`]: super::structure::shape_distance
     holdout: [bool; 4],
     live: [u8; 34],
