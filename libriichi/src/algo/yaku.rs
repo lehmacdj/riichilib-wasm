@@ -29,10 +29,16 @@
 //! plain goal uses. What they do not get is a plan tree: the
 //! ordinary decomposition would plan blocks they forbid.
 //!
-//! Cross-block patterns — ittsu, sanshoku, iipeiko — fit
-//! neither frame, because their constraint ties one suit's
-//! blocks to another's, which is exactly the factoring
-//! [`ConstrainedShape`] relies on. They are not modelled.
+//! Cross-block patterns — ittsu, sanshoku, iipeiko — are a
+//! third kind, and are not yet offered as goals. Their
+//! constraint is not a predicate on blocks at all but a demand
+//! for particular ones, which no [`LegalBlocks`] list can
+//! express. What they need is [`ConstrainedShape::anchored`]:
+//! the demanded blocks are pinned into a group's search and the
+//! rest of the hand is enumerated around them. An anchor lives
+//! in one group, so the other three stay free and keep the
+//! per-suit factoring intact; what crosses suits is only the
+//! choice of anchor, and there is a short list of those.
 
 use super::point::Point;
 use super::structure::GoalShape;
@@ -910,6 +916,20 @@ pub struct ConstrainedShape {
     /// Legal mentsu and pairs of each group, in group order:
     /// the three suits, then the honors.
     groups: [GroupBlocks; 4],
+    /// Blocks each group must supply, whatever else it
+    /// supplies. Empty for a yaku that constrains every block
+    /// rather than demanding particular ones; see
+    /// [`Self::anchored`].
+    forced: [Vec<BlockShape>; 4],
+    /// Groups an anchored goal leaves alone, whose blocks are
+    /// therefore the ordinary question [`shape_distance`]
+    /// already answers — exactly, since no block spans two
+    /// groups, and much faster than enumerating every block in
+    /// the game. An anchor lives in one group, so this is true
+    /// of the other three; see [`Self::holdout_exact`].
+    ///
+    /// [`shape_distance`]: super::structure::shape_distance
+    holdout: [bool; 4],
     live: [u8; 34],
     /// `k` mentsu and `p` pairs from a group holding these
     /// copies, as `[k][p]`, with [`NO_COST`] for impossible.
@@ -961,6 +981,8 @@ impl ConstrainedShape {
         }
         Some(Self {
             groups,
+            forced: Default::default(),
+            holdout: [false; 4],
             live: *live,
             cache: HashMap::new(),
         })
@@ -1030,6 +1052,8 @@ impl ConstrainedShape {
         });
         Self {
             groups,
+            forced: Default::default(),
+            holdout: [false; 4],
             live: *live,
             cache: HashMap::new(),
         }
@@ -1084,15 +1108,113 @@ impl ConstrainedShape {
             return *hit;
         }
         let (mentsu, pairs) = &self.groups[group as usize];
+        let forced = &self.forced[group as usize];
+        // A free group's own tiles, so the ordinary analysis
+        // can be asked about them alone.
+        let mut own = [0_u8; 34];
+        own[lo as usize..hi as usize].copy_from_slice(&counts[lo as usize..hi as usize]);
         let mut table = [[NO_COST; 2]; 5];
         for (k, row) in table.iter_mut().enumerate() {
             for (p, cell) in row.iter_mut().enumerate() {
-                *cell = group_min_cost(counts, &self.live, mentsu, pairs, k as u8, p as u8)
-                    .unwrap_or(NO_COST);
+                *cell = if self.holdout[group as usize] {
+                    group_holdout_cost(&own, &self.live, forced, k as u8, p as u8)
+                } else {
+                    group_min_cost(counts, &self.live, mentsu, pairs, forced, k as u8, p as u8)
+                }
+                .unwrap_or(NO_COST);
             }
         }
         self.cache.insert((group, key), table);
         table
+    }
+
+    /// The goal of a hand that must contain `anchor` — a
+    /// specific multiset of mentsu — and is otherwise
+    /// unconstrained.
+    ///
+    /// This is the shape of the cross-block yaku. Ittsu wants
+    /// 123, 456 and 789 of one suit; sanshoku the same run in
+    /// all three; iipeiko one run twice. None of them is a
+    /// predicate on blocks — every block in the game is legal
+    /// beside them — so none can be written as a
+    /// [`LegalBlocks`] list. What they are is a *demand*, and a
+    /// demand is a block already chosen: the anchor takes its
+    /// share of the goal and its share of the tiles, and the
+    /// rest of the hand answers the ordinary question with what
+    /// is left.
+    ///
+    /// The factoring survives because an anchor block lives in
+    /// one group, so pinning it constrains that group and
+    /// leaves the others free. What crosses suits is only the
+    /// *choice* of anchor, and there is a small fixed list of
+    /// those to try.
+    pub fn anchored(anchor: &[[u8; 34]], live: &[u8; 34]) -> Option<Self> {
+        let mut forced: [Vec<BlockShape>; 4] = Default::default();
+        for want in anchor {
+            let block = match expand(want).as_slice() {
+                [a, b, c] if a == b && b == c => BlockShape::Kotsu(*a),
+                [a, b, c] if *b == a + 1 && *c == a + 2 && *a < 27 && a / 9 == c / 9 => {
+                    BlockShape::Shuntsu(*a)
+                }
+                _ => return None,
+            };
+            forced[group_of(block_tile(block)) as usize].push(block);
+        }
+        let holdout = std::array::from_fn(|g| Self::holdout_exact(&forced[g]));
+        Some(Self {
+            groups: Self::every_block(),
+            forced,
+            holdout,
+            live: *live,
+            cache: HashMap::new(),
+        })
+    }
+
+    /// Whether an anchor can be priced by holding it out —
+    /// letting it take the tiles it wants and asking the
+    /// ordinary analysis about what is left — rather than
+    /// enumerating the free blocks around it.
+    ///
+    /// The hold-out gives the remainder the tiles the anchor
+    /// did not take, but it cannot tell it what the anchor
+    /// spoke *for*, and the ordinary analysis assumes four
+    /// copies of everything. So the remainder happily plans
+    /// blocks the anchor has already priced out of existence,
+    /// and the answer comes back short.
+    ///
+    /// It is tempting to think a one-copy anchor is safe, since
+    /// it leaves three and no block wants more than three.
+    /// Two blocks do: 345m anchored beside a remainder reading
+    /// 555m and 456m asks for five copies of 5m. So the
+    /// reduction is exact for an empty anchor and no other —
+    /// which is still most of the work, because an anchor lives
+    /// in one group and leaves the other three alone.
+    ///
+    /// The tests hold both counterexamples, and sweep the empty
+    /// case against the search to show the split is where it is
+    /// claimed to be.
+    const fn holdout_exact(forced: &[BlockShape]) -> bool {
+        forced.is_empty()
+    }
+
+    /// Every block the game has, by group. An anchored goal
+    /// forbids none of them; the list is what lets the exact
+    /// search enumerate the free remainder when it is asked to
+    /// check the fast one.
+    fn every_block() -> [GroupBlocks; 4] {
+        std::array::from_fn(|group| {
+            let (lo, hi) = group_range(group as u8);
+            let mut mentsu = Vec::new();
+            let mut pairs = Vec::new();
+            for tile in lo..hi {
+                mentsu.push(BlockShape::Kotsu(tile));
+                pairs.push(BlockShape::Pair(tile));
+                if group < 3 && tile + 2 < hi {
+                    mentsu.push(BlockShape::Shuntsu(tile));
+                }
+            }
+            (mentsu, pairs)
+        })
     }
 }
 
@@ -1286,7 +1408,15 @@ impl ConstrainedShape {
             let (mentsu, pairs) = &self.groups[group];
             for (k, row) in slot.iter_mut().enumerate() {
                 for (p, cell) in row.iter_mut().enumerate() {
-                    *cell = group_best(counts, &self.live, mentsu, pairs, k as u8, p as u8);
+                    *cell = group_best(
+                        counts,
+                        &self.live,
+                        mentsu,
+                        pairs,
+                        &self.forced[group],
+                        k as u8,
+                        p as u8,
+                    );
                 }
             }
         }
@@ -1401,6 +1531,7 @@ fn group_best(
     live: &[u8; 34],
     mentsu: &[BlockShape],
     pairs: &[BlockShape],
+    forced: &[BlockShape],
     k: u8,
     p: u8,
 ) -> Option<GroupWays> {
@@ -1465,23 +1596,40 @@ fn group_best(
         }
     }
 
+    let mut demand = [0_u8; 34];
+    let k = k.checked_sub(forced.len() as u8)?;
+    for block in forced {
+        for (tile, copies) in block.demand() {
+            if demand[tile as usize] + copies > 4 {
+                return None;
+            }
+            demand[tile as usize] += copies;
+        }
+    }
     let mut acc = Search {
-        chosen: Vec::new(),
+        chosen: forced.to_vec(),
         best: None,
     };
-    let mut demand = [0_u8; 34];
     if p == 0 {
         walk(counts, live, mentsu, 0, k, &mut demand, &mut acc);
         return acc.best;
     }
     for &pair in pairs {
-        for (tile, copies) in pair.demand() {
+        let wanted = pair.demand();
+        let mut applied = 0;
+        for &(tile, copies) in &wanted {
+            if demand[tile as usize] + copies > 4 {
+                break;
+            }
             demand[tile as usize] += copies;
+            applied += 1;
         }
-        acc.chosen.push(pair);
-        walk(counts, live, mentsu, 0, k, &mut demand, &mut acc);
-        acc.chosen.pop();
-        for (tile, copies) in pair.demand() {
+        if applied == wanted.len() {
+            acc.chosen.push(pair);
+            walk(counts, live, mentsu, 0, k, &mut demand, &mut acc);
+            acc.chosen.pop();
+        }
+        for &(tile, copies) in wanted.iter().take(applied) {
             demand[tile as usize] -= copies;
         }
     }
@@ -1497,6 +1645,7 @@ fn group_min_cost(
     live: &[u8; 34],
     mentsu: &[BlockShape],
     pairs: &[BlockShape],
+    forced: &[BlockShape],
     k: u8,
     p: u8,
 ) -> Option<u8> {
@@ -1545,22 +1694,93 @@ fn group_min_cost(
         }
     }
 
-    let mut best = None;
+    // The forced blocks are simply blocks already chosen: they
+    // seed the demand and use up that many of the `k` mentsu,
+    // and the free ones are enumerated around them. Seeding
+    // rather than filtering is what makes this exact — a free
+    // block that wants a copy the forced blocks already spoke
+    // for is refused by the same fifth-copy check as any other
+    // collision.
     let mut demand = [0_u8; 34];
+    let k = k.checked_sub(forced.len() as u8)?;
+    for block in forced {
+        for (tile, copies) in block.demand() {
+            if demand[tile as usize] + copies > 4 {
+                return None;
+            }
+            demand[tile as usize] += copies;
+        }
+    }
+    let mut best = None;
     if p == 0 {
         walk(counts, live, mentsu, 0, k, &mut demand, &mut best);
         return best;
     }
     for &pair in pairs {
-        for (tile, copies) in pair.demand() {
+        let wanted = pair.demand();
+        let mut applied = 0;
+        for &(tile, copies) in &wanted {
+            if demand[tile as usize] + copies > 4 {
+                break;
+            }
             demand[tile as usize] += copies;
+            applied += 1;
         }
-        walk(counts, live, mentsu, 0, k, &mut demand, &mut best);
-        for (tile, copies) in pair.demand() {
+        if applied == wanted.len() {
+            walk(counts, live, mentsu, 0, k, &mut demand, &mut best);
+        }
+        for &(tile, copies) in wanted.iter().take(applied) {
             demand[tile as usize] -= copies;
         }
     }
     best
+}
+
+/// The same question [`group_min_cost`] answers with `forced`
+/// blocks, answered instead by holding those blocks out: they
+/// take what the group already holds, buy the rest, and the
+/// tiles left over face the ordinary question of supplying the
+/// mentsu and pairs that remain.
+///
+/// This is the fast form, and the one a cross-block yaku wants
+/// — it needs no list of legal blocks at all, so the free
+/// remainder costs one shanten call instead of an enumeration
+/// over every block in the game. Letting the forced blocks take
+/// held copies before drawing any is safe: drawing a copy the
+/// group already holds costs a draw to save the remainder at
+/// most one, so it can tie and never win.
+///
+/// Whether it is *exact* is the open question, and
+/// [`group_min_cost`] is the oracle it is checked against.
+fn group_holdout_cost(
+    counts: &[u8; 34],
+    live: &[u8; 34],
+    forced: &[BlockShape],
+    k: u8,
+    p: u8,
+) -> Option<u8> {
+    let k = k.checked_sub(forced.len() as u8)?;
+    let mut want = [0_u8; 34];
+    for block in forced {
+        for (tile, copies) in block.demand() {
+            want[tile as usize] += copies;
+        }
+    }
+    let mut rest = *counts;
+    let mut owed = 0_u16;
+    for (tile, &wanted) in want.iter().enumerate() {
+        if wanted == 0 {
+            continue;
+        }
+        if wanted > counts[tile] + live[tile] || wanted > 4 {
+            return None;
+        }
+        let held = counts[tile].min(wanted);
+        rest[tile] -= held;
+        owed += u16::from(wanted - held);
+    }
+    let free = super::structure::shape_distance(&rest, k, p);
+    Some((owed + u16::from(free)).min(u16::from(NO_COST - 1)) as u8)
 }
 
 /// Value of a hand worth `han`, in points, as a non-dealer ron.
@@ -1593,6 +1813,190 @@ pub fn count_dora(counts: &[u8; 34], indicators: &[u8]) -> u8 {
 mod tests {
     use super::*;
     use crate::hand::hand;
+
+    /// A deterministic stream of hands, so a sweep that finds a
+    /// counterexample finds the same one again.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            self.0 >> 33
+        }
+
+        /// One suit's worth of tiles: up to `tiles` copies
+        /// spread over the nine numbers, four of each at most.
+        fn suit(&mut self, tiles: u8) -> [u8; 34] {
+            let mut counts = [0_u8; 34];
+            for _ in 0..tiles {
+                let at = (self.next() % 9) as usize;
+                if counts[at] < 4 {
+                    counts[at] += 1;
+                }
+            }
+            counts
+        }
+    }
+
+    /// The anchors the cross-block yaku would ask about, in one
+    /// suit: ittsu's three runs, iipeiko's doubled run, and the
+    /// single blocks sanshoku contributes to a suit.
+    fn anchor_cases() -> Vec<Vec<BlockShape>> {
+        let mut res = vec![vec![
+            BlockShape::Shuntsu(0),
+            BlockShape::Shuntsu(3),
+            BlockShape::Shuntsu(6),
+        ]];
+        for start in 0..7_u8 {
+            res.push(vec![BlockShape::Shuntsu(start)]);
+            res.push(vec![BlockShape::Shuntsu(start), BlockShape::Shuntsu(start)]);
+        }
+        for num in 0..9_u8 {
+            res.push(vec![BlockShape::Kotsu(num)]);
+        }
+        res
+    }
+
+    #[test]
+    fn an_unanchored_group_costs_what_enumerating_it_costs() {
+        // A group with nothing forced in it can be priced two
+        // ways: enumerate every legal way to fill it, or just
+        // ask the ordinary analysis about its tiles. The second
+        // is what an anchored goal does with the three groups
+        // its anchor does not touch, and it is the whole reason
+        // such a goal is affordable — so it had better be the
+        // same number.
+        //
+        // The wall is left non-binding on purpose. That the
+        // ordinary analysis prices a shape without consulting
+        // it is a blindness the plain goal already has; what is
+        // being checked here is the reduction.
+        let (mentsu, pairs) = &ConstrainedShape::every_block()[0];
+        let mut rng = Lcg(0x5eed);
+        let mut checked = 0_u32;
+        for _ in 0..200 {
+            for tiles in [4_u8, 7, 9, 11, 13] {
+                let counts = rng.suit(tiles);
+                let live: [u8; 34] = std::array::from_fn(|t| 4 - counts[t]);
+                for k in 0..=4_u8 {
+                    for p in 0..=1_u8 {
+                        assert_eq!(
+                            group_min_cost(&counts, &live, mentsu, pairs, &[], k, p),
+                            group_holdout_cost(&counts, &live, &[], k, p),
+                            "({k}, {p}) of {:?}",
+                            &counts[..9],
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 5_000, "the sweep is meant to be a sweep");
+    }
+
+    #[test]
+    fn holding_an_anchor_out_is_optimistic_but_never_pessimistic() {
+        // Holding the anchor out drops a constraint — that the
+        // blocks around it must share a wall with it — so it
+        // can only ever come back low. That makes it a usable
+        // lower bound and an unusable price, and the sweep says
+        // how often the two part company at all.
+        let (mentsu, pairs) = &ConstrainedShape::every_block()[0];
+        let mut rng = Lcg(0xd1ce);
+        let (mut checked, mut differed) = (0_u32, 0_u32);
+        for _ in 0..50 {
+            for tiles in [4_u8, 7, 9, 11, 13] {
+                let counts = rng.suit(tiles);
+                let live: [u8; 34] = std::array::from_fn(|t| 4 - counts[t]);
+                for anchor in &anchor_cases() {
+                    for k in 0..=4_u8 {
+                        for p in 0..=1_u8 {
+                            let exact = group_min_cost(&counts, &live, mentsu, pairs, anchor, k, p);
+                            let fast = group_holdout_cost(&counts, &live, anchor, k, p);
+                            match (exact, fast) {
+                                (Some(slow), Some(quick)) => {
+                                    assert!(
+                                        quick <= slow,
+                                        "anchor {anchor:?} for ({k}, {p}) of {:?}",
+                                        &counts[..9],
+                                    );
+                                    differed += u32::from(quick < slow);
+                                }
+                                // Both refuse a goal with fewer
+                                // mentsu than the anchor has
+                                // blocks, and nothing else here
+                                // is out of reach.
+                                (a, b) => assert_eq!(a, b, "anchor {anchor:?} for ({k}, {p})"),
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 50_000, "the sweep is meant to be a sweep");
+        assert!(differed > 0, "the gap is real, not hypothetical");
+    }
+
+    #[test]
+    fn a_doubled_anchor_outruns_the_wall() {
+        // 1111m 33m 55m 67m, asked for four mentsu with 123m
+        // twice among them. Holding the anchor out leaves two
+        // 1m, two 5m and 67m, from which the ordinary analysis
+        // reads 567m and 111m — one draw — for three in all.
+        //
+        // But 111m is not there to be had: four 1m exist, the
+        // anchor has claimed two, and the remainder cannot have
+        // three of the two that are left. The enumeration knows,
+        // because the anchor sits in the same demand array the
+        // free blocks are checked against, and says four.
+        let counts = counts_of(&[(0, 4), (2, 2), (4, 2), (5, 1), (6, 1)]);
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - counts[t]);
+        let anchor = [BlockShape::Shuntsu(0), BlockShape::Shuntsu(0)];
+        let (mentsu, pairs) = &ConstrainedShape::every_block()[0];
+        assert_eq!(
+            group_min_cost(&counts, &live, mentsu, pairs, &anchor, 4, 0),
+            Some(4),
+        );
+        assert_eq!(group_holdout_cost(&counts, &live, &anchor, 4, 0), Some(3));
+    }
+
+    #[test]
+    fn even_a_single_copy_anchor_outruns_the_wall() {
+        // The tempting theorem is that an anchor wanting one
+        // copy of a tile leaves three, and no block wants more
+        // than three, so holding it out is safe.
+        //
+        // Two blocks want more. 3m 44m 5555m 6m 89m, asked for
+        // four mentsu with 345m among them: hold the anchor out
+        // and the remainder reads 456m, 555m and 789m for two
+        // draws — while between them they and the anchor ask
+        // for five copies of 5m. The enumeration says three.
+        //
+        // So the reduction is exact for an empty anchor and no
+        // other, and [`ConstrainedShape::holdout_exact`] says
+        // exactly that.
+        let counts = counts_of(&[(2, 1), (3, 2), (4, 4), (5, 1), (7, 1), (8, 1)]);
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - counts[t]);
+        let anchor = [BlockShape::Shuntsu(2)];
+        let (mentsu, pairs) = &ConstrainedShape::every_block()[0];
+        assert_eq!(
+            group_min_cost(&counts, &live, mentsu, pairs, &anchor, 4, 0),
+            Some(3),
+        );
+        assert_eq!(group_holdout_cost(&counts, &live, &anchor, 4, 0), Some(2));
+        assert!(!ConstrainedShape::holdout_exact(&anchor));
+        assert!(ConstrainedShape::holdout_exact(&[]));
+    }
+
+    /// A hand from (tile, copies) pairs.
+    fn counts_of(held: &[(usize, u8)]) -> [u8; 34] {
+        let mut res = [0_u8; 34];
+        for &(tile, copies) in held {
+            res[tile] = copies;
+        }
+        res
+    }
 
     #[test]
     fn tanyao_restriction_drops_terminals_and_honors() {
