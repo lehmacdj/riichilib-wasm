@@ -777,15 +777,28 @@ fn main() {
 
     let goals = value_goals(&tehai, root, mg, pg, style, &args, opts);
     render_value_table(&mut out, &goals, &args, opts);
-    // The plain goal always renders: it is the hand you have.
-    // A yaku goal earns its tree by beating the plain goal's
-    // expected value, or by being asked for.
+    render_goals(&mut out, &goals, &args, opts, mg, pg);
+    print!("{out}");
+}
+
+/// Every goal that earns a tree, rendered under the value
+/// table. The plain goal always does — it is the hand you
+/// have — and a yaku goal earns one by beating the plain
+/// goal's expected value, or by being asked for.
+fn render_goals(
+    out: &mut String,
+    goals: &[ValueGoal],
+    args: &Args,
+    opts: RenderOpts,
+    mg: u8,
+    pg: u8,
+) {
     let plain_ev = goals
         .iter()
         .find(|g| g.yaku.is_none())
         .and_then(ValueGoal::ev)
         .unwrap_or(0.);
-    for goal in &goals {
+    for goal in goals {
         let Some(root) = goal.root.as_ref() else {
             continue;
         };
@@ -799,20 +812,11 @@ fn main() {
                 out,
                 "{}",
                 opts.color.emphasis(format!(
-                    "Aiming at {}: {} tile(s) away, {} han, {} points{}{}",
+                    "Aiming at {}: {} tile(s) away, {} han, {} points{}",
                     yaku.name(),
                     goal.distance,
                     goal.han,
                     goal.points,
-                    // A yakuhai goal holds its triplet out of the
-                    // tree below, which then answers for one
-                    // mentsu fewer, so the header must say so.
-                    goal.committed
-                        .map_or_else(String::new, |(tile, needed)| format!(
-                            ", holding {} back ({needed} more) and asking the tree below for {}",
-                            format_tiles(&[tile; 3]),
-                            format_share((mg - 1, pg), 0),
-                        )),
                     if args.open {
                         ""
                     } else {
@@ -820,14 +824,22 @@ fn main() {
                     },
                 )),
             );
+            // A yakuhai goal holds its triplet out of the tree
+            // below, which then answers for one mentsu fewer.
+            // Hiding the block entirely made the tree read as a
+            // different hand than the one being planned, so it
+            // gets a line of its own, with the same numbers a
+            // plan cell would carry.
+            if let Some((tile, needed)) = goal.committed {
+                let _ = writeln!(out, "{}", held_line(tile, needed, (mg - 1, pg), opts));
+            }
         }
         let goal_opts = RenderOpts {
             live: goal.live,
             ..opts
         };
-        render_group(&mut out, root, 0, goal_opts, None);
+        render_group(out, root, 0, goal_opts, None);
     }
-    print!("{out}");
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1479,6 +1491,45 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
     summary
 }
 
+/// The block a yakuhai goal holds out of its tree, written as
+/// the plan cell it would be: its token, the draws it still
+/// wants, and the wait-equivalent odds that multiply every plan
+/// below it.
+///
+/// It is a cell in every sense but one — it is not scored
+/// against the same draws as the tree, but alongside it, which
+/// is the same independence the plan trees assume between their
+/// own cells.
+fn held_line(tile: u8, needed: u8, rest: (u8, u8), opts: RenderOpts) -> String {
+    let mut counts = [0_u8; 34];
+    counts[tile as usize] = 3 - needed;
+    let token = match 3 - needed {
+        3 => format_block_token(&Block::Kotsu(tile), Some((1, 0))),
+        2 => format_block_token(&Block::Pair(tile), Some((1, 0))),
+        1 => format_block_token(&Block::Isolated(tile), Some((1, 0))),
+        _ => format!("({})", format_tiles(&[tile; 3])),
+    };
+    let odds = cell_wait_equivalent(&counts, (1, 0), &opts.live, opts.unseen, opts.horizon);
+    format!(
+        "{DETAIL_LINE_INDENT}Held: {}{}  {}{}",
+        opts.color.emphasis(token),
+        opts.color
+            .neutral(format!("→{}", format_share((1, 0), needed))),
+        if needed > 0 {
+            format!(
+                "{}  ≈{odds:.1}  ",
+                format_acceptance("acc", &[tile], opts.live[tile as usize], opts.color)
+            )
+        } else {
+            String::new()
+        },
+        opts.color.neutral(format!(
+            "the tree below answers for {} and is scored alongside this, not after it",
+            format_share(rest, 0),
+        )),
+    )
+}
+
 fn format_goal(m: u8, p: u8) -> String {
     match (m, p) {
         (0, 0) => "cut".to_owned(),
@@ -1603,6 +1654,34 @@ mod tests {
         out
     }
 
+    /// The value table together with the trees under it.
+    fn value_report(argv: &[&str]) -> String {
+        let args = Args::parse_from(std::iter::once("analyze_hand").chain(argv.iter().copied()));
+        let tehai = hand(&args.hand).unwrap();
+        let mut live = [0_u8; 34];
+        for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+            *l = 4_u8.saturating_sub(c);
+        }
+        let opts = RenderOpts {
+            color: ColorStyle::disabled(),
+            all_views: false,
+            mode: Mode::Plan,
+            live,
+            slack: 0,
+            budget: 0,
+            horizon: DEFAULT_PLAN_HORIZON,
+            unseen: unseen_of(&live),
+            score: Score::default(),
+            inherited: 1.,
+        };
+        let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+        let goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts);
+        let mut out = String::new();
+        render_value_table(&mut out, &goals, &args, opts);
+        render_goals(&mut out, &goals, &args, opts, 4, 1);
+        out
+    }
+
     #[test]
     fn tanyao_outranks_the_plain_goal_when_it_costs_nothing() {
         // Every tile is already a simple, so aiming at tanyao
@@ -1642,6 +1721,22 @@ mod tests {
         let rows: Vec<&str> = out.lines().skip(2).collect();
         assert!(rows[0].contains("yakuhai(C)"), "{out}");
         assert!(rows[1].contains("plain"), "{out}");
+    }
+
+    #[test]
+    fn the_yakuhai_triplet_is_shown_rather_than_hidden() {
+        // The chun pair is held out of the tree, which answers
+        // for one mentsu fewer. It still has to be visible: a
+        // tree with no 7z in it is not the hand being planned.
+        let out = value_report(&["234m567p11s99sCC3z"]);
+        let held = out
+            .lines()
+            .find(|l| l.contains("Held:"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(held.contains("(77z)"), "{out}");
+        assert!(held.contains("1m:1"), "one more copy: {out}");
+        assert!(held.contains("acc=7z×2"), "two copies left: {out}");
+        assert!(held.contains("3m+1p"), "what the tree answers for: {out}");
     }
 
     #[test]
