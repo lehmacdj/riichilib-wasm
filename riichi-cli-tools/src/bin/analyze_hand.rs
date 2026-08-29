@@ -1,7 +1,8 @@
 use clap::{Parser, ValueEnum};
 use riichi::algo::structure::{
-    Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_slack, enumerate_plans_multi,
-    shape_distance, shape_stats_with_live,
+    Block, Node, Plan, TileGroup, View, ViewStyle, analyze_hand_slack, cell_wait_equivalent,
+    enumerate_plans_multi, node_wait_equivalent, plan_completion, shape_distance,
+    shape_stats_with_live,
 };
 use riichi::hand::hand;
 use std::fmt::Write as _;
@@ -76,6 +77,17 @@ LEGEND:
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
+  ≈N (--score)   how likely a cell is to reach its share in the
+                 draws left, as the width of a one-draw-away wait
+                 with the same odds: a cell needing one of four
+                 live copies reads ≈4.0, so the scale is the
+                 familiar four-tile kanchan and eight-tile
+                 ryanmen. Cells already at their share, and cut
+                 cells, are left unannotated. The trailing % on a
+                 plan row is that plan's odds against the best
+                 plan in the same group — a ratio, not a
+                 probability: cells are scored as if each had the
+                 draws to itself, so only the comparison is sound
   imp=tiles×N    tiles that don't shorten the path but strictly
                  widen the weighted acceptance (second-order
                  improvement)
@@ -132,6 +144,15 @@ struct Args {
     /// it cannot
     #[arg(long, default_value_t = 6)]
     turn: u8,
+
+    /// Annotate plan cells with how likely they are to reach
+    /// their share in the draws left, written as the width of a
+    /// one-draw-away wait with the same odds: a cell needing one
+    /// of four live copies reads ~4.0, so the scale matches the
+    /// familiar four-tile kanchan and eight-tile ryanmen. Plan
+    /// rows also get their odds relative to the best plan shown
+    #[arg(long)]
+    score: bool,
 
     /// Slack budget for upside: interpretations and plans up to
     /// this many tiles over the optimal distance surface as
@@ -240,6 +261,7 @@ fn main() {
         slack,
         budget: slack,
         horizon,
+        score: args.score,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -277,6 +299,8 @@ struct RenderOpts {
     /// Draws left in the hand, used to order plans by how
     /// likely they are to complete in the time available.
     horizon: u8,
+    /// Show the completion odds the ordering is based on.
+    score: bool,
 }
 
 /// The views worth showing: by default, views serving only the
@@ -450,9 +474,30 @@ fn render_group_plans(
         }
         return;
     }
+    // Exact plans are quoted relative to the best of them, so
+    // the column reads as "how much worse than the leader".
+    let n_exact = per_view
+        .iter()
+        .flat_map(|plans| plans.iter().filter(|p| p.slack == 0))
+        .count();
+    let best = (opts.score && n_exact > 1)
+        .then(|| {
+            views
+                .iter()
+                .zip(&per_view)
+                .flat_map(|(v, plans)| {
+                    plans
+                        .iter()
+                        .filter(|p| p.slack == 0)
+                        .map(|p| plan_completion(&v.nodes, p, &opts.live, opts.horizon))
+                })
+                .fold(0_f64, f64::max)
+        })
+        .filter(|&b| b > 0.);
     for (v, plans) in views.iter().zip(&per_view) {
         for plan in plans.iter().filter(|p| p.slack == 0) {
-            render_plan_row(out, &v.nodes, plan, goals, indent_level, opts);
+            let ratio = best.map(|b| plan_completion(&v.nodes, plan, &opts.live, opts.horizon) / b);
+            render_plan_row(out, &v.nodes, plan, goals, indent_level, opts, ratio);
         }
     }
     let mut upside: Vec<(usize, &Plan)> = per_view
@@ -462,7 +507,9 @@ fn render_group_plans(
         .collect();
     upside.sort_by(|a, b| b.1.promotion_count.cmp(&a.1.promotion_count));
     for (vi, plan) in upside {
-        render_plan_row(out, &views[vi].nodes, plan, goals, indent_level, opts);
+        // A slack plan is not competing with the exact ones —
+        // it explains a draw they miss — so it gets no ratio.
+        render_plan_row(out, &views[vi].nodes, plan, goals, indent_level, opts, None);
     }
 }
 
@@ -477,6 +524,9 @@ fn render_plan_row(
     goals: &[(u8, u8)],
     indent_level: usize,
     opts: RenderOpts,
+    // This plan's completion odds over the best plan shown in
+    // the same group, if scores are being shown.
+    ratio: Option<f64>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     let child_opts = RenderOpts {
@@ -509,9 +559,13 @@ fn render_plan_row(
             format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
         )
     };
+    let odds = match ratio {
+        Some(r) => opts.color.neutral(format!("  {:.0}%", r * 100.)),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
-        "{}{} {}{}  {}",
+        "{}{} {}{}  {}{}",
         indent,
         opts.color.neutral(label),
         opts.color.neutral(goal_prefix),
@@ -521,6 +575,7 @@ fn render_plan_row(
             .collect::<Vec<_>>()
             .join("  "),
         stat,
+        odds,
     );
     if opts.all_views {
         render_nodes_committed(out, nodes, plan, indent_level + 1, child_opts);
@@ -667,20 +722,28 @@ fn committed_single_block(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> 
 }
 
 fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) -> String {
-    match node {
+    let token = match node {
         Node::Block(b) => format_block_token(b, Some(share)),
         Node::Group(tg) => {
             if let Some(b) = committed_single_block(tg, share, opts) {
-                return format_block_token(b, Some(share));
-            }
-            let tiles = format_tiles(&tg.tiles);
-            if share == (0, 0) {
-                format!("~{tiles}")
+                format_block_token(b, Some(share))
             } else {
-                format!("{tiles}→{}", format_share(share, dist))
+                let tiles = format_tiles(&tg.tiles);
+                if share == (0, 0) {
+                    format!("~{tiles}")
+                } else {
+                    format!("{tiles}→{}", format_share(share, dist))
+                }
             }
         }
+    };
+    // A cut cell owes nothing and a finished one is already
+    // there; only a cell with work left has odds worth stating.
+    if !opts.score || share == (0, 0) || dist == 0 {
+        return token;
     }
+    let wait = node_wait_equivalent(node, share, &opts.live, opts.horizon);
+    format!("{token}{}", opts.color.neutral(format!("≈{wait:.1}")))
 }
 
 /// Summary for a group committed to a single share: the share
@@ -764,16 +827,36 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
     // 0); the group's distance is their minimum, so no separate
     // dist field is needed. Upgrade shares (reachable only by
     // spending the slack budget) follow in «».
+    // With --score each real share carries how likely the group
+    // is to deliver it, on the same wait-width scale as the plan
+    // cells, so shape mode can be read without plans.
+    let odds = |m: u8, p: u8| {
+        if !opts.score || (m, p) == (0, 0) || shape_distance(&counts, m, p) == 0 {
+            return String::new();
+        }
+        let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.horizon);
+        format!("≈{wait:.1}")
+    };
     let goals = tg
         .goals
         .iter()
-        .map(|&(m, p)| format_share((m, p), shape_distance(&counts, m, p)))
+        .map(|&(m, p)| {
+            format!(
+                "{}{}",
+                format_share((m, p), shape_distance(&counts, m, p)),
+                odds(m, p)
+            )
+        })
         .chain(
             tg.upgrade_goals
                 .iter()
                 .filter(|_| opts.slack > 0)
                 .map(|&(m, p)| {
-                    format!("«{}»", format_share((m, p), shape_distance(&counts, m, p)))
+                    format!(
+                        "«{}{}»",
+                        format_share((m, p), shape_distance(&counts, m, p)),
+                        odds(m, p)
+                    )
                 }),
         )
         .collect::<Vec<_>>()
@@ -927,6 +1010,7 @@ mod tests {
             slack,
             budget: slack,
             horizon: DEFAULT_PLAN_HORIZON,
+            score: false,
         };
         render_group(&mut out, &root, 0, opts, None);
         out

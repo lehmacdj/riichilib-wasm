@@ -846,6 +846,61 @@ fn plan_score(
         .product()
 }
 
+/// A cell's completion odds expressed as the width of a
+/// one-draw-away wait with the same odds over `horizon` draws.
+///
+/// The raw probability is hard to read: it means nothing
+/// without knowing the horizon, and its per-cell form quietly
+/// assumes the cell has every draw to itself. Inverting it onto
+/// the tile-count scale players already use fixes both. A cell
+/// one draw from its share with four live copies reads as
+/// exactly 4.0, so the unit is calibrated against the familiar
+/// four-tile kanchan and eight-tile ryanmen; a cell further out
+/// is quoted in the same currency, which is what makes `15m`
+/// (3.2, its `3m` bridging into a ryankan) legibly better than
+/// `19s` (2.0).
+pub fn cell_wait_equivalent(
+    counts: &[u8; 34],
+    share: (u8, u8),
+    live: &[u8; 34],
+    horizon: u8,
+) -> f64 {
+    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
+    let odds = cell_completion(
+        counts,
+        share,
+        live,
+        n_unseen,
+        horizon,
+        &mut CellCache::new(),
+    );
+    if odds >= 1. {
+        return n_unseen;
+    }
+    n_unseen * (1. - (1. - odds).powf(1. / horizon.max(1) as f64))
+}
+
+/// [`cell_wait_equivalent`] for the tiles of one node.
+pub fn node_wait_equivalent(node: &Node, share: (u8, u8), live: &[u8; 34], horizon: u8) -> f64 {
+    cell_wait_equivalent(&counts_of(&node_tiles(node)), share, live, horizon)
+}
+
+/// The plan's own completion odds — the product [`plan_score`]
+/// sorts on. Meaningful only as a ratio against the other plans
+/// over the same cells; see [`plan_score`] for why.
+pub fn plan_completion(nodes: &[Node], plan: &Plan, live: &[u8; 34], horizon: u8) -> f64 {
+    let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
+    let n_unseen = live.iter().map(|&c| c as f64).sum::<f64>().max(1.);
+    plan_score(
+        plan,
+        &child_counts,
+        live,
+        n_unseen,
+        horizon,
+        &mut CellCache::new(),
+    )
+}
+
 /// Order of two scored plans serving the same goal, best first:
 /// exact plans before slack ones, then plan quality.
 fn plan_cmp(a: &(f64, Plan), b: &(f64, Plan)) -> Ordering {
