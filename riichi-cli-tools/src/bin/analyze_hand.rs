@@ -802,6 +802,9 @@ impl Row<'_> {
 struct GoalPlans<'a> {
     goal: &'a ValueGoal,
     opts: RenderOpts,
+    /// The whole hand this goal's rows are read against; see
+    /// [`PriceCtx`].
+    price: PriceCtx,
     views: Vec<&'a View>,
     per_view: Vec<Vec<Plan>>,
     exact: Vec<ScoredPlan>,
@@ -1042,15 +1045,17 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
             let (root, pricing) = (goal.root.as_ref()?, goal.pricing?);
             let goal_opts = RenderOpts {
                 live: goal.live,
-                price: Some(pricing),
                 ..opts
             };
+            let price = PriceCtx::root(pricing);
             let views = visible_views(root, opts.all_views, None, opts.slack > 0);
             let mut scorer = PlanScorer::new(&goal_opts.live, goal_opts.unseen, goal_opts.horizon);
-            let (per_view, exact) = scored_plans(&views, &root.goals, goal_opts, &mut scorer);
+            let (per_view, exact) =
+                scored_plans(&views, &root.goals, goal_opts, &mut scorer, Some(&price));
             Some(GoalPlans {
                 goal,
                 opts: goal_opts,
+                price,
                 views,
                 per_view,
                 exact,
@@ -1228,10 +1233,8 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 plan,
                 price,
             } => {
-                let opts = scored
-                    .iter()
-                    .find(|g| std::ptr::eq(g.goal, *goal))
-                    .map_or(opts, |g| g.opts);
+                let entry = scored.iter().find(|g| std::ptr::eq(g.goal, *goal));
+                let opts = entry.map_or(opts, |g| g.opts);
                 render_plan_row(
                     out,
                     nodes,
@@ -1243,7 +1246,7 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                         ratio: None,
                         price: Some(price),
                         lead: reading_lead(goal, opts),
-                        extra_draws: goal.committed.map_or(0, |(_, needed)| needed),
+                        ctx: entry.map(|g| &g.price),
                         subtrees: {
                             let plain_first = goal.yaku.is_none() && !unfolded_plain;
                             unfolded_plain |= goal.yaku.is_none();
@@ -1419,7 +1422,6 @@ fn main() {
             Score::from_kinds(&args.score)
         },
         inherited: 1.,
-        price: None,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -1460,7 +1462,7 @@ fn main() {
         }
     }
     if !args.value || partial {
-        render_group(&mut out, &root, 0, opts, None);
+        render_group(&mut out, &root, 0, opts, None, None);
         print!("{out}");
         return;
     }
@@ -1498,9 +1500,6 @@ struct RenderOpts {
     /// of the plans this subtree is nested under; 1.0 at the
     /// root and whenever the modifier is off.
     inherited: f64,
-    /// Set where a plan covers the whole hand, so its rows can
-    /// be priced; see [`Pricing`].
-    price: Option<Pricing>,
 }
 
 /// The views worth showing: by default, views serving only the
@@ -1515,10 +1514,9 @@ struct RenderOpts {
 /// What a plan row needs to be priced: the situation, the dora
 /// indicators, and the odds the hand completes at all.
 ///
-/// Carried only where a plan covers the whole hand — the root
-/// of the plain goal's tree — and cleared below it. A nested
-/// plan reads only part of the hand, so the yaku it lands
-/// depends on cells it cannot see.
+/// A nested plan reads only part of the hand, so the yaku it
+/// lands depends on cells it cannot see; [`PriceCtx`] is what
+/// carries those cells down to it.
 #[derive(Debug, Clone, Copy)]
 struct Pricing {
     ctx: Context,
@@ -1632,6 +1630,71 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
         .join(" · ")
 }
 
+/// What it takes to price the rows of one subtree: the
+/// situation, and the rest of the reading those rows are read
+/// against.
+///
+/// A row at the root reads the whole hand, so the pricer sees
+/// every block it will build. A row nested inside a committed
+/// group reads one cell of a reading the rows above it have
+/// already fixed, and on its own it is not a hand at all —
+/// which is why nested rows used to carry acceptance and
+/// nothing else. `outside` is that fixed remainder, so the
+/// pricer is handed a whole hand either way, and
+/// `pricing.hand_odds` is the odds the path down to here has
+/// already spent, so a nested EV is on the same scale as a
+/// root one and the rows of a subtree sum to the row above
+/// them.
+struct PriceCtx {
+    pricing: Pricing,
+    /// Cells of the reading that lie outside this subtree.
+    outside: Vec<Cell>,
+}
+
+impl PriceCtx {
+    /// What a whole-hand tree is read against: nothing but the
+    /// block its goal holds back.
+    fn root(pricing: Pricing) -> Self {
+        let mut outside = Vec::new();
+        if let Some((tile, needed)) = pricing.held {
+            let mut counts = [0_u8; 34];
+            counts[tile as usize] = 3 - needed;
+            let mut want = [0_u8; 34];
+            want[tile as usize] = 3;
+            outside.push(Cell {
+                counts,
+                share: (1, 0),
+                dist: needed,
+                block: Some(want),
+            });
+        }
+        Self { pricing, outside }
+    }
+
+    /// What one cell's subtree is read against: every other
+    /// cell of the row joins the fixed remainder, and the
+    /// row's own odds become the odds its subtree divides.
+    fn nested(&self, siblings: &[Cell], odds: f64) -> Self {
+        let mut outside = self.outside.clone();
+        outside.extend_from_slice(siblings);
+        Self {
+            pricing: Pricing {
+                hand_odds: odds,
+                ..self.pricing
+            },
+            outside,
+        }
+    }
+
+    /// Draws owed by the cells outside this subtree, which its
+    /// own plans do not count but its reading still owes.
+    fn extra_draws(&self) -> u8 {
+        self.outside
+            .iter()
+            .fold(0_u8, |acc, c| acc.saturating_add(c.dist))
+    }
+}
+
 /// The parts of a plan row that come from outside the plan: what
 /// the reading is worth, and any cells that belong to it but
 /// live outside the tree that produced it.
@@ -1647,9 +1710,12 @@ struct RowExtras<'a> {
     /// leaders: a dozen readings each unfolding their groups
     /// buries the comparison they exist to support.
     subtrees: bool,
-    /// Draws owed by a cell outside the tree — the yakuhai
-    /// triplet — which the plan's own distances do not count.
-    extra_draws: u8,
+    /// The whole hand this row is one reading of, where it is
+    /// being priced; see [`PriceCtx`]. It also supplies the
+    /// draws owed outside the tree — the yakuhai triplet, and
+    /// everything an ancestor row fixed — which the plan's own
+    /// distances do not count.
+    ctx: Option<&'a PriceCtx>,
 }
 
 impl RowExtras<'_> {
@@ -1660,7 +1726,7 @@ impl RowExtras<'_> {
             ratio: None,
             price: None,
             lead: String::new(),
-            extra_draws: 0,
+            ctx: None,
             subtrees: true,
         }
     }
@@ -1949,6 +2015,7 @@ fn scored_plans(
     goals: &[(u8, u8)],
     opts: RenderOpts,
     scorer: &mut PlanScorer,
+    price: Option<&PriceCtx>,
 ) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
     let node_lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
     let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(
@@ -1981,9 +2048,10 @@ fn scored_plans(
             }
         }
     }
-    let Some(pricing) = opts.price else {
+    let Some(price) = price else {
         return (per_view, exact);
     };
+    let pricing = price.pricing;
 
     let total: f64 = exact.iter().map(|e| e.odds).sum();
     let mut valuer = Valuer::new(pricing, &opts.live);
@@ -2000,18 +2068,10 @@ fn scored_plans(
                 block: None,
             })
             .collect();
-        if let Some((tile, needed)) = pricing.held {
-            let mut counts = [0_u8; 34];
-            counts[tile as usize] = 3 - needed;
-            let mut want = [0_u8; 34];
-            want[tile as usize] = 3;
-            cells.push(Cell {
-                counts,
-                share: (1, 0),
-                dist: needed,
-                block: Some(want),
-            });
-        }
+        // The cells the rows above this one have already
+        // fixed. Without them a nested plan is not a hand and
+        // the pricer has nothing to say about it.
+        cells.extend_from_slice(&price.outside);
         let yaku = valuer.pricer.yaku_of(&cells);
         // Dora in a cell the plan cuts are dora you discard.
         let mut kept = [0_u8; 34];
@@ -2078,6 +2138,7 @@ fn render_group(
     indent_level: usize,
     opts: RenderOpts,
     committed: Option<(u8, u8)>,
+    price: Option<&PriceCtx>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     // A group committed to cut contributes nothing; its
@@ -2138,7 +2199,7 @@ fn render_group(
         };
         let plan_upgrades = opts.slack > 0 && (committed.is_some() || opts.budget > 0);
         let plan_views = visible_views(tg, opts.all_views, committed, plan_upgrades);
-        render_group_plans(out, &plan_views, &goals, indent_level + 1, opts);
+        render_group_plans(out, &plan_views, &goals, indent_level + 1, opts, price);
         return;
     }
 
@@ -2184,9 +2245,10 @@ fn render_group_plans(
     goals: &[(u8, u8)],
     indent_level: usize,
     opts: RenderOpts,
+    price: Option<&PriceCtx>,
 ) {
     let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
-    let (per_view, exact) = scored_plans(views, goals, opts, &mut scorer);
+    let (per_view, exact) = scored_plans(views, goals, opts, &mut scorer, price);
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
             render_nodes(out, &v.nodes, indent_level, opts);
@@ -2224,7 +2286,7 @@ fn render_group_plans(
                 ratio,
                 price: entry.price.as_ref(),
                 lead: String::new(),
-                extra_draws: 0,
+                ctx: price,
                 subtrees: true,
             },
         );
@@ -2264,6 +2326,7 @@ fn render_plan_row(
     opts: RenderOpts,
     extras: RowExtras<'_>,
 ) {
+    let price = extras.ctx;
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     // Under 'cumulative' a nested plan is quoted against the
     // whole hand, so this row's odds multiply into everything
@@ -2276,9 +2339,6 @@ fn render_plan_row(
         } else {
             1.
         },
-        // Only a plan reading a whole hand can be priced, and
-        // the cells below this row read part of one.
-        price: None,
         ..opts
     };
     let goal_prefix = if goals.len() > 1 {
@@ -2313,17 +2373,18 @@ fn render_plan_row(
             .neutral(format!("  {:.0}%", r * opts.inherited * 100.)),
         None => String::new(),
     };
-    let value = match (extras.price, opts.price) {
-        (Some(price), Some(pricing)) => format!(
+    let value = match (extras.price, price) {
+        (Some(price), Some(ctx)) => format!(
             "  {}  {}  {}",
             opts.color.neutral(format!(
                 "{} away  p={:.1}%",
                 plan.dists.iter().map(|&d| u16::from(d)).sum::<u16>()
-                    + u16::from(extras.extra_draws),
+                    + u16::from(ctx.extra_draws()),
                 price.odds * 100.
             )),
             opts.color.emphasis(format!("ev={:.0}", price.ev)),
-            opts.color.neutral(describe_outcomes(price, pricing.ctx)),
+            opts.color
+                .neutral(describe_outcomes(price, ctx.pricing.ctx)),
         ),
         _ => String::new(),
     };
@@ -2346,15 +2407,52 @@ fn render_plan_row(
     if !extras.subtrees {
         return;
     }
+    // What the subtree of any one cell is read against: this
+    // row minus that cell, on top of whatever the row itself
+    // was read against. A slack row is priced at nothing and
+    // passes nothing down — it is not a reading of the hand
+    // yet, so neither is anything below it.
+    let nested = |at: usize, siblings: &[FlatCell]| -> Option<PriceCtx> {
+        let ctx = price?;
+        let odds = extras.price?.odds;
+        let rest: Vec<Cell> = siblings
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != at)
+            .map(|(_, c)| Cell {
+                counts: node_counts(c.node),
+                share: c.share,
+                dist: c.dist,
+                block: None,
+            })
+            .collect();
+        Some(ctx.nested(&rest, odds))
+    };
     if opts.all_views {
-        render_nodes_committed(out, nodes, plan, indent_level + 1, child_opts);
+        render_nodes_committed(
+            out,
+            nodes,
+            plan,
+            indent_level + 1,
+            child_opts,
+            price,
+            extras.price,
+        );
         return;
     }
-    for cell in &cells {
+    for (at, cell) in cells.iter().enumerate() {
         if let Node::Group(sub) = cell.node
             && committed_needs_expansion(cell.share, cell.dist)
         {
-            render_group(out, sub, indent_level + 1, child_opts, Some(cell.share));
+            let sub_price = nested(at, &cells);
+            render_group(
+                out,
+                sub,
+                indent_level + 1,
+                child_opts,
+                Some(cell.share),
+                sub_price.as_ref(),
+            );
         }
     }
 }
@@ -2459,8 +2557,20 @@ fn render_nodes_committed(
     plan: &Plan,
     indent_level: usize,
     opts: RenderOpts,
+    price: Option<&PriceCtx>,
+    row: Option<&Price>,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
+    let cells: Vec<Cell> = nodes
+        .iter()
+        .zip(plan.shares.iter().zip(&plan.dists))
+        .map(|(node, (&share, &dist))| Cell {
+            counts: node_counts(node),
+            share,
+            dist,
+            block: None,
+        })
+        .collect();
     let mut pending: Vec<String> = Vec::new();
     let flush = |out: &mut String, pending: &mut Vec<String>| {
         if !pending.is_empty() {
@@ -2469,12 +2579,28 @@ fn render_nodes_committed(
         }
     };
 
-    for (node, &share) in nodes.iter().zip(plan.shares.iter()) {
+    for (at, (node, &share)) in nodes.iter().zip(plan.shares.iter()).enumerate() {
         match node {
             Node::Block(b) => pending.push(format_block_token(b, Some(share))),
             Node::Group(sub) => {
                 flush(out, &mut pending);
-                render_group(out, sub, indent_level, opts, Some(share));
+                let sub_price = price.zip(row).map(|(ctx, p)| {
+                    let rest: Vec<Cell> = cells
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != at)
+                        .map(|(_, c)| *c)
+                        .collect();
+                    ctx.nested(&rest, p.odds)
+                });
+                render_group(
+                    out,
+                    sub,
+                    indent_level,
+                    opts,
+                    Some(share),
+                    sub_price.as_ref(),
+                );
             }
         }
     }
@@ -2584,7 +2710,7 @@ fn render_nodes(out: &mut String, nodes: &[Node], indent_level: usize, opts: Ren
             Node::Block(b) => pending.push(format_block_token(b, None)),
             Node::Group(sub) => {
                 flush(out, &mut pending);
-                render_group(out, sub, indent_level, opts, None);
+                render_group(out, sub, indent_level, opts, None, None);
             }
         }
     }
@@ -2785,7 +2911,6 @@ mod tests {
             unseen: unseen_of(&live),
             score: Score::default(),
             inherited: 1.,
-            price: None,
         };
         let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
         let goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts);
@@ -2797,6 +2922,29 @@ mod tests {
     /// The expanded reading rows of a report, best first.
     fn readings(out: &str) -> Vec<&str> {
         out.lines().filter(|l| l.starts_with("  Plan:")).collect()
+    }
+
+    /// The plan rows nested inside an expanded reading.
+    fn nested_readings(out: &str) -> Vec<&str> {
+        out.lines()
+            .filter(|l| l.starts_with("      Plan:"))
+            .collect()
+    }
+
+    /// The `p=` percentage a priced row quotes.
+    fn odds_of(row: &str) -> f64 {
+        let at = row.find("p=").unwrap() + 2;
+        let rest = &row[at..];
+        let end = rest.find('%').unwrap();
+        rest[..end].parse().unwrap()
+    }
+
+    /// The `ev=` a priced row quotes.
+    fn ev_of(row: &str) -> f64 {
+        let at = row.find("ev=").unwrap() + 3;
+        let rest = &row[at..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest[..end].parse().unwrap()
     }
 
     /// The han a reading or goal row claims.
@@ -2817,6 +2965,60 @@ mod tests {
         assert!(best.contains("tanyao"), "{out}");
         assert!(best.contains("pinfu"), "{out}");
         assert_eq!(han_of(best), 3, "riichi and both yaku: {out}");
+    }
+
+    #[test]
+    fn a_nested_reading_is_priced_like_a_root_one() {
+        // The 3456m group has four readings, and until they
+        // were priced they carried acceptance and nothing
+        // else — so the choice between them read as "take the
+        // widest" even where the widest is the worst. Every
+        // nested row now names the yaku the whole hand lands
+        // if the group goes that way, and its odds are the
+        // parent row's odds divided among them, so the ev
+        // column means the same thing at every depth.
+        let out = value_report(&["3456m234p567p88s5z", "--yaku-slack", "0"]);
+        let parent = readings(&out)
+            .into_iter()
+            .find(|r| r.contains("3456m\u{2192}2m:2"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let nested = nested_readings(&out);
+        assert!(nested.len() > 1, "{out}");
+        for row in &nested {
+            assert!(row.contains("ev="), "{out}");
+            assert!(row.contains("riichi"), "{out}");
+        }
+        let odds: f64 = nested.iter().map(|r| odds_of(r)).sum();
+        assert!(
+            (odds - odds_of(parent)).abs() < 0.15,
+            "nested odds divide the row above them: {out}"
+        );
+    }
+
+    #[test]
+    fn the_widest_branch_of_a_group_is_not_always_the_best_one() {
+        // Inside 3456m, reading it as 34m+56m accepts fourteen
+        // tiles and every one of them keeps tanyao; reading it
+        // as 3m+456m accepts seventeen and three of them —
+        // the 1m and 2m — are terminals that do not. That is
+        // the whole point of pricing a nested row: acceptance
+        // alone ranks these the wrong way round.
+        let out = value_report(&["3456m234p567p88s5z", "--yaku-slack", "0"]);
+        let nested = nested_readings(&out);
+        let wide = nested
+            .iter()
+            .find(|r| r.contains("(3m)"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let narrow = nested
+            .iter()
+            .find(|r| r.contains("(34m)"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(wide.contains("\u{d7}17"), "the wider branch: {out}");
+        assert!(narrow.contains("\u{d7}14"), "the narrower branch: {out}");
+        assert!(
+            ev_of(wide) < ev_of(narrow),
+            "and the worse one, having drawn the terminals: {out}"
+        );
     }
 
     #[test]
@@ -3087,9 +3289,8 @@ mod tests {
             unseen: unseen_of(&live),
             score: Score::default(),
             inherited: 1.,
-            price: None,
         };
-        render_group(&mut out, &root, 0, opts, None);
+        render_group(&mut out, &root, 0, opts, None, None);
         out
     }
 
@@ -3112,9 +3313,8 @@ mod tests {
             unseen: unseen_of(&live),
             score,
             inherited: 1.,
-            price: None,
         };
-        render_group(&mut out, &root, 0, opts, None);
+        render_group(&mut out, &root, 0, opts, None, None);
         out
     }
 
