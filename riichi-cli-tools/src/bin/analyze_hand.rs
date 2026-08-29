@@ -98,7 +98,11 @@ LEGEND:
                  distance is exact, but the ordinary
                  decomposition would plan blocks they forbid, so
                  they are priced without odds and left unranked
-                 rather than estimated
+                 rather than estimated. Only a full hand — 13
+                 tiles, or 14 before the discard — is valued: a
+                 shorter hand is a fragment with no yaku to reach
+                 and no points to name, so it is ranked on speed
+                 alone
   acc=tiles×N    tiles that bring the shape closer to a goal share;
                  N counts live copies (4 minus copies already in
                  the hand)
@@ -208,7 +212,8 @@ struct Args {
     round: Option<String>,
 
     /// Ignore value entirely and rank on speed alone, as when
-    /// all that matters is reaching tenpai
+    /// all that matters is reaching tenpai. Implied for a hand
+    /// shorter than 13 tiles, which has no value to speak of
     #[arg(long)]
     no_value: bool,
 
@@ -313,6 +318,10 @@ impl ColorStyle {
 /// Default (mentsu, pair) goal for a shape of `count` tiles:
 /// as many mentsu as fit, plus a pair when the remainder allows
 /// working toward one.
+/// Tiles in a hand between draws. Below this the hand is a
+/// fragment: it cannot hold a yaku, so it has no value to rank.
+const FULL_HAND: u8 = 13;
+
 fn default_goal(count: u8) -> (u8, u8) {
     let mg = (count / 3).min(4);
     let pg = if count.is_multiple_of(3) { 0 } else { 1 };
@@ -657,7 +666,30 @@ fn main() {
             format!("  ({} tile(s) away)", root.stats.distance)
         }
     );
-    if args.no_value {
+    // Value only means anything for a hand that could win.
+    // A fragment has no yaku to reach and no points to name, so
+    // it is ranked on speed alone whatever the value flags say.
+    let partial = count < FULL_HAND;
+    if partial {
+        let ignored: Vec<&str> = [
+            ("--dora", args.dora.is_some()),
+            ("--open", args.open),
+            ("--seat", args.seat.is_some()),
+            ("--round", args.round.is_some()),
+            ("--yaku", !args.yaku.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect();
+        if !ignored.is_empty() {
+            eprintln!(
+                "Note: {} ignored: {count} tiles is short of a \
+                 full hand, which is valued; ranking on speed alone",
+                ignored.join(", "),
+            );
+        }
+    }
+    if args.no_value || partial {
         render_group(&mut out, &root, 0, opts, None);
         print!("{out}");
         return;
