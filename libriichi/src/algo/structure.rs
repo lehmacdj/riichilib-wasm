@@ -1576,7 +1576,20 @@ fn interpretation_goal_shares(
         .map(|g| (g, 0_u8))
         .chain(upgrade_goals.iter().map(|g| (g, 1_u8)))
     {
-        let serve_excess = block_tally_cost(m, p, t, i, mg, pg) - shape_distance(counts, mg, pg);
+        // The tally counts blocks, not tiles, so it cannot see
+        // that two pairs are two pairs of the *same* tile:
+        // 1111m tallies as two pairs and is charged one draw
+        // each to make them kotsu, which would want six copies
+        // of a tile that has four. Where it comes back under
+        // the exact distance it has done exactly that, and an
+        // interpretation whose own cost is unknown cannot be
+        // called optimal for anything — so its share is
+        // dropped rather than guessed at.
+        let Some(serve_excess) =
+            block_tally_cost(m, p, t, i, mg, pg).checked_sub(shape_distance(counts, mg, pg))
+        else {
+            continue;
+        };
         match goal_slack + serve_excess {
             0 => exact.push((mg, pg)),
             1 => upgrades.push((mg, pg)),
@@ -2643,5 +2656,27 @@ mod tests {
             }
         }
         check(&root);
+    }
+
+    #[test]
+    fn four_copies_of_a_tile_are_not_two_pairs_worth_of_kotsu() {
+        // 1111 2222m tallies as four pairs, and the tally
+        // charges one draw to turn each into a kotsu — six
+        // copies of a tile that has four. The claim came back
+        // under the exact distance, and the subtraction that
+        // assumed it never could underflowed.
+        //
+        // The hand itself is unremarkable: 111m, 123m and 22m
+        // is one draw away, on any of the four 3m.
+        let tiles = hand("11112222m").unwrap();
+        let root = analyze_hand(&tiles, 2, 1);
+        assert_eq!(root.stats.distance, 1);
+        assert_eq!(root.stats.acceptance, vec![2]);
+
+        // And the 14-tile version is simply four runs and a
+        // pair, which it had been crashing on rather than
+        // saying.
+        let tiles = hand("11112222333344m").unwrap();
+        assert_eq!(analyze_hand(&tiles, 4, 1).stats.distance, 0);
     }
 }
