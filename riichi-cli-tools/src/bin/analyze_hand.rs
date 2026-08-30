@@ -103,7 +103,13 @@ LEGEND:
                  blocks may be built rather than which tiles may
                  be held, so their distance, acceptance and odds
                  are exact but the ordinary decomposition would
-                 plan blocks they forbid
+                 plan blocks they forbid. Ittsu and the sanshoku
+                 pair do have a tree: they forbid nothing and
+                 instead demand particular blocks, which are
+                 held out of the tree and shown in front of it
+                 the way a yakuhai triplet is. Only the closest
+                 member of such a family is offered — seven
+                 sanshoku are the same advice at seven prices
   yaku (N%)      a yaku a reading reaches without paying a draw
                  is reachable, not certain: 123m23m789p111s99s
                  is one tile from junchan and one tile from a
@@ -122,8 +128,9 @@ LEGEND:
                  multiplied by what each pays. The readings of
                  the hand as it stands therefore sum to the
                  figure in the header. Every price is a floor:
-                 no --dora means no dora, ittsu and the
-                 sanshoku family are not modelled at all, and
+                 no --dora means no dora, iipeiko and its double
+                 are not modelled at all, calls are not modelled
+                 so an open hand's odds are the closed ones, and
                  pinfu is credited on its blocks alone because
                  the two-sided wait is not modelled.
                  Off unless --value is passed: by default the
