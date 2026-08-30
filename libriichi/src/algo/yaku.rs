@@ -844,6 +844,27 @@ impl Pricer {
     /// distributed over the cells and the whole reading is
     /// priced once per distribution; see [`Self::carry`].
     fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
+        self.placement(set, cells, dist).is_some()
+    }
+
+    /// Where a reading builds the blocks `set` demands: the
+    /// yaku that merely forbid, whose constraint every cell
+    /// carries, and one list of finished blocks per cell.
+    /// `None` when no distribution of the demands leaves the
+    /// reading at `dist` draws — which is what "the set does
+    /// not fit this reading" means.
+    ///
+    /// The caller that wants the *odds* of landing a set needs
+    /// this and not just the yes: a cell's chance of arriving
+    /// as an ittsu's 456m is not its chance of arriving as any
+    /// mentsu, and nothing but the placement says which cell
+    /// was asked for what.
+    pub fn placement(
+        &mut self,
+        set: &[Yaku],
+        cells: &[Cell],
+        dist: u32,
+    ) -> Option<(Vec<Yaku>, Vec<Vec<[u8; 34]>>)> {
         let (demanding, rest): (Vec<Yaku>, Vec<Yaku>) =
             set.iter().partition(|y| y.anchor().is_some());
         // Two yaku asking for the same block ask for it once.
@@ -864,10 +885,11 @@ impl Pricer {
             }
         }
         if demands.len() > MAX_DEMANDS {
-            return false;
+            return None;
         }
         demands.sort_unstable();
-        self.carry(&rest, &demands, cells, dist)
+        let placed = self.carry(&rest, &demands, cells, dist)?;
+        Some((rest, placed))
     }
 
     /// Whether `cells` can build every block in `demands` and
@@ -880,7 +902,13 @@ impl Pricer {
     /// cell can only make its obligation harder, never easier,
     /// which is what lets a partial sum over the draws already
     /// spent prune the search.
-    fn carry(&mut self, rest: &[Yaku], demands: &[[u8; 34]], cells: &[Cell], dist: u32) -> bool {
+    fn carry(
+        &mut self,
+        rest: &[Yaku],
+        demands: &[[u8; 34]],
+        cells: &[Cell],
+        dist: u32,
+    ) -> Option<Vec<Vec<[u8; 34]>>> {
         // What each cell owes carrying each subset of the
         // demands. Computed up front so the search below is
         // arithmetic over a table rather than a walk that has
@@ -919,12 +947,21 @@ impl Pricer {
             })
             .unwrap_or(u32::MAX);
         if base == u32::MAX {
-            return false;
+            return None;
         }
         if demands.is_empty() {
-            return base == dist;
+            return (base == dist).then(|| vec![Vec::new(); cells.len()]);
         }
-        fn walk(table: &[Vec<u32>], at: usize, left: usize, total: u32, dist: u32) -> bool {
+        /// The subset each cell was given, in cell order, for
+        /// the first hand-out that leaves the total at `dist`.
+        fn walk(
+            table: &[Vec<u32>],
+            at: usize,
+            left: usize,
+            total: u32,
+            dist: u32,
+            out: &mut Vec<usize>,
+        ) -> bool {
             if left == 0 {
                 return total == dist;
             }
@@ -935,11 +972,12 @@ impl Pricer {
             let mut sub = left;
             loop {
                 let swapped = total - table[at][0] + table[at][sub];
-                if table[at][sub] != u32::from(UNREACHABLE)
-                    && swapped <= dist
-                    && walk(table, at + 1, left ^ sub, swapped, dist)
-                {
-                    return true;
+                if table[at][sub] != u32::from(UNREACHABLE) && swapped <= dist {
+                    out.push(sub);
+                    if walk(table, at + 1, left ^ sub, swapped, dist, out) {
+                        return true;
+                    }
+                    out.truncate(at);
                 }
                 if sub == 0 {
                     break;
@@ -948,7 +986,24 @@ impl Pricer {
             }
             false
         }
-        walk(&table, 0, masks - 1, base, dist)
+        let mut given = Vec::new();
+        if !walk(&table, 0, masks - 1, base, dist, &mut given) {
+            return None;
+        }
+        // Cells past the last one to be given anything carry
+        // nothing.
+        given.resize(cells.len(), 0);
+        Some(
+            given
+                .into_iter()
+                .map(|mask| {
+                    (0..demands.len())
+                        .filter(|i| mask >> i & 1 == 1)
+                        .map(|i| demands[i])
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     /// Draws `cell` owes toward its share while building

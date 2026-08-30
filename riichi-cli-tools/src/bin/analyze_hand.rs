@@ -1807,10 +1807,12 @@ impl RowExtras<'_> {
     }
 }
 
-/// Shapes for the yaku sets an outcome split asks about, kept
-/// because the same sets recur across every reading of a hand
-/// and because each shape's own cost tables stay warm inside it.
-type ShapeCache = HashMap<Vec<Yaku>, Option<ConstrainedShape>>;
+/// Shapes for the questions an outcome split asks one cell:
+/// the yaku that forbid, and the blocks that cell has been
+/// asked to build. Kept because the same questions recur across
+/// every cell of every reading and because each shape's own
+/// cost tables stay warm inside it.
+type ShapeCache = HashMap<(Vec<Yaku>, Vec<[u8; 34]>), Option<ConstrainedShape>>;
 
 /// The working state that pricing a hand's readings shares
 /// between them: what credits a reading, the shapes its outcome
@@ -1854,20 +1856,40 @@ struct Outcome {
 /// to the unconstrained odds is the fraction of a reading's
 /// completions that keep the yaku — which is the number a row
 /// needs and did not have.
+///
+/// A yaku that *demands* blocks conditions one cell rather than
+/// all of them, and which cell is not something the cells can
+/// be asked one at a time — so the pricer is asked where it
+/// puts the demand first. Without that the constraint is simply
+/// dropped, the conditional odds come back equal to the
+/// unconstrained ones, and a reading claims an ittsu that only
+/// one of its own branches lands.
 fn odds_landing(
     cells: &[Cell],
     set: &[Yaku],
     ctx: Context,
     opts: RenderOpts,
-    shapes: &mut ShapeCache,
+    valuer: &mut Valuer,
 ) -> f64 {
     let live = Yaku::live_for(set, &opts.live);
-    let mut shape = shapes
-        .remove(set)
-        .unwrap_or_else(|| ConstrainedShape::intersect(set, &[], ctx, &live));
-    let res = cells
+    // A set that demands nothing constrains every cell equally
+    // and needs no placement — which is worth saying, because
+    // asking for one would also re-derive the reading's own
+    // distance, and a plan whose cells were costed elsewhere
+    // need not agree with it.
+    let (rest, placed) = if set.iter().all(|y| y.anchor().is_none()) {
+        (set.to_vec(), vec![Vec::new(); cells.len()])
+    } else {
+        let dist: u32 = cells.iter().map(|c| u32::from(c.dist)).sum();
+        match valuer.pricer.placement(set, cells, dist) {
+            Some(found) => found,
+            None => return 0.,
+        }
+    };
+    cells
         .iter()
-        .map(|cell| {
+        .zip(&placed)
+        .map(|(cell, demands)| {
             if cell.share == (0, 0) {
                 return 1.;
             }
@@ -1884,11 +1906,16 @@ fn odds_landing(
             }
             let mut counts = cell.counts;
             for (tile, held) in counts.iter_mut().enumerate() {
-                if !set.iter().all(|y| y.allows(tile as u8)) {
+                if !rest.iter().all(|y| y.allows(tile as u8)) {
                     *held = 0;
                 }
             }
-            match shape.as_mut() {
+            let key = (rest.clone(), demands.clone());
+            let mut shape = valuer
+                .shapes
+                .remove(&key)
+                .unwrap_or_else(|| ConstrainedShape::intersect(&rest, demands, ctx, &live));
+            let res = match shape.as_mut() {
                 Some(shape) => {
                     shape_completion(shape, &counts, cell.share, &live, opts.unseen, opts.horizon)
                 }
@@ -1900,11 +1927,11 @@ fn odds_landing(
                     opts.unseen,
                     opts.horizon,
                 ),
-            }
+            };
+            valuer.shapes.insert(key, shape);
+            res
         })
-        .product::<f64>();
-    shapes.insert(set.to_vec(), shape);
-    res
+        .product()
 }
 
 /// How a reading's completions divide between the yaku they
@@ -1963,7 +1990,7 @@ fn outcomes_of(
             return merge_outcomes(res);
         }
     }
-    let whole = odds_landing(cells, &[], ctx, opts, &mut valuer.shapes);
+    let whole = odds_landing(cells, &[], ctx, opts, valuer);
     if whole <= 0. {
         return vec![pay(credited, 1.)];
     }
@@ -1972,7 +1999,7 @@ fn outcomes_of(
     // keep is the one it gives up last.
     let mut order: Vec<(Yaku, f64)> = credited
         .iter()
-        .map(|&y| (y, odds_landing(cells, &[y], ctx, opts, &mut valuer.shapes)))
+        .map(|&y| (y, odds_landing(cells, &[y], ctx, opts, valuer)))
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -1980,7 +2007,7 @@ fn outcomes_of(
     let mut set: Vec<Yaku> = Vec::new();
     for (yaku, _) in order {
         set.push(yaku);
-        let with = odds_landing(cells, &set, ctx, opts, &mut valuer.shapes);
+        let with = odds_landing(cells, &set, ctx, opts, valuer);
         chain.push((set.clone(), (with / whole).clamp(0., 1.)));
     }
 
@@ -3240,6 +3267,28 @@ mod tests {
             assert!(best.contains(yaku), "{yaku} missing: {out}");
         }
         assert_eq!(han_of(best), 6, "{out}");
+    }
+
+    #[test]
+    fn an_ittsu_a_reading_can_still_miss_is_not_claimed_outright() {
+        // 12345m 79m 234p 3p 55s reads as two manzu mentsu from
+        // 12345m and a third from 79m, which is an ittsu if the
+        // middle one lands on 456m. Drawing the 3m makes 345m
+        // instead and there is no ittsu at all — the row's own
+        // subtree says so, splitting into a branch that keeps
+        // it and one that does not.
+        //
+        // The parent claimed it outright, because a yaku that
+        // demands blocks conditions one cell rather than all of
+        // them, and asking the cells one at a time dropped the
+        // constraint entirely.
+        let out = value_report(&["12345m79m234p55s3p"]);
+        let best = readings(&out)[0];
+        assert!(best.contains("ittsu(m)"), "{out}");
+        assert!(
+            best.matches("han").count() > 1,
+            "and does not claim it outright: {out}",
+        );
     }
 
     #[test]
