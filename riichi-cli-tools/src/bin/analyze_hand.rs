@@ -281,8 +281,9 @@ struct Args {
     value: bool,
 
     /// Analyse this yaku whatever it costs, bypassing the slack
-    /// and value filters (e.g. --yaku chinitsu(s)). Repeatable;
-    /// a bare 'honitsu' or 'chinitsu' means every suit
+    /// and value filters (e.g. --yaku chinitsu(s)). Repeatable.
+    /// A bare 'honitsu', 'chinitsu' or 'ittsu' means every
+    /// suit; a bare 'sanshoku' or 'doukou', every number
     #[arg(long)]
     yaku: Vec<String>,
 
@@ -1064,7 +1065,7 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 live: goal.live,
                 ..opts
             };
-            let price = PriceCtx::root(pricing, &goal.committed);
+            let price = PriceCtx::root(pricing, &goal.committed, &opts.live);
             let views = visible_views(root, opts.all_views, None, opts.slack > 0);
             let mut scorer = PlanScorer::new(&goal_opts.live, goal_opts.unseen, goal_opts.horizon);
             let (per_view, exact) =
@@ -1658,6 +1659,13 @@ struct PriceCtx {
     pricing: Pricing,
     /// Cells of the reading that lie outside this subtree.
     outside: Vec<Cell>,
+    /// Copies of each tile left in the wall, unrestricted.
+    /// Held apart from `RenderOpts::live`, which a yaku goal
+    /// has already spent on the blocks it holds back: those
+    /// blocks draw from the whole wall, so weighing what they
+    /// still want against what is left over for the tree
+    /// undercounts them.
+    wall: [u8; 34],
 }
 
 impl PriceCtx {
@@ -1667,7 +1675,7 @@ impl PriceCtx {
     /// them, so they join the cells being priced; without them
     /// the pricer would look at a yakuhai goal's tree and not
     /// find the yakuhai.
-    fn root(pricing: Pricing, held: &[PlannedBlock]) -> Self {
+    fn root(pricing: Pricing, held: &[PlannedBlock], wall: &[u8; 34]) -> Self {
         let outside = held
             .iter()
             .map(|block| Cell {
@@ -1677,7 +1685,11 @@ impl PriceCtx {
                 block: Some(block.want),
             })
             .collect();
-        Self { pricing, outside }
+        Self {
+            pricing,
+            outside,
+            wall: *wall,
+        }
     }
 
     /// What one cell's subtree is read against: every other
@@ -1692,6 +1704,7 @@ impl PriceCtx {
                 ..self.pricing
             },
             outside,
+            wall: self.wall,
         }
     }
 
@@ -2377,13 +2390,15 @@ fn render_plan_row(
         // — an ittsu one draw from its 9m would otherwise say
         // it accepts nothing at all.
         let (mut tiles, mut count) = (plan.acceptance.clone(), plan.acceptance_count);
-        for cell in price.iter().flat_map(|ctx| ctx.outside.iter()) {
-            let Some(want) = cell.block else { continue };
-            for tile in 0..34_u8 {
-                let at = tile as usize;
-                if want[at] > cell.counts[at] && !tiles.contains(&tile) {
-                    tiles.push(tile);
-                    count += opts.live[at];
+        for ctx in price {
+            for cell in &ctx.outside {
+                let Some(want) = cell.block else { continue };
+                for tile in 0..34_u8 {
+                    let at = tile as usize;
+                    if want[at] > cell.counts[at] && !tiles.contains(&tile) {
+                        tiles.push(tile);
+                        count += ctx.wall[at];
+                    }
                 }
             }
         }
@@ -3041,6 +3056,73 @@ mod tests {
         assert!(
             ev_of(wide) < ev_of(narrow),
             "and the worse one, having drawn the terminals: {out}"
+        );
+    }
+
+    #[test]
+    fn the_run_that_lands_sanshoku_beats_the_one_that_does_not() {
+        // 345m 345p 34s 678p 99s is one draw from home either
+        // way, and which draw decides what it is worth: the 5s
+        // makes 345s and the sanshoku, the 2s makes 234s and a
+        // pinfu. The row has to say both, because a reading
+        // priced at its best outcome would claim 7700 and mean
+        // it.
+        let out = value_report(&["345m345p34s678p99s", "--yaku-slack", "0"]);
+        let best = readings(&out)[0];
+        assert!(best.contains("sanshoku(345)"), "{out}");
+        assert!(
+            best.matches("han").count() > 1,
+            "and says it is not certain: {out}",
+        );
+    }
+
+    #[test]
+    fn an_ittsu_and_two_dragons_do_not_fit_in_one_hand() {
+        // Ittsu wants three of the four mentsu and each dragon
+        // wants the fourth. Every reading of 123456789m CC FF
+        // is worth the ittsu and one dragon, and the list must
+        // not find a reading worth both — which is what asking
+        // the yaku one at a time would say.
+        let out = value_report(&["123456789m CCFF", "--yaku-slack", "0"]);
+        for row in readings(&out) {
+            assert!(row.contains("ittsu(m)"), "{out}");
+            assert_eq!(
+                row.matches("yakuhai").count(),
+                1,
+                "one spare mentsu, one dragon: {out}",
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_closest_member_of_a_family_earns_a_row() {
+        // Seven sanshoku are the same advice at seven prices.
+        // Only the one the hand is nearest belongs in a list
+        // meant for choosing between plans.
+        let out = value_report(&["345m345p34s678p99s"]);
+        let offered: Vec<&str> = out
+            .lines()
+            .filter(|l| l.trim_start().starts_with("sanshoku("))
+            .collect();
+        assert_eq!(offered.len(), 1, "{out}");
+        assert!(offered[0].contains("sanshoku(345)"), "{out}");
+    }
+
+    #[test]
+    fn a_goal_that_holds_blocks_back_still_says_what_it_wants() {
+        // Aiming at ittsu here leaves the tree with nothing to
+        // do: 234p and 55s are finished, and the only draw the
+        // hand still owes is the 9m of a block held outside the
+        // tree. Reading the acceptance off the tree alone would
+        // say the hand accepts nothing.
+        let out = value_report(&["123m456m78m234p55s", "--yaku", "ittsu(m)"]);
+        let row = readings(&out)
+            .into_iter()
+            .find(|r| r.contains("789m"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            row.contains("acc=9m\u{d7}4"),
+            "and weighs it against the whole wall, which the              goal has already spent on the block itself: {out}",
         );
     }
 
