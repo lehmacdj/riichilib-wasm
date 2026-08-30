@@ -750,9 +750,16 @@ type GroupBlocks = (Vec<BlockShape>, Vec<BlockShape>);
 const UNREACHABLE: u8 = u8::MAX;
 
 /// How many demanded blocks one reading is checked for at
-/// once. Three dragons and an ittsu is already four, and the
-/// assignment search doubles with each one past that; a set
-/// larger than this is not one a reader is choosing between.
+/// once. The assignment search doubles with each one, so the
+/// cap matters — but it costs nothing, because it is the hand
+/// itself: every demanded block is a mentsu, a hand has four,
+/// and a set wanting more than four distinct blocks cannot be
+/// satisfied by any hand at all. Refusing it is the right
+/// answer and not merely an affordable one.
+///
+/// That holds only because a set's demands are merged rather
+/// than piled up: sanshoku and iipeiko both wanting 123m want
+/// one block between them, not two. See [`Pricer::jointly_free`].
 const MAX_DEMANDS: usize = 4;
 
 impl Pricer {
