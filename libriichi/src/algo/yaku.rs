@@ -924,6 +924,13 @@ impl Pricer {
             Some(shape) => shape
                 .constrained_distance(&cell.counts, mg, pg)
                 .unwrap_or(UNREACHABLE),
+            // No shape, and a block demanded: the intersection
+            // is empty, which is a contradiction and not an
+            // absence. Ittsu wants 456m and chanta will not
+            // have it, so this cell cannot serve both at any
+            // price — and falling through to the tile masks
+            // would price it as though neither had spoken.
+            None if !demands.is_empty() => UNREACHABLE,
             // Nothing in the set constrains blocks and nothing
             // demands one, so what is left is the intersection
             // of their tile masks.
@@ -2800,5 +2807,51 @@ mod tests {
         assert_eq!(count_dora(&tiles, &[1]), 0, "2m indicates 3m");
         // 9m wraps to 1m, so it indicates nothing here.
         assert_eq!(count_dora(&tiles, &[8]), 0);
+    }
+
+    #[test]
+    fn a_chanta_reading_cannot_also_be_an_ittsu_one() {
+        // 123m, 789m, 999s and an east, all chanta blocks, plus
+        // a 1245m group one draw from either 123m or 456m. Read
+        // as chanta it draws the 3m; read as the middle of an
+        // ittsu it draws the 6m. Both goals are one draw away,
+        // and asked one at a time both look free — but 456m is
+        // not a chanta block, so no single reading is both.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("789m", 1, 0),
+            ("1245m", 1, 0),
+            ("999s", 1, 0),
+            ("E", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            !(got.contains(&Yaku::Chanta) && got.contains(&Yaku::Ittsu(0))),
+            "{got:?}"
+        );
+        assert!(got.contains(&Yaku::Chanta), "{got:?}");
+    }
+
+    #[test]
+    fn a_pinfu_reading_cannot_also_carry_a_dragon_triplet() {
+        // Three runs, a pair, and a cell three draws from a
+        // mentsu it has not chosen. Pinfu says that mentsu is a
+        // run; the yakuhai says it is a chun triplet. The cell
+        // pays the same three draws either way, which is what
+        // makes both look free until they are asked together.
+        let cells = reading(&[
+            ("234m", 1, 0),
+            ("567m", 1, 0),
+            ("234p", 1, 0),
+            ("", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            !(got.contains(&Yaku::Pinfu) && got.contains(&Yaku::Yakuhai(33))),
+            "{got:?}"
+        );
     }
 }
