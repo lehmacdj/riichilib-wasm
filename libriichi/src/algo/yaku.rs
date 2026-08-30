@@ -2641,6 +2641,92 @@ mod tests {
     }
 
     #[test]
+    fn the_set_a_reading_keeps_is_the_richest_one_that_fits() {
+        // yaku_of builds its set greedily: richest han first,
+        // keep a yaku while the whole set still fits one
+        // reading. Greedy is not obviously optimal — a rich
+        // yaku taken early can shut out two cheaper ones worth
+        // more together — so it is checked against the honest
+        // answer, which is every subset of the individually
+        // free yaku.
+        let mut rng = Lcg(0xfa11);
+        for _ in 0..40 {
+            let mut counts = [0_u8; 34];
+            for _ in 0..13 {
+                let at = (rng.next() % 34) as usize;
+                if counts[at] < 4 {
+                    counts[at] += 1;
+                }
+            }
+            let cells = cells_of(&counts);
+            let dist: u32 = cells.iter().map(|c| u32::from(c.dist)).sum();
+            let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+            let got = pricer.yaku_of(&cells);
+
+            let free: Vec<Yaku> = pricer
+                .candidates
+                .clone()
+                .into_iter()
+                .filter(|&y| pricer.jointly_free(&[y], &cells, dist))
+                .collect();
+            assert!(free.len() < 16, "too many to enumerate: {free:?}");
+            let mut best = 0_u32;
+            for mask in 0..(1_u32 << free.len()) {
+                let set: Vec<Yaku> = (0..free.len())
+                    .filter(|i| mask >> i & 1 == 1)
+                    .map(|i| free[i])
+                    .collect();
+                if pricer.jointly_free(&set, &cells, dist) {
+                    best = best.max(worth(&set));
+                }
+            }
+            assert_eq!(
+                worth(&got),
+                best,
+                "greedy took {got:?} from {free:?} on {counts:?}",
+            );
+        }
+    }
+
+    /// The han a set is worth once the yaku another already
+    /// implies are dropped, the way [`Pricer::yaku_of`] drops
+    /// them.
+    fn worth(set: &[Yaku]) -> u32 {
+        set.iter()
+            .filter(|&&y| !set.iter().any(|&other| other.supersedes(y)))
+            .map(|y| u32::from(y.han(CLOSED)))
+            .sum()
+    }
+
+    /// A hand cut into five cells serving four mentsu and a
+    /// pair: three tiles each to the mentsu, two to the pair.
+    fn cells_of(counts: &[u8; 34]) -> Vec<Cell> {
+        let tiles = expand(counts);
+        let mut cells = Vec::new();
+        let mut at = 0;
+        for (take, share) in [
+            (3, (1, 0)),
+            (3, (1, 0)),
+            (3, (1, 0)),
+            (2, (1, 0)),
+            (2, (0, 1)),
+        ] {
+            let mut own = [0_u8; 34];
+            for &tile in tiles.iter().skip(at).take(take) {
+                own[tile as usize] += 1;
+            }
+            at += take;
+            cells.push(Cell {
+                counts: own,
+                share,
+                dist: super::super::structure::shape_distance(&own, share.0, share.1),
+                block: None,
+            });
+        }
+        cells
+    }
+
+    #[test]
     fn two_yaku_wanting_the_same_block_want_it_once() {
         // 123m 123m 123p 123s 55z is chanta, sanshoku and
         // iipeiko at once. Sanshoku wants one 123m and iipeiko
