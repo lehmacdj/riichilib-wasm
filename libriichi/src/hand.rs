@@ -271,12 +271,12 @@ mod test {
         assert_eq!(hand("P Wh Wd").unwrap(), hand("555z").unwrap());
         assert_eq!(hand("C R Rd F G Gd").unwrap(), hand("666777z").unwrap());
 
-        assert!(hand("3E").is_err());
-        assert!(hand("h").is_err());
-        assert!(hand("d").is_err());
-        assert!(hand("e").is_err());
+        hand("3E").unwrap_err();
+        hand("h").unwrap_err();
+        hand("d").unwrap_err();
+        hand("e").unwrap_err();
         // `d` only attaches to the color initials, not to the winds.
-        assert!(hand("Ed").is_err());
+        hand("Ed").unwrap_err();
     }
 
     #[test]
