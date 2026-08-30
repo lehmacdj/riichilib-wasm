@@ -487,11 +487,17 @@ impl Yaku {
             tiles[tile] -= held;
             restricted_live[tile] = restricted_live[tile].saturating_sub(wanted - held);
             // What the anchor leaves behind may be a single
-            // copy with no second to draw, and one copy is no
-            // block. Striking it is what lets a yakuhai
-            // reduction stay exact, and it costs the others
-            // nothing: 1m survives 123m with three still out.
-            if tiles[tile] + restricted_live[tile] < 2 {
+            // copy with no second to draw, and a lone honor is
+            // no block: nothing but another copy of itself can
+            // use it. Striking it is what lets a yakuhai
+            // reduction stay exact.
+            //
+            // A number is not in that position, however few
+            // copies are left. The fourth 3m the anchor's
+            // triplet did not take still walks into 345m, so
+            // striking it would price a run the hand already
+            // half holds as one it has to buy.
+            if tile >= 27 && tiles[tile] + restricted_live[tile] < 2 {
                 tiles[tile] = 0;
                 restricted_live[tile] = 0;
             }
@@ -2807,6 +2813,39 @@ mod tests {
         assert_eq!(count_dora(&tiles, &[1]), 0, "2m indicates 3m");
         // 9m wraps to 1m, so it indicates nothing here.
         assert_eq!(count_dora(&tiles, &[8]), 0);
+    }
+
+    #[test]
+    fn a_kotsu_anchor_leaves_a_fourth_copy_a_run_can_still_use() {
+        // 11 3333 4 55 8m 134p, aiming at 333m/333p/333s. The
+        // triplet takes three of the four 3m; the one it leaves
+        // is not a spare pair waiting on a wall with nothing in
+        // it, it is the 3m of 345m, and the hand holds the 4m
+        // and the 5m already. So the hand is five draws out —
+        // two 3p, three 3s — and the reduction the plan tree
+        // runs on has to agree with the exact goal distance.
+        let tiles = hand("1133334558m134p").unwrap();
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - tiles[t]);
+        let doukou = Yaku::Doukou(2);
+        assert_eq!(doukou.distance(CLOSED, &tiles, &live, 4, 1), Some(5));
+        let red = doukou.reduce(CLOSED, &tiles, &live, 4, 1).unwrap();
+        assert_eq!(red.tiles[2], 1, "the fourth 3m stays in the hand");
+        let via = red.prepaid + super::super::structure::shape_distance(&red.tiles, red.mg, red.pg);
+        assert_eq!(via, 5, "prepaid {} on {:?}", red.prepaid, &red.tiles[..9]);
+    }
+
+    #[test]
+    fn a_lone_honor_the_anchor_leaves_behind_is_still_struck() {
+        // The fourth chun after the triplet has taken three is
+        // no block and never will be: nothing but another chun
+        // can use it, and there are none.
+        let tiles = hand("234m567p11s CCCC").unwrap();
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - tiles[t]);
+        let red = Yaku::Yakuhai(33)
+            .reduce(CLOSED, &tiles, &live, 4, 1)
+            .unwrap();
+        assert_eq!(red.tiles[33], 0);
+        assert_eq!(red.live[33], 0);
     }
 
     #[test]
