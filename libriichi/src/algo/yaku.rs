@@ -560,14 +560,13 @@ impl Yaku {
                     + u8::from(ctx.round == Some(t))
                     + u8::from(DRAGONS.contains(&t))
             }
-            Self::Chanta => 1 + u8::from(ctx.closed),
-            Self::Toitoi => 2,
+            // Ittsu and the run sanshoku are chanta's price
+            // and lose their han the same way when the hand
+            // opens. The triplet sanshoku, alone among the
+            // three, keeps both.
+            Self::Chanta | Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
+            Self::Toitoi | Self::Doukou(_) => 2,
             Self::Pinfu => u8::from(ctx.closed),
-            // Both lose a han when the hand is open; the
-            // triplet sanshoku, alone among the three, does
-            // not.
-            Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
-            Self::Doukou(_) => 2,
         }
     }
 
