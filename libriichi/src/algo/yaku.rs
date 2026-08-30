@@ -85,6 +85,14 @@ pub enum Yaku {
     /// All runs, a pair that scores no yakuhai, and — not
     /// modelled here — a two-sided wait.
     Pinfu,
+    /// Ittsu: 123, 456 and 789 of one suit.
+    Ittsu(u8),
+    /// Sanshoku doujun: the same run in all three suits, named
+    /// by the number it starts on, 0 for 123.
+    Sanshoku(u8),
+    /// Sanshoku doukou: the same triplet in all three suits,
+    /// named by its number, 0 for 111.
+    Doukou(u8),
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -107,10 +115,13 @@ pub struct Reduction {
     pub mg: u8,
     pub pg: u8,
     /// Draws owed by the part of the hand held out of the
-    /// analysis — the yakuhai triplet you have yet to fill.
+    /// analysis — the blocks the yaku demands and you have yet
+    /// to fill.
     pub prepaid: u8,
-    /// The tile held back and how many copies it still needs.
-    pub committed: Option<(u8, u8)>,
+    /// The blocks held back, with what the hand already holds
+    /// toward each. One for yakuhai; three for ittsu and the
+    /// sanshoku pair; empty for a yaku that demands nothing.
+    pub committed: Vec<PlannedBlock>,
 }
 
 /// The three suits, in the order their tiles appear in a
@@ -129,31 +140,35 @@ impl Yaku {
     /// it is offered by default; see [`Yaku::suppressed`] and
     /// [`Yaku::candidates`].
     ///
-    /// Still deliberately small. What is absent is the
-    /// cross-block family — ittsu, the sanshoku pair, iipeiko —
-    /// whose constraint spans suits and so breaks the per-suit
-    /// factoring everything here rests on.
+    /// Still deliberately small. What is absent is iipeiko and
+    /// its double, whose anchor wants a run twice — see
+    /// [`ConstrainedShape::holdout_exact`] for why that costs
+    /// more than the anchors here do.
     pub fn all() -> impl Iterator<Item = Self> {
         std::iter::once(Self::Tanyao)
             .chain((0..3).map(Self::Honitsu))
             .chain((0..3).map(Self::Chinitsu))
             .chain(DRAGONS.map(Self::Yakuhai))
             .chain([Self::Chanta, Self::Junchan, Self::Pinfu, Self::Toitoi])
+            .chain((0..3).map(Self::Ittsu))
+            .chain((0..7).map(Self::Sanshoku))
+            .chain((0..9).map(Self::Doukou))
     }
 
     /// Yaku left out of the default candidate list, however
     /// close they are, because the analyzer would price them
     /// wrongly rather than merely roughly.
     ///
-    /// Toitoi is the whole list. Its unfinished blocks are pairs
-    /// waiting on two live copies, which is a terrible draw and
-    /// a fine *call* — and calls are not modelled, so the
-    /// analyzer sees only the bad half. Ranked against goals
-    /// whose cost it does model, toitoi would lose every time
-    /// and say nothing true in the process. `--yaku toitoi`
-    /// asks for it anyway, which is the honest way to offer it.
+    /// Toitoi and the triplet sanshoku are the list, for one
+    /// reason. Their unfinished blocks are pairs waiting on two
+    /// live copies, which is a terrible draw and a fine *call*
+    /// — and calls are not modelled, so the analyzer sees only
+    /// the bad half. Ranked against goals whose cost it does
+    /// model they would lose every time and say nothing true in
+    /// the process. `--yaku toitoi` and `--yaku doukou` ask for
+    /// them anyway, which is the honest way to offer them.
     pub const fn suppressed(self) -> bool {
-        matches!(self, Self::Toitoi)
+        matches!(self, Self::Toitoi | Self::Doukou(_))
     }
 
     /// Every yaku worth considering given what is known. The
@@ -180,6 +195,9 @@ impl Yaku {
             Self::Junchan => "junchan".to_owned(),
             Self::Toitoi => "toitoi".to_owned(),
             Self::Pinfu => "pinfu".to_owned(),
+            Self::Ittsu(s) => format!("ittsu({})", SUITS[s as usize]),
+            Self::Sanshoku(n) => format!("sanshoku({}{}{})", n + 1, n + 2, n + 3),
+            Self::Doukou(n) => format!("doukou({})", n + 1),
         }
     }
 
@@ -208,6 +226,23 @@ impl Yaku {
                     .map(|i| vec![Self::Yakuhai(i as u8 + 27)]),
             };
         }
+        // A sanshoku or a doukou is named by a number rather
+        // than a suit, since it spans all three. Only the first
+        // digit is read, so `sanshoku(123)` and `sanshoku(1)`
+        // are the same request.
+        if let Some((kind, count)) = match kind {
+            "sanshoku" => Some((Self::Sanshoku as fn(u8) -> Self, 7_u8)),
+            "doukou" => Some((Self::Doukou as fn(u8) -> Self, 9_u8)),
+            _ => None,
+        } {
+            return match suit {
+                None => Some((0..count).map(kind).collect()),
+                Some(num) => {
+                    let n = num.chars().next()?.to_digit(10)? as u8;
+                    (1..=count).contains(&n).then(|| vec![kind(n - 1)])
+                }
+            };
+        }
         let suits: Vec<u8> = match suit {
             None => (0..3).collect(),
             Some(s) => vec![SUITS.iter().position(|&x| x == s)? as u8],
@@ -215,6 +250,7 @@ impl Yaku {
         match kind {
             "honitsu" => Some(suits.into_iter().map(Self::Honitsu).collect()),
             "chinitsu" => Some(suits.into_iter().map(Self::Chinitsu).collect()),
+            "ittsu" => Some(suits.into_iter().map(Self::Ittsu).collect()),
             _ => None,
         }
     }
@@ -233,8 +269,54 @@ impl Yaku {
             // forbids a tile outright; see
             // [`Yaku::legal_blocks`]. Junchan at least bars the
             // honors.
-            Self::Yakuhai(_) | Self::Chanta | Self::Toitoi | Self::Pinfu => true,
+            // The anchored yaku demand blocks rather than
+            // forbidding tiles, so they forbid none either;
+            // see [`Yaku::anchor`].
+            Self::Yakuhai(_)
+            | Self::Chanta
+            | Self::Toitoi
+            | Self::Pinfu
+            | Self::Ittsu(_)
+            | Self::Sanshoku(_)
+            | Self::Doukou(_) => true,
             Self::Junchan => tile < 27,
+        }
+    }
+
+    /// The blocks this yaku demands of a hand, for the yaku
+    /// that demand rather than forbid.
+    ///
+    /// This is the third kind of constraint the module knows,
+    /// and the one that makes the cross-block family
+    /// expressible at all. Tanyao forbids tiles; chanta forbids
+    /// blocks; ittsu forbids nothing and *asks* for 123, 456
+    /// and 789 of a suit. A demand is a block already chosen,
+    /// so the rest of the hand goes on being the ordinary
+    /// question with those blocks pinned into it — which is
+    /// what [`ConstrainedShape::anchored`] and [`Yaku::reduce`]
+    /// each do with the answer.
+    ///
+    /// Yakuhai is one of these, and always was: it asks for a
+    /// triplet of one honor and says nothing about the rest.
+    pub fn anchor(self) -> Option<Vec<[u8; 34]>> {
+        let run = |start: u8| {
+            let mut want = [0_u8; 34];
+            for tile in start..start + 3 {
+                want[tile as usize] = 1;
+            }
+            want
+        };
+        let kotsu = |tile: u8| {
+            let mut want = [0_u8; 34];
+            want[tile as usize] = 3;
+            want
+        };
+        match self {
+            Self::Yakuhai(t) => Some(vec![kotsu(t)]),
+            Self::Ittsu(s) => Some((0..3).map(|i| run(s * 9 + i * 3)).collect()),
+            Self::Sanshoku(n) => Some((0..3).map(|s| run(s * 9 + n)).collect()),
+            Self::Doukou(n) => Some((0..3).map(|s| kotsu(s * 9 + n)).collect()),
+            _ => None,
         }
     }
 
@@ -370,33 +452,76 @@ impl Yaku {
                 *copies = 0;
             }
         }
-        let Self::Yakuhai(honor) = self else {
+        let Some(anchor) = self.anchor() else {
             return Some(Reduction {
                 tiles: self.restrict(counts),
                 live: restricted_live,
                 mg,
                 pg,
                 prepaid: 0,
-                committed: None,
+                committed: Vec::new(),
             });
         };
-        let held = counts[honor as usize].min(3);
-        let needed = 3 - held;
-        if mg == 0 || live[honor as usize] < needed {
+        if usize::from(mg) < anchor.len() {
             return None;
         }
-        // The honor's copies are spoken for, so the rest of the
-        // hand can neither hold them nor draw them.
+        let mut want = [0_u8; 34];
+        for block in &anchor {
+            for (w, b) in want.iter_mut().zip(block.iter()) {
+                *w += b;
+            }
+        }
+        // The anchor takes what the hand holds before it buys
+        // anything: drawing a copy already in hand costs a draw
+        // to save the remainder at most one, so it can tie and
+        // never win.
         let mut tiles = *counts;
-        tiles[honor as usize] = 0;
-        restricted_live[honor as usize] = 0;
+        for (tile, &wanted) in want.iter().enumerate() {
+            if wanted == 0 {
+                continue;
+            }
+            if wanted > counts[tile] + live[tile] {
+                return None;
+            }
+            let held = counts[tile].min(wanted);
+            tiles[tile] -= held;
+            restricted_live[tile] = restricted_live[tile].saturating_sub(wanted - held);
+            // What the anchor leaves behind may be a single
+            // copy with no second to draw, and one copy is no
+            // block. Striking it is what lets a yakuhai
+            // reduction stay exact, and it costs the others
+            // nothing: 1m survives 123m with three still out.
+            if tiles[tile] + restricted_live[tile] < 2 {
+                tiles[tile] = 0;
+                restricted_live[tile] = 0;
+            }
+        }
+        // The held copies are shared out block by block, so
+        // each one can say what it holds and what it still
+        // wants.
+        let mut pool: [u8; 34] = std::array::from_fn(|t| counts[t].min(want[t]));
+        let committed: Vec<PlannedBlock> = anchor
+            .iter()
+            .map(|w| {
+                let held = std::array::from_fn(|t| {
+                    let take = w[t].min(pool[t]);
+                    pool[t] -= take;
+                    take
+                });
+                PlannedBlock {
+                    want: *w,
+                    held,
+                    share: (1, 0),
+                }
+            })
+            .collect();
         Some(Reduction {
             tiles,
             live: restricted_live,
-            mg: mg - 1,
+            mg: mg - anchor.len() as u8,
             pg,
-            prepaid: needed,
-            committed: Some((honor, needed)),
+            prepaid: committed.iter().map(PlannedBlock::need).sum(),
+            committed,
         })
     }
 
@@ -432,6 +557,11 @@ impl Yaku {
             Self::Chanta => 1 + u8::from(ctx.closed),
             Self::Toitoi => 2,
             Self::Pinfu => u8::from(ctx.closed),
+            // Both lose a han when the hand is open; the
+            // triplet sanshoku, alone among the three, does
+            // not.
+            Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
+            Self::Doukou(_) => 2,
         }
     }
 
@@ -478,6 +608,24 @@ impl Yaku {
             (Self::Chinitsu(a), Self::Honitsu(b)) => a == b,
             (Self::Junchan, Self::Chanta) => true,
             _ => false,
+        }
+    }
+
+    /// Yaku that are one plan at a different number, of which
+    /// only the closest is worth offering.
+    ///
+    /// Nine doukou and seven sanshoku are the same advice nine
+    /// and seven times over, and a goal list that showed them
+    /// all would bury the hand under near-identical rows. The
+    /// flushes are deliberately not a family: honitsu in manzu
+    /// and honitsu in souzu are different hands to build, not
+    /// one hand at two prices.
+    pub const fn family(self) -> Option<u8> {
+        match self {
+            Self::Ittsu(_) => Some(0),
+            Self::Sanshoku(_) => Some(1),
+            Self::Doukou(_) => Some(2),
+            _ => None,
         }
     }
 
@@ -535,18 +683,20 @@ pub struct Pricer {
     ctx: Context,
     live: [u8; 34],
     candidates: Vec<Yaku>,
-    shapes: Vec<(Yaku, ConstrainedShape)>,
-    memo: HashMap<CellKey, u8>,
-    /// The intersected shape of a set of yaku, kept because
-    /// the same sets recur across every reading of a hand and
+    /// The shape of a set of yaku with some of its demanded
+    /// blocks pinned into it, kept because the same questions
+    /// recur across every cell of every reading of a hand and
     /// because each shape's own cost tables stay warm inside
-    /// it.
-    joint: HashMap<Vec<Yaku>, Option<ConstrainedShape>>,
+    /// it. `None` where the set says nothing a shape could
+    /// carry, and the tile masks say it all.
+    shapes: HashMap<ShapeKey, Option<ConstrainedShape>>,
 }
 
-/// One cell's question to one yaku: the tiles it holds and the
-/// share it owes.
-type CellKey = (Yaku, [u8; 34], (u8, u8));
+/// One question a cell is asked: the yaku that must accept
+/// everything it builds, and the blocks it has been asked to
+/// build. The blocks are sorted, so two orders of the same
+/// demand are one entry.
+type ShapeKey = (Vec<Yaku>, Vec<[u8; 34]>);
 
 /// The blocks one group accepts: mentsu, then pairs.
 type GroupBlocks = (Vec<BlockShape>, Vec<BlockShape>);
@@ -554,15 +704,22 @@ type GroupBlocks = (Vec<BlockShape>, Vec<BlockShape>);
 /// Stands in for "this cell cannot serve this yaku at all".
 const UNREACHABLE: u8 = u8::MAX;
 
+/// How many demanded blocks one reading is checked for at
+/// once. Three dragons and an ittsu is already four, and the
+/// assignment search doubles with each one past that; a set
+/// larger than this is not one a reader is choosing between.
+const MAX_DEMANDS: usize = 4;
+
 impl Pricer {
     /// Prices against every yaku worth han in this context.
     ///
     /// Note that [`Yaku::suppressed`] does not apply here.
-    /// Toitoi is held out of the *goal* list because the
-    /// analyzer misprices the cost of aiming at it, having no
-    /// model of calls. Crediting a reading that is already all
-    /// triplets involves no such estimate — the reading is in
-    /// front of us — so there is nothing to suppress.
+    /// Toitoi and the triplet sanshoku are held out of the
+    /// *goal* list because the analyzer misprices the cost of
+    /// aiming at them, having no model of calls. Crediting a
+    /// reading that already has the triplets involves no such
+    /// estimate — the reading is in front of us — so there is
+    /// nothing to suppress.
     pub fn new(ctx: Context, live: &[u8; 34]) -> Self {
         let mut candidates: Vec<Yaku> = Yaku::all()
             .chain(
@@ -575,17 +732,11 @@ impl Pricer {
             .collect();
         candidates.sort_unstable();
         candidates.dedup();
-        let shapes = candidates
-            .iter()
-            .filter_map(|&y| Some((y, ConstrainedShape::new(y, ctx, live)?)))
-            .collect();
         Self {
             ctx,
             live: *live,
             candidates,
-            shapes,
-            memo: HashMap::new(),
-            joint: HashMap::new(),
+            shapes: HashMap::new(),
         }
     }
 
@@ -598,18 +749,18 @@ impl Pricer {
             .candidates
             .clone()
             .into_iter()
-            .filter(|&yaku| !matches!(yaku, Yaku::Yakuhai(_)))
-            .filter(|&yaku| self.cost(yaku, cells) == Some(dist))
+            .filter(|&yaku| self.jointly_free(&[yaku], cells, dist))
             .collect();
-        free.extend(self.free_yakuhai(cells, dist));
 
-        // Free one at a time is not free together. A cell that
-        // has not decided what it is looks free to toitoi and
-        // free to pinfu; a hand that took both would be all
-        // triplets and all runs at once. So the set is built up
-        // rather than collected, richest first, and a yaku
-        // joins it only while the whole set still fits one
-        // reading.
+        // Free one at a time is not free together, and asking
+        // one at a time is the mistake this module keeps making.
+        // A cell that has not decided what it is looks free to
+        // toitoi and free to pinfu; three dragons all point at
+        // the same three draws; an ittsu and a dragon triplet
+        // want the same cell to be two different mentsu. So the
+        // set is built up rather than collected, richest first,
+        // and a yaku joins it only while the whole set still
+        // fits one reading.
         let ctx = self.ctx;
         free.sort_by_key(|y| std::cmp::Reverse(y.han(ctx)));
         let mut kept: Vec<Yaku> = Vec::new();
@@ -631,84 +782,151 @@ impl Pricer {
 
     /// Whether one reading of `cells` satisfies every yaku in
     /// `set` at once, without paying a draw for any of them.
+    ///
+    /// The set splits in two. What the yaku that *forbid* cost
+    /// is the sum of what they cost each cell, because a plan
+    /// partitions the hand into cells whose blocks never span
+    /// two of them. What the yaku that *demand* cost is not a
+    /// sum at all — their blocks have to be found somewhere,
+    /// and a cell can only be spent once — so their blocks are
+    /// distributed over the cells and the whole reading is
+    /// priced once per distribution; see [`Self::carry`].
     fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
-        if set.len() < 2 {
-            return true;
-        }
-        let honors: Vec<u8> = set
+        let (demanding, rest): (Vec<Yaku>, Vec<Yaku>) =
+            set.iter().partition(|y| y.anchor().is_some());
+        let mut demands: Vec<[u8; 34]> = demanding
             .iter()
-            .filter_map(|y| match y {
-                Yaku::Yakuhai(t) => Some(*t),
-                _ => None,
-            })
+            .filter_map(|y| y.anchor())
+            .flatten()
             .collect();
-        let rest: Vec<Yaku> = set
-            .iter()
-            .copied()
-            .filter(|y| !matches!(y, Yaku::Yakuhai(_)))
-            .collect();
-        let mut shape = self
-            .joint
-            .remove(&rest)
-            .unwrap_or_else(|| ConstrainedShape::intersect(&rest, self.ctx, &self.live));
-        let mut total = 0_u32;
-        let mut reachable = true;
-        for cell in cells {
-            let cost = Self::joint_cell_cost(self.ctx, &rest, shape.as_mut(), cell);
-            if cost == UNREACHABLE {
-                reachable = false;
-                break;
-            }
-            total += u32::from(cost);
-        }
-        self.joint.insert(rest.clone(), shape);
-        if !reachable || total != dist {
+        if demands.len() > MAX_DEMANDS {
             return false;
         }
-        // Each yakuhai still needs a cell of its own, and one
-        // the rest of the set will accept as a triplet.
-        let mut taken = vec![false; cells.len()];
-        for honor in honors {
-            let mut want = [0_u8; 34];
-            want[honor as usize] = 3;
-            if !rest
-                .iter()
-                .all(|y| y.permits_block(self.ctx, &want, (1, 0)))
-            {
-                return false;
-            }
-            let Some(cell) = self.cheapest_carrier(honor, cells, dist, &taken) else {
-                return false;
-            };
-            taken[cell] = true;
-        }
-        true
+        demands.sort_unstable();
+        self.carry(&rest, &demands, cells, dist)
     }
 
-    /// What one cell owes under every yaku in `rest` at once.
-    fn joint_cell_cost(
-        ctx: Context,
-        rest: &[Yaku],
-        shape: Option<&mut ConstrainedShape>,
-        cell: &Cell,
-    ) -> u8 {
-        if cell.share == (0, 0) {
-            return 0;
+    /// Whether `cells` can build every block in `demands` and
+    /// still reach their shares in `dist` draws, with
+    /// everything they build acceptable to `rest`.
+    ///
+    /// Several demands may land in the same cell — a group
+    /// holding 123456789m carries a whole ittsu — so this is a
+    /// distribution and not a matching. Forcing a block on a
+    /// cell can only make its obligation harder, never easier,
+    /// which is what lets a partial sum over the draws already
+    /// spent prune the search.
+    fn carry(&mut self, rest: &[Yaku], demands: &[[u8; 34]], cells: &[Cell], dist: u32) -> bool {
+        // What each cell owes carrying each subset of the
+        // demands. Computed up front so the search below is
+        // arithmetic over a table rather than a walk that has
+        // to borrow the shape cache at every step.
+        let masks = 1_usize << demands.len();
+        let mut table: Vec<Vec<u32>> = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let mut row = Vec::with_capacity(masks);
+            for mask in 0..masks {
+                let picked: Vec<[u8; 34]> = (0..demands.len())
+                    .filter(|i| mask >> i & 1 == 1)
+                    .map(|i| demands[i])
+                    .collect();
+                // A cell cannot build more blocks than its
+                // share has room for, so most subsets are out
+                // before any work is done.
+                let owed = if u32::from(cell.share.0) < picked.len() as u32 {
+                    u32::from(UNREACHABLE)
+                } else {
+                    u32::from(self.cell_cost(rest, &picked, cell))
+                };
+                row.push(owed);
+            }
+            table.push(row);
         }
+
+        // Hand out the demands. The base is every cell carrying
+        // nothing; giving a cell a subset swaps its base for
+        // that subset's cost, and the reading is free exactly
+        // when some hand-out leaves the total where it was.
+        let base: u32 = table
+            .iter()
+            .map(|row| row[0])
+            .try_fold(0_u32, |acc, c| {
+                (c != u32::from(UNREACHABLE)).then(|| acc + c)
+            })
+            .unwrap_or(u32::MAX);
+        if base == u32::MAX {
+            return false;
+        }
+        if demands.is_empty() {
+            return base == dist;
+        }
+        fn walk(table: &[Vec<u32>], at: usize, left: usize, total: u32, dist: u32) -> bool {
+            if left == 0 {
+                return total == dist;
+            }
+            if at == table.len() || total > dist {
+                return false;
+            }
+            // Every subset of what is left, this cell first.
+            let mut sub = left;
+            loop {
+                let swapped = total - table[at][0] + table[at][sub];
+                if table[at][sub] != u32::from(UNREACHABLE)
+                    && swapped <= dist
+                    && walk(table, at + 1, left ^ sub, swapped, dist)
+                {
+                    return true;
+                }
+                if sub == 0 {
+                    break;
+                }
+                sub = (sub - 1) & left;
+            }
+            false
+        }
+        walk(&table, 0, masks - 1, base, dist)
+    }
+
+    /// Draws `cell` owes toward its share while building
+    /// `demands`, with everything else it builds acceptable to
+    /// `rest`, or [`UNREACHABLE`].
+    fn cell_cost(&mut self, rest: &[Yaku], demands: &[[u8; 34]], cell: &Cell) -> u8 {
+        // A cut cell is discarded before the hand is scored, so
+        // its tiles constrain nothing — and can carry nothing.
+        if cell.share == (0, 0) {
+            return if demands.is_empty() { 0 } else { UNREACHABLE };
+        }
+        // A committed block costs what it costs. All a demand
+        // can do is be it, and all the rest can do is accept it.
         if let Some(want) = cell.block.as_ref() {
-            return if rest.iter().all(|y| y.permits_block(ctx, want, cell.share)) {
+            let served = match demands {
+                [] => true,
+                [one] => one == want,
+                _ => false,
+            };
+            return if served
+                && rest
+                    .iter()
+                    .all(|y| y.permits_block(self.ctx, want, cell.share))
+            {
                 cell.dist
             } else {
                 UNREACHABLE
             };
         }
+        let key = (rest.to_vec(), demands.to_vec());
+        let mut shape = match self.shapes.remove(&key) {
+            Some(hit) => hit,
+            None => ConstrainedShape::intersect(rest, demands, self.ctx, &self.live),
+        };
         let (mg, pg) = cell.share;
-        match shape {
+        let res = match shape.as_mut() {
             Some(shape) => shape
                 .constrained_distance(&cell.counts, mg, pg)
                 .unwrap_or(UNREACHABLE),
-            // Nothing in the set constrains blocks, so what is
-            // left is the intersection of their tile masks.
+            // Nothing in the set constrains blocks and nothing
+            // demands one, so what is left is the intersection
+            // of their tile masks.
             None => {
                 let mut counts = cell.counts;
                 for (tile, held) in counts.iter_mut().enumerate() {
@@ -718,125 +936,8 @@ impl Pricer {
                 }
                 super::structure::shape_distance(&counts, mg, pg)
             }
-        }
-    }
-
-    /// The yakuhai this reading lands, which have to be chosen
-    /// together rather than one at a time.
-    ///
-    /// Each one needs a mentsu of its own, and a cell that owes
-    /// three draws can pay for one honor triplet, not three. So
-    /// the honors are matched to cells: an honor is free only
-    /// while a cell that can carry it is still unspoken for.
-    /// Asked separately, every dragon in turn would point at
-    /// the same three draws and every one of them would look
-    /// free.
-    fn free_yakuhai(&mut self, cells: &[Cell], dist: u32) -> Vec<Yaku> {
-        let honors: Vec<u8> = self
-            .candidates
-            .iter()
-            .filter_map(|y| match y {
-                Yaku::Yakuhai(t) => Some(*t),
-                _ => None,
-            })
-            .collect();
-        let mut taken = vec![false; cells.len()];
-        let mut res = Vec::new();
-        for honor in honors {
-            let Some(cell) = self.cheapest_carrier(honor, cells, dist, &taken) else {
-                continue;
-            };
-            taken[cell] = true;
-            res.push(Yaku::Yakuhai(honor));
-        }
-        res
-    }
-
-    /// The cheapest untaken cell that can supply a triplet of
-    /// `honor` without lengthening the reading, if any.
-    fn cheapest_carrier(
-        &mut self,
-        honor: u8,
-        cells: &[Cell],
-        dist: u32,
-        taken: &[bool],
-    ) -> Option<usize> {
-        let mut best: Option<(u32, usize)> = None;
-        for (i, cell) in cells.iter().enumerate() {
-            if taken[i] {
-                continue;
-            }
-            // A committed block is this yakuhai or it is not;
-            // there is no cheaper reading of it to find.
-            if let Some(want) = cell.block.as_ref() {
-                if want[honor as usize] == 3 && want.iter().sum::<u8>() == 3 {
-                    return Some(i);
-                }
-                continue;
-            }
-            let held = cell.counts[honor as usize].min(3);
-            let needed = 3 - held;
-            if cell.share.0 == 0 || self.live[honor as usize] < needed {
-                continue;
-            }
-            let mut rest = cell.counts;
-            rest[honor as usize] = 0;
-            let own = u32::from(needed)
-                + u32::from(super::structure::shape_distance(
-                    &rest,
-                    cell.share.0 - 1,
-                    cell.share.1,
-                ));
-            let total = own + dist - u32::from(cell.dist);
-            if total == dist && best.is_none_or(|(b, _)| own < b) {
-                best = Some((own, i));
-            }
-        }
-        best.map(|(_, i)| i)
-    }
-
-    /// The draws this reading would owe if it also had to score
-    /// `yaku`, or `None` if it cannot.
-    fn cost(&mut self, yaku: Yaku, cells: &[Cell]) -> Option<u32> {
-        let mut total = 0_u32;
-        for cell in cells {
-            let cost = self.cell_cost(yaku, cell);
-            if cost == UNREACHABLE {
-                return None;
-            }
-            total += u32::from(cost);
-        }
-        Some(total)
-    }
-
-    /// Draws `cell` owes toward its share under `yaku`, or
-    /// [`UNREACHABLE`]. A cut cell is discarded before the hand
-    /// is scored, so its tiles constrain nothing.
-    fn cell_cost(&mut self, yaku: Yaku, cell: &Cell) -> u8 {
-        if cell.share == (0, 0) {
-            return 0;
-        }
-        // A committed block costs what it costs; all the yaku
-        // gets a say in is whether it will accept it.
-        if let Some(want) = cell.block.as_ref() {
-            return if yaku.permits_block(self.ctx, want, cell.share) {
-                cell.dist
-            } else {
-                UNREACHABLE
-            };
-        }
-        let key = (yaku, cell.counts, cell.share);
-        if let Some(&hit) = self.memo.get(&key) {
-            return hit;
-        }
-        let (mg, pg) = cell.share;
-        let res = match self.shapes.iter_mut().find(|(y, _)| *y == yaku) {
-            Some((_, shape)) => shape
-                .constrained_distance(&cell.counts, mg, pg)
-                .unwrap_or(UNREACHABLE),
-            None => super::structure::shape_distance(&yaku.restrict(&cell.counts), mg, pg),
         };
-        self.memo.insert(key, res);
+        self.shapes.insert(key, shape);
         res
     }
 
@@ -951,6 +1052,19 @@ impl ConstrainedShape {
     /// The shape `yaku` constrains its blocks to, or `None`
     /// when it constrains tiles rather than blocks.
     pub fn new(yaku: Yaku, ctx: Context, live: &[u8; 34]) -> Option<Self> {
+        // Yakuhai is anchored too and does not come here. Its
+        // reduction is already exact: the triplet takes three
+        // of the four copies and a single fourth can serve no
+        // block, so striking the honor out of the sub-problem
+        // loses nothing. The cross-block anchors have no such
+        // luck — 1m goes on being useful after 123m is pinned,
+        // and only the search knows what the anchor has spoken
+        // for. See [`Self::holdout_exact`].
+        if !matches!(yaku, Yaku::Yakuhai(_))
+            && let Some(anchor) = yaku.anchor()
+        {
+            return Self::anchored(&anchor, live);
+        }
         Some(Self::of_legal(&yaku.legal_blocks(ctx)?, live))
     }
 
@@ -1006,7 +1120,12 @@ impl ConstrainedShape {
     /// all runs at once. The intersection is the honest
     /// question — which blocks satisfy every one of them — and
     /// an empty answer is how a contradiction announces itself.
-    pub fn intersect(yaku: &[Yaku], ctx: Context, live: &[u8; 34]) -> Option<Self> {
+    pub fn intersect(
+        yaku: &[Yaku],
+        forced: &[[u8; 34]],
+        ctx: Context,
+        live: &[u8; 34],
+    ) -> Option<Self> {
         let mut legal: Option<LegalBlocks> = None;
         for y in yaku {
             let Some(next) = y.legal_blocks(ctx) else {
@@ -1028,20 +1147,41 @@ impl ConstrainedShape {
                 },
             });
         }
-        let legal = legal?;
+        // Nothing in the set constrains blocks and nothing
+        // demands one, so there is no shape to build: the
+        // caller's tile masks say everything there is to say.
+        let constrained = legal.is_some();
+        if !constrained && forced.is_empty() {
+            return None;
+        }
+        let legal = legal.unwrap_or_else(|| {
+            let every = Self::every_block();
+            LegalBlocks {
+                mentsu: every.iter().flat_map(|g| g.0.clone()).collect(),
+                pairs: every.iter().flat_map(|g| g.1.clone()).collect(),
+            }
+        });
         // A block whose tiles one of them forbids is out too,
         // however happy the others are with its shape.
         let allowed = |block: &BlockShape| {
             let counts = block.counts();
             (0..34_u8).all(|t| counts[t as usize] == 0 || yaku.iter().all(|y| y.allows(t)))
         };
-        let mut shape = Self::of_legal(
-            &LegalBlocks {
-                mentsu: legal.mentsu.into_iter().filter(allowed).collect(),
-                pairs: legal.pairs.into_iter().filter(allowed).collect(),
-            },
-            live,
-        );
+        let legal = LegalBlocks {
+            mentsu: legal.mentsu.into_iter().filter(allowed).collect(),
+            pairs: legal.pairs.into_iter().filter(allowed).collect(),
+        };
+        let mut shape = Self::of_legal(&legal, live);
+        // A demanded block the rest of the set will not accept
+        // is how a contradiction announces itself: ittsu wants
+        // 456m and chanta will not have it.
+        for want in forced {
+            let block = *legal.mentsu.iter().find(|b| b.counts() == *want)?;
+            shape.forced[group_of(block_tile(block)) as usize].push(block);
+        }
+        // Only an unconstrained set may take the shortcut; a
+        // narrowed one has to enumerate every group.
+        shape.holdout = std::array::from_fn(|g| !constrained && shape.forced[g].is_empty());
         shape.cache.clear();
         Some(shape)
     }
@@ -2084,15 +2224,21 @@ mod tests {
         // the rest of the hand is asked for three mentsu, not
         // four, with the chun struck out of it.
         let tiles = hand("234m567p11s CC").unwrap();
-        let live = [4_u8; 34];
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - tiles[t]);
         let red = Yaku::Yakuhai(33)
             .reduce(CLOSED, &tiles, &live, 4, 1)
             .unwrap();
         assert_eq!(red.prepaid, 1);
-        assert_eq!(red.committed, Some((33, 1)));
+        assert_eq!(red.committed.len(), 1);
+        assert_eq!(red.committed[0].want[33], 3);
+        assert_eq!(red.committed[0].held[33], 2);
+        assert_eq!(red.committed[0].need(), 1);
         assert_eq!((red.mg, red.pg), (3, 1));
         assert_eq!(red.tiles[33], 0, "the chun is held back");
-        assert_eq!(red.live[33], 0, "and cannot be drawn for anything else");
+        assert_eq!(
+            red.live[33], 0,
+            "and the fourth copy, which no block can use alone, with it",
+        );
     }
 
     #[test]
@@ -2122,7 +2268,7 @@ mod tests {
             .reduce(CLOSED, &tiles, &[4; 34], 4, 1)
             .unwrap();
         assert_eq!((red.mg, red.pg, red.prepaid), (4, 1, 0));
-        assert_eq!(red.committed, None);
+        assert!(red.committed.is_empty());
         assert_eq!(red.tiles[0], 0, "manzu struck out");
         assert_eq!(red.live[0], 0, "and dead to future draws");
         assert_eq!(red.live[9], 4, "pinzu still drawable");
@@ -2378,6 +2524,104 @@ mod tests {
             .filter(|y| matches!(y, Yaku::Yakuhai(_)))
             .count();
         assert_eq!(dragons, 1, "one spare mentsu, one yakuhai");
+    }
+
+    #[test]
+    fn an_ittsu_is_credited_to_the_reading_that_holds_it() {
+        // 123m 456m 789m 234p 55s. Nothing about any one block
+        // says ittsu — it is a fact about three of them at
+        // once, which is why the per-block predicates the rest
+        // of the module is built from could never see it.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("456m", 1, 0),
+            ("789m", 1, 0),
+            ("234p", 1, 0),
+            ("55s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(got.contains(&Yaku::Ittsu(0)), "{got:?}");
+        assert!(!got.contains(&Yaku::Ittsu(1)), "pinzu has one run: {got:?}");
+    }
+
+    #[test]
+    fn an_ittsu_and_two_dragons_do_not_fit_in_four_mentsu() {
+        // 123m 456m 789m CC FF. Ittsu takes three of the four
+        // mentsu and each dragon wants the fourth, so the hand
+        // is worth ittsu and one dragon — and asked one at a
+        // time, both dragons point at the same spare mentsu and
+        // both look free.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("456m", 1, 0),
+            ("789m", 1, 0),
+            ("66z", 1, 0),
+            ("77z", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(got.contains(&Yaku::Ittsu(0)), "{got:?}");
+        assert_eq!(
+            got.iter().filter(|y| matches!(y, Yaku::Yakuhai(_))).count(),
+            1,
+            "one spare mentsu, one dragon: {got:?}",
+        );
+    }
+
+    #[test]
+    fn a_sanshoku_is_not_three_readings_of_one_suit() {
+        // 345m 345p 345s 678p 99s is the sanshoku; 345m 345p
+        // 345m again is not, and a check that only counted runs
+        // by number would not know the difference.
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&reading(&[
+            ("345m", 1, 0),
+            ("345p", 1, 0),
+            ("345s", 1, 0),
+            ("678p", 1, 0),
+            ("99s", 0, 1),
+        ]));
+        assert!(got.contains(&Yaku::Sanshoku(2)), "{got:?}");
+        let got = pricer.yaku_of(&reading(&[
+            ("345m", 1, 0),
+            ("345p", 1, 0),
+            ("345345m", 2, 0),
+            ("99s", 0, 1),
+        ]));
+        assert!(!got.contains(&Yaku::Sanshoku(2)), "no souzu run: {got:?}");
+    }
+
+    #[test]
+    fn ittsu_holds_its_three_runs_back_and_shortens_the_goal() {
+        // 123m 45m 234p 55s: the anchor takes what the hand
+        // holds toward 123m, 456m and 789m, owes the rest, and
+        // leaves one mentsu and a pair for the tree.
+        let tiles = hand("12345m234p55s").unwrap();
+        let live: [u8; 34] = std::array::from_fn(|t| 4 - tiles[t]);
+        let red = Yaku::Ittsu(0).reduce(CLOSED, &tiles, &live, 4, 1).unwrap();
+        assert_eq!((red.mg, red.pg), (1, 1));
+        assert_eq!(red.committed.len(), 3);
+        // 123m whole, 45m of 456m, nothing of 789m.
+        let need: Vec<u8> = red.committed.iter().map(PlannedBlock::need).collect();
+        assert_eq!(need, vec![0, 1, 3]);
+        assert_eq!(red.prepaid, 4);
+        assert_eq!(red.tiles[0], 0, "the manzu are spoken for");
+        assert_eq!(red.tiles[10], 1, "the pinzu are not");
+    }
+
+    #[test]
+    fn an_anchor_that_the_wall_cannot_supply_is_out_of_reach() {
+        let tiles = hand("12345m234p55s").unwrap();
+        let mut live: [u8; 34] = std::array::from_fn(|t| 4 - tiles[t]);
+        assert!(Yaku::Ittsu(0).reduce(CLOSED, &tiles, &live, 4, 1).is_some());
+        live[8] = 0;
+        assert!(
+            Yaku::Ittsu(0).reduce(CLOSED, &tiles, &live, 4, 1).is_none(),
+            "no 9m left, no 789m",
+        );
+        // Three runs will not fit in two mentsu either.
+        assert!(Yaku::Ittsu(0).reduce(CLOSED, &tiles, &live, 2, 1).is_none());
     }
 
     #[test]

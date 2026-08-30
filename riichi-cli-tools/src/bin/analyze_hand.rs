@@ -452,9 +452,10 @@ struct ValueGoal {
     /// A yaku restricts the draws that help as much as the tiles
     /// already held, so its unusable tiles are dead: zero here.
     live: [u8; 34],
-    /// A block held out of the analysis — the yakuhai triplet —
-    /// and how many copies it still needs.
-    committed: Option<(u8, u8)>,
+    /// Blocks held out of the analysis — the yakuhai triplet,
+    /// or an ittsu's three runs — with what the hand already
+    /// holds toward each.
+    committed: Vec<PlannedBlock>,
     /// The ways a block-constrained yaku can read this hand.
     /// It has no tree — the ordinary decomposition would plan
     /// blocks it forbids — but the constraint is what makes
@@ -519,13 +520,15 @@ fn goal_odds(
 /// out. Rendering them keeps a restricted reading honest — it
 /// is still a reading of all thirteen tiles, and the ones it
 /// throws away are the price of aiming at it.
-fn cut_tiles(tehai: &[u8; 34], kept: &[u8; 34], held: Option<(u8, u8)>) -> Vec<u8> {
+fn cut_tiles(tehai: &[u8; 34], kept: &[u8; 34], held: &[PlannedBlock]) -> Vec<u8> {
     let mut left = *tehai;
     for (l, &k) in left.iter_mut().zip(kept.iter()) {
         *l -= k;
     }
-    if let Some((tile, needed)) = held {
-        left[tile as usize] = left[tile as usize].saturating_sub(3 - needed);
+    for block in held {
+        for (l, &h) in left.iter_mut().zip(block.held.iter()) {
+            *l = l.saturating_sub(h);
+        }
     }
     (0..34_u8)
         .flat_map(|t| std::iter::repeat_n(t, left[t as usize] as usize))
@@ -587,7 +590,7 @@ fn value_goals(
         odds: Some(plain_odds),
         yaku: None,
         live: opts.live,
-        committed: None,
+        committed: Vec::new(),
         distance: plain_distance,
         han: base_han,
         points: if closed { points(base_han) } else { 0 },
@@ -599,7 +602,6 @@ fn value_goals(
             ctx,
             dora: dora_counts,
             hand_odds: plain_odds,
-            held: None,
         }),
     }];
 
@@ -612,8 +614,33 @@ fn value_goals(
             candidates.push(*yaku);
         }
     }
+    // A family is one plan at several numbers, and only its
+    // closest member earns a row; see [`Yaku::family`]. Ties go
+    // to the one worth more han, which is what makes
+    // sanshoku(123) beat sanshoku(234) when both are four draws
+    // out and only one of them keeps junchan company.
+    let mut closest: HashMap<u8, (u8, u8, Yaku)> = HashMap::new();
+    for &yaku in &candidates {
+        let (Some(family), Some(d)) =
+            (yaku.family(), yaku.distance(ctx, tehai, &opts.live, mg, pg))
+        else {
+            continue;
+        };
+        let rank = (d, u8::MAX - yaku.han(ctx), yaku);
+        if closest.get(&family).is_none_or(|&best| rank < best) {
+            closest.insert(family, rank);
+        }
+    }
     for yaku in candidates {
         let forced = forced.contains(&yaku);
+        if !forced
+            && yaku
+                .family()
+                .and_then(|f| closest.get(&f))
+                .is_some_and(|&(_, _, best)| best != yaku)
+        {
+            continue;
+        }
         // A yaku worth no han is one this seat and round do not
         // score — a wind that is neither of ours. Asked for by
         // name it is still shown, priced at nothing, rather than
@@ -645,7 +672,7 @@ fn value_goals(
                 yaku: Some(yaku),
                 root: None,
                 live: opts.live,
-                committed: None,
+                committed: Vec::new(),
                 odds,
                 distance,
                 han,
@@ -657,7 +684,6 @@ fn value_goals(
                     ctx,
                     dora: dora_counts,
                     hand_odds: odds.unwrap_or(0.),
-                    held: None,
                 }),
             });
             continue;
@@ -675,49 +701,40 @@ fn value_goals(
             &red.live,
         );
         // Dora among the tiles this goal can actually use, plus
-        // any sitting in the block it holds back.
-        let held = red.committed.map_or(0, |(tile, needed)| {
-            let mut counts = [0_u8; 34];
-            counts[tile as usize] = 3 - needed;
-            count_dora(&counts, &dora_indicators)
-        });
+        // any sitting in the blocks it holds back.
+        let held: u8 = red
+            .committed
+            .iter()
+            .map(|block| count_dora(&block.want, &dora_indicators))
+            .sum();
         let han =
             yaku.han(ctx) + u8::from(closed) + count_dora(&red.tiles, &dora_indicators) + held;
-        // The triplet held back still has to arrive, and it
-        // draws from the unrestricted wall, so its odds
+        // The blocks held back still have to arrive, and they
+        // draw from the unrestricted wall, so their odds
         // multiply the odds of the tree that answers for the
         // rest of the hand.
-        let triplet_odds = red.committed.map_or(1., |(tile, needed)| {
-            let mut counts = [0_u8; 34];
-            counts[tile as usize] = 3 - needed;
-            shape_completion(
-                &mut ConstrainedShape::kotsu(tile, &opts.live),
-                &counts,
-                (1, 0),
-                &opts.live,
-                opts.unseen,
-                opts.horizon,
-            )
-        });
-        let odds =
-            goal_odds(&mut PlainShape, &red.tiles, (red.mg, red.pg), goal_opts) * triplet_odds;
+        let held_odds: f64 = red
+            .committed
+            .iter()
+            .map(|block| block.odds(&opts.live, opts.unseen, opts.horizon))
+            .product();
+        let odds = goal_odds(&mut PlainShape, &red.tiles, (red.mg, red.pg), goal_opts) * held_odds;
         goals.push(ValueGoal {
             odds: Some(odds),
             yaku: Some(yaku),
             live: red.live,
-            committed: red.committed,
             distance,
             han,
             points: points(han),
             root: Some(root),
             forced,
             arrangements: Vec::new(),
-            cut: cut_tiles(tehai, &red.tiles, red.committed),
+            cut: cut_tiles(tehai, &red.tiles, &red.committed),
+            committed: red.committed,
             pricing: Some(Pricing {
                 ctx,
                 dora: dora_counts,
                 hand_odds: odds,
-                held: red.committed,
             }),
         });
     }
@@ -1047,7 +1064,7 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 live: goal.live,
                 ..opts
             };
-            let price = PriceCtx::root(pricing);
+            let price = PriceCtx::root(pricing, &goal.committed);
             let views = visible_views(root, opts.all_views, None, opts.slack > 0);
             let mut scorer = PlanScorer::new(&goal_opts.live, goal_opts.unseen, goal_opts.horizon);
             let (per_view, exact) =
@@ -1311,18 +1328,16 @@ fn reading_lead(goal: &ValueGoal, opts: RenderOpts) -> String {
             opts.color.neutral(format!("~{}", format_tiles(&goal.cut)))
         );
     }
-    if let Some((tile, needed)) = goal.committed {
-        let block = match 3 - needed {
-            3 => Block::Kotsu(tile),
-            2 => Block::Pair(tile),
-            _ => Block::Isolated(tile),
-        };
-        let token = if needed == 3 {
-            format!("({})", format_tiles(&[tile; 3]))
-        } else {
-            format_block_token(&block, Some((1, 0)))
-        };
-        let _ = write!(lead, "{}{}  ", token, format_dist_suffix(needed));
+    // The blocks the goal holds out of its tree, each said the
+    // way an arrangement says one: what it holds, what it wants,
+    // and what it still owes.
+    for block in &goal.committed {
+        let _ = write!(
+            lead,
+            "{}{}  ",
+            block_cell(block),
+            format_dist_suffix(block.need()),
+        );
     }
     lead
 }
@@ -1527,12 +1542,6 @@ struct Pricing {
     /// are its share of this rather than a number in their own
     /// right; see [`Price`].
     hand_odds: f64,
-    /// A block held out of the tree — the yakuhai triplet — and
-    /// the copies it still owes. It is part of every reading
-    /// below it, so it joins the cells being priced; without it
-    /// the pricer would look at a yakuhai goal's tree and not
-    /// find the yakuhai.
-    held: Option<(u8, u8)>,
 }
 
 impl Pricing {
@@ -1653,21 +1662,21 @@ struct PriceCtx {
 
 impl PriceCtx {
     /// What a whole-hand tree is read against: nothing but the
-    /// block its goal holds back.
-    fn root(pricing: Pricing) -> Self {
-        let mut outside = Vec::new();
-        if let Some((tile, needed)) = pricing.held {
-            let mut counts = [0_u8; 34];
-            counts[tile as usize] = 3 - needed;
-            let mut want = [0_u8; 34];
-            want[tile as usize] = 3;
-            outside.push(Cell {
-                counts,
-                share: (1, 0),
-                dist: needed,
-                block: Some(want),
-            });
-        }
+    /// blocks its goal holds back — the yakuhai triplet, an
+    /// ittsu's three runs. They are part of every reading below
+    /// them, so they join the cells being priced; without them
+    /// the pricer would look at a yakuhai goal's tree and not
+    /// find the yakuhai.
+    fn root(pricing: Pricing, held: &[PlannedBlock]) -> Self {
+        let outside = held
+            .iter()
+            .map(|block| Cell {
+                counts: block.held,
+                share: block.share,
+                dist: block.need(),
+                block: Some(block.want),
+            })
+            .collect();
         Self { pricing, outside }
     }
 
@@ -1789,7 +1798,7 @@ fn odds_landing(
     let live = Yaku::live_for(set, &opts.live);
     let mut shape = shapes
         .remove(set)
-        .unwrap_or_else(|| ConstrainedShape::intersect(set, ctx, &live));
+        .unwrap_or_else(|| ConstrainedShape::intersect(set, &[], ctx, &live));
     let res = cells
         .iter()
         .map(|cell| {
@@ -2362,10 +2371,24 @@ fn render_plan_row(
             format_acceptance("promo", &plan.promotions, plan.promotion_count, opts.color),
         )
     } else {
-        (
-            "Plan:",
-            format_acceptance("acc", &plan.acceptance, plan.acceptance_count, opts.color),
-        )
+        // The row's acceptance is the reading's, not the tree's.
+        // A block held outside the tree still wants tiles, and a
+        // goal whose tree is already complete wants nothing else
+        // — an ittsu one draw from its 9m would otherwise say
+        // it accepts nothing at all.
+        let (mut tiles, mut count) = (plan.acceptance.clone(), plan.acceptance_count);
+        for cell in price.iter().flat_map(|ctx| ctx.outside.iter()) {
+            let Some(want) = cell.block else { continue };
+            for tile in 0..34_u8 {
+                let at = tile as usize;
+                if want[at] > cell.counts[at] && !tiles.contains(&tile) {
+                    tiles.push(tile);
+                    count += opts.live[at];
+                }
+            }
+        }
+        tiles.sort_unstable();
+        ("Plan:", format_acceptance("acc", &tiles, count, opts.color))
     };
     let odds = match extras.ratio {
         Some(r) => opts
@@ -3111,7 +3134,7 @@ mod tests {
         // The row says so: they are cut cells in it, so the
         // reading covers the same thirteen tiles as the rows it
         // is being compared against.
-        let out = value_report(&["3m5s123456789p11z"]);
+        let out = value_report(&["3m5s123456789p11z", "--yaku", "honitsu(p)"]);
         let honitsu = readings(&out)
             .into_iter()
             .find(|l| l.contains("honitsu"))
