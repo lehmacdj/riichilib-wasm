@@ -128,11 +128,11 @@ LEGEND:
                  multiplied by what each pays. The readings of
                  the hand as it stands therefore sum to the
                  figure in the header. Every price is a floor:
-                 no --dora means no dora, iipeiko and its double
-                 are not modelled at all, calls are not modelled
-                 so an open hand's odds are the closed ones, and
-                 pinfu is credited on its blocks alone because
-                 the two-sided wait is not modelled.
+                 no --dora means no dora, ryanpeiko is not
+                 modelled at all, calls are not modelled so an
+                 open hand's odds are the closed ones, and pinfu
+                 is credited on its blocks alone because the
+                 two-sided wait is not modelled.
                  Off unless --value is passed: by default the
                  tool ranks on speed alone and shows the hand's
                  own plan tree, and a hand shorter than 13
@@ -290,7 +290,8 @@ struct Args {
     /// Analyse this yaku whatever it costs, bypassing the slack
     /// and value filters (e.g. --yaku chinitsu(s)). Repeatable.
     /// A bare 'honitsu', 'chinitsu' or 'ittsu' means every
-    /// suit; a bare 'sanshoku' or 'doukou', every number
+    /// suit; a bare 'sanshoku', 'doukou' or 'iipeiko', every
+    /// number (e.g. --yaku iipeiko(234m))
     #[arg(long)]
     yaku: Vec<String>,
 
@@ -3213,6 +3214,32 @@ mod tests {
             (total - header).abs() <= 2.,
             "rows sum to {total}, header says {header}: {out}",
         );
+    }
+
+    #[test]
+    fn a_hand_that_doubles_a_run_is_credited_with_the_iipeiko() {
+        // 234m 234m 456p 789p 99s is finished, and it is pinfu
+        // and iipeiko together — the yaku whose anchor wants
+        // one run twice, which is the case the fast reduction
+        // was proved wrong on and the search has to answer.
+        let out = value_report(&["223344m456p789p99s"]);
+        let best = readings(&out)[0];
+        assert!(best.contains("iipeiko(234m)"), "{out}");
+        assert_eq!(han_of(best), 3, "riichi, pinfu and iipeiko: {out}");
+    }
+
+    #[test]
+    fn a_shared_run_is_paid_for_once() {
+        // 123m 123m 123p 123s 55z is chanta, sanshoku and
+        // iipeiko at once. Sanshoku wants a 123m and iipeiko
+        // wants two; the hand builds two, not three, so all
+        // three yaku fit in its four mentsu.
+        let out = value_report(&["112233m123p123s55z"]);
+        let best = readings(&out)[0];
+        for yaku in ["chanta", "sanshoku(123)", "iipeiko(123m)"] {
+            assert!(best.contains(yaku), "{yaku} missing: {out}");
+        }
+        assert_eq!(han_of(best), 6, "{out}");
     }
 
     #[test]

@@ -93,6 +93,8 @@ pub enum Yaku {
     /// Sanshoku doukou: the same triplet in all three suits,
     /// named by its number, 0 for 111.
     Doukou(u8),
+    /// Iipeiko: one run twice, named by the tile it starts on.
+    Iipeiko(u8),
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -132,6 +134,18 @@ const SUITS: [&str; 3] = ["m", "p", "s"];
 /// whatever the seat and round are.
 const DRAGONS: [u8; 3] = [31, 32, 33];
 
+/// The tile every run in the game starts on: 1m through 7m,
+/// then the same in pinzu and souzu.
+const RUNS: [u8; 21] = {
+    let mut res = [0_u8; 21];
+    let mut at = 0;
+    while at < 21 {
+        res[at] = (at / 7 * 9 + at % 7) as u8;
+        at += 1;
+    }
+    res
+};
+
 /// How the honors are written in a hand string, in tile order.
 const HONORS: [&str; 7] = ["E", "S", "W", "N", "P", "F", "C"];
 
@@ -140,10 +154,10 @@ impl Yaku {
     /// it is offered by default; see [`Yaku::suppressed`] and
     /// [`Yaku::candidates`].
     ///
-    /// Still deliberately small. What is absent is iipeiko and
-    /// its double, whose anchor wants a run twice — see
-    /// [`ConstrainedShape::holdout_exact`] for why that costs
-    /// more than the anchors here do.
+    /// Still deliberately small. What is absent is ryanpeiko:
+    /// two runs each doubled is a pair of runs to name, and
+    /// two hundred-odd variants is not a family a goal list can
+    /// prune down to one useful row the way the others are.
     pub fn all() -> impl Iterator<Item = Self> {
         std::iter::once(Self::Tanyao)
             .chain((0..3).map(Self::Honitsu))
@@ -153,6 +167,7 @@ impl Yaku {
             .chain((0..3).map(Self::Ittsu))
             .chain((0..7).map(Self::Sanshoku))
             .chain((0..9).map(Self::Doukou))
+            .chain(RUNS.map(Self::Iipeiko))
     }
 
     /// Yaku left out of the default candidate list, however
@@ -198,6 +213,10 @@ impl Yaku {
             Self::Ittsu(s) => format!("ittsu({})", SUITS[s as usize]),
             Self::Sanshoku(n) => format!("sanshoku({}{}{})", n + 1, n + 2, n + 3),
             Self::Doukou(n) => format!("doukou({})", n + 1),
+            Self::Iipeiko(t) => {
+                let (num, suit) = (t % 9 + 1, SUITS[(t / 9) as usize]);
+                format!("iipeiko({}{}{}{suit})", num, num + 1, num + 2)
+            }
         }
     }
 
@@ -243,6 +262,22 @@ impl Yaku {
                 }
             };
         }
+        // An iipeiko is named by the run itself, `123m`, since
+        // it is one run in one suit rather than a number or a
+        // suit alone. Only the first digit and the suit letter
+        // are read.
+        if kind == "iipeiko" {
+            return match suit {
+                None => Some(RUNS.map(Self::Iipeiko).to_vec()),
+                Some(run) => {
+                    let num = run.chars().next()?.to_digit(10)? as u8;
+                    let suit = SUITS.iter().position(|&s| run.ends_with(s))? as u8;
+                    (1..=7)
+                        .contains(&num)
+                        .then(|| vec![Self::Iipeiko(suit * 9 + num - 1)])
+                }
+            };
+        }
         let suits: Vec<u8> = match suit {
             None => (0..3).collect(),
             Some(s) => vec![SUITS.iter().position(|&x| x == s)? as u8],
@@ -278,7 +313,8 @@ impl Yaku {
             | Self::Pinfu
             | Self::Ittsu(_)
             | Self::Sanshoku(_)
-            | Self::Doukou(_) => true,
+            | Self::Doukou(_)
+            | Self::Iipeiko(_) => true,
             Self::Junchan => tile < 27,
         }
     }
@@ -316,6 +352,7 @@ impl Yaku {
             Self::Ittsu(s) => Some((0..3).map(|i| run(s * 9 + i * 3)).collect()),
             Self::Sanshoku(n) => Some((0..3).map(|s| run(s * 9 + n)).collect()),
             Self::Doukou(n) => Some((0..3).map(|s| kotsu(s * 9 + n)).collect()),
+            Self::Iipeiko(t) => Some(vec![run(t), run(t)]),
             _ => None,
         }
     }
@@ -566,7 +603,9 @@ impl Yaku {
             // three, keeps both.
             Self::Chanta | Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
             Self::Toitoi | Self::Doukou(_) => 2,
-            Self::Pinfu => u8::from(ctx.closed),
+            // Neither survives an open hand at all, rather than
+            // merely scoring less; see [`Yaku::requires_closed`].
+            Self::Pinfu | Self::Iipeiko(_) => u8::from(ctx.closed),
         }
     }
 
@@ -630,6 +669,7 @@ impl Yaku {
             Self::Ittsu(_) => Some(0),
             Self::Sanshoku(_) => Some(1),
             Self::Doukou(_) => Some(2),
+            Self::Iipeiko(_) => Some(3),
             _ => None,
         }
     }
@@ -638,7 +678,7 @@ impl Yaku {
     /// all. Only pinfu is: the flushes and chanta merely score
     /// better closed.
     pub const fn requires_closed(self) -> bool {
-        matches!(self, Self::Pinfu)
+        matches!(self, Self::Pinfu | Self::Iipeiko(_))
     }
 }
 
@@ -799,11 +839,23 @@ impl Pricer {
     fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
         let (demanding, rest): (Vec<Yaku>, Vec<Yaku>) =
             set.iter().partition(|y| y.anchor().is_some());
-        let mut demands: Vec<[u8; 34]> = demanding
-            .iter()
-            .filter_map(|y| y.anchor())
-            .flatten()
-            .collect();
+        // Two yaku asking for the same block ask for it once.
+        // Sanshoku(123) wants a 123m and iipeiko wants two, and
+        // between them they want two, not three: a hand is
+        // both exactly when it holds the larger demand. Piling
+        // the anchors up instead would charge a mentsu the
+        // hand never has to build, and 123m 123m 123p 123s 55z
+        // would come back one han short of what it is.
+        let mut demands: Vec<[u8; 34]> = Vec::new();
+        for anchor in demanding.iter().filter_map(|y| y.anchor()) {
+            for block in &anchor {
+                let wants = anchor.iter().filter(|b| *b == block).count();
+                let has = demands.iter().filter(|b| *b == block).count();
+                if has < wants {
+                    demands.push(*block);
+                }
+            }
+        }
         if demands.len() > MAX_DEMANDS {
             return false;
         }
@@ -2579,6 +2631,69 @@ mod tests {
             1,
             "one spare mentsu, one dragon: {got:?}",
         );
+    }
+
+    #[test]
+    fn two_yaku_wanting_the_same_block_want_it_once() {
+        // 123m 123m 123p 123s 55z is chanta, sanshoku and
+        // iipeiko at once. Sanshoku wants one 123m and iipeiko
+        // wants two, and between them they want two — a hand
+        // holds both demands exactly when it holds the larger.
+        // Piling the anchors up asks for five blocks from four
+        // mentsu and drops a han that is really there.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("123m", 1, 0),
+            ("123p", 1, 0),
+            ("123s", 1, 0),
+            ("55z", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(got.contains(&Yaku::Sanshoku(0)), "{got:?}");
+        assert!(got.contains(&Yaku::Iipeiko(0)), "{got:?}");
+        assert!(got.contains(&Yaku::Chanta), "{got:?}");
+    }
+
+    #[test]
+    fn an_iipeiko_and_a_dragon_cannot_both_have_the_last_mentsu() {
+        // The fourth cell has chosen nothing and owes three
+        // draws, which buys a second 123m or a chun triplet at
+        // the same price. Asked one at a time both are free.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("456p", 1, 0),
+            ("789s", 1, 0),
+            ("", 1, 0),
+            ("55m", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            !(got.contains(&Yaku::Iipeiko(0)) && got.contains(&Yaku::Yakuhai(33))),
+            "{got:?}",
+        );
+    }
+
+    #[test]
+    fn iipeiko_is_a_closed_hands_yaku_only() {
+        let open = Context {
+            closed: false,
+            ..CLOSED
+        };
+        assert_eq!(Yaku::Iipeiko(0).han(CLOSED), 1);
+        assert_eq!(Yaku::Iipeiko(0).han(open), 0);
+        assert!(Yaku::Iipeiko(0).requires_closed());
+    }
+
+    #[test]
+    fn an_iipeiko_is_named_by_the_run_it_doubles() {
+        assert_eq!(Yaku::Iipeiko(9).name(), "iipeiko(123p)");
+        assert_eq!(Yaku::parse("iipeiko(123p)"), Some(vec![Yaku::Iipeiko(9)]));
+        assert_eq!(Yaku::parse("iipeiko(567s)"), Some(vec![Yaku::Iipeiko(22)]));
+        assert_eq!(Yaku::parse("iipeiko").map(|y| y.len()), Some(21));
+        // 8m starts no run.
+        assert_eq!(Yaku::parse("iipeiko(890m)"), None);
     }
 
     #[test]
