@@ -991,9 +991,17 @@ fn expand_counts(counts: &[u8; 34]) -> Vec<u8> {
 }
 
 /// What a row keeps and what it is waiting for.
+///
+/// A goal that holds blocks out of its tree keeps their tiles
+/// and wants what they still want, both of which the plan alone
+/// knows nothing about — and a row compared on the tree alone
+/// looks like a different line from one that reads the same
+/// thirteen tiles without holding anything back.
 fn row_shape(row: &Row) -> Option<([u8; 34], Vec<u8>)> {
     match row {
-        Row::Plan { nodes, plan, .. } => {
+        Row::Plan {
+            nodes, plan, goal, ..
+        } => {
             let mut kept = [0_u8; 34];
             for (node, share) in nodes.iter().zip(&plan.shares) {
                 if *share != (0, 0) {
@@ -1002,7 +1010,20 @@ fn row_shape(row: &Row) -> Option<([u8; 34], Vec<u8>)> {
                     }
                 }
             }
-            Some((kept, plan.acceptance.clone()))
+            let mut acc = plan.acceptance.clone();
+            for block in &goal.committed {
+                for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+                    *k += h;
+                }
+                for tile in 0..34_u8 {
+                    let at = tile as usize;
+                    if block.want[at] > block.held[at] && !acc.contains(&tile) {
+                        acc.push(tile);
+                    }
+                }
+            }
+            acc.sort_unstable();
+            Some((kept, acc))
         }
         Row::Blocks { arrangement, .. } => {
             let mut kept = [0_u8; 34];
@@ -1018,21 +1039,40 @@ fn row_shape(row: &Row) -> Option<([u8; 34], Vec<u8>)> {
 }
 
 /// Drop readings that hold the same tiles as another and accept
-/// only some of what it accepts.
+/// only some of what it accepts, and readings that are simply
+/// the same line said twice.
 ///
-/// Such a row is not a line you can play. Narrowing a wait means
-/// passing a tile that would have completed the hand, and a hand
-/// that passes its own winning tile is furiten — so "keep the
-/// same thirteen tiles but only take the 1m" is not an
-/// alternative to "take the 1m or the 4m", it is the same hand
-/// with a worse ending. What the narrow row was really saying is
-/// that the wide one does not always pay the same, and that now
-/// lives in the wide row's outcomes.
+/// A narrower row is not a line you can play. Narrowing a wait
+/// means passing a tile that would have completed the hand, and
+/// a hand that passes its own winning tile is furiten — so
+/// "keep the same thirteen tiles but only take the 1m" is not
+/// an alternative to "take the 1m or the 4m", it is the same
+/// hand with a worse ending. What the narrow row was really
+/// saying is that the wide one does not always pay the same,
+/// and that now lives in the wide row's outcomes.
+///
+/// The same tiles and the *same* acceptance is not a choice at
+/// all, and a yaku whose blocks the ordinary decomposition
+/// happens to agree with produces one: an arrangement and a
+/// plan saying the same five blocks. Then the arrangement gives
+/// way, because the two are not quoting the same price. A plan
+/// takes its share of the hand's own odds and an arrangement
+/// its share of its goal's, so only the plans sum to the figure
+/// in the header — and the plan row unfolds, which the
+/// arrangement cannot.
 fn drop_undeclinable(rows: &mut Vec<Row>) {
     let shapes: Vec<Option<([u8; 34], Vec<u8>)>> = rows.iter().map(row_shape).collect();
     let mut keep = vec![true; rows.len()];
     for (i, mine) in shapes.iter().enumerate() {
         let Some((kept, acc)) = mine else { continue };
+        // A goal named on the command line is shown whatever it
+        // costs, and that includes costing its own playability:
+        // being told the line collapses into another is more use
+        // than being told nothing.
+        if matches!(rows[i], Row::Plan { goal, .. } | Row::Blocks { goal, .. } if goal.forced) {
+            continue;
+        }
+        let restating = matches!(rows[i], Row::Blocks { .. });
         for (j, theirs) in shapes.iter().enumerate() {
             if i == j || !keep[j] {
                 continue;
@@ -1040,8 +1080,13 @@ fn drop_undeclinable(rows: &mut Vec<Row>) {
             let Some((other_kept, other_acc)) = theirs else {
                 continue;
             };
-            let narrower = acc.len() < other_acc.len() && acc.iter().all(|t| other_acc.contains(t));
-            if kept == other_kept && narrower {
+            if kept != other_kept || !acc.iter().all(|t| other_acc.contains(t)) {
+                continue;
+            }
+            let narrower = acc.len() < other_acc.len();
+            let restated =
+                acc.len() == other_acc.len() && restating && matches!(rows[j], Row::Plan { .. });
+            if narrower || restated {
                 keep[i] = false;
                 break;
             }
@@ -3130,6 +3175,43 @@ mod tests {
         assert!(
             row.contains("acc=9m\u{d7}4"),
             "and weighs it against the whole wall, which the              goal has already spent on the block itself: {out}",
+        );
+    }
+
+    #[test]
+    fn one_reading_is_not_listed_twice_at_two_prices() {
+        // 123m 789m 123p 99p 3s 5s reads as junchan the same
+        // way twice: the sanshoku goal holds 123m, 123p and a
+        // 3s bound for 123s out of its tree, and the junchan
+        // goal arranges the identical five blocks. Same tiles,
+        // same wait, two rows — and two prices, because an
+        // arrangement takes its share of its own goal's odds
+        // and a plan its share of the hand's.
+        let out = value_report(&["123m789m123p99p35s"]);
+        let rows = readings(&out);
+        let same = rows
+            .iter()
+            .filter(|r| r.contains("acc=12s") && r.contains("(3s\u{2192}123s)"))
+            .count();
+        assert_eq!(same, 1, "{out}");
+    }
+
+    #[test]
+    fn the_readings_of_the_hand_sum_to_what_the_header_says() {
+        // The header is the hand's own expected value, and the
+        // rows that read the hand as it stands are meant to
+        // divide it. A row that restates another takes a second
+        // share of the same odds and the column stops adding up.
+        let out = value_report(&["1113m789p123s99s2m"]);
+        let header: f64 = {
+            let at = out.find("stands: ev=").unwrap() + 11;
+            let rest = &out[at..];
+            rest[..rest.find(']').unwrap()].parse().unwrap()
+        };
+        let total: f64 = readings(&out).iter().map(|r| ev_of(r)).sum();
+        assert!(
+            (total - header).abs() <= 2.,
+            "rows sum to {total}, header says {header}: {out}",
         );
     }
 
