@@ -2390,7 +2390,7 @@ fn render_plan_row(
         // — an ittsu one draw from its 9m would otherwise say
         // it accepts nothing at all.
         let (mut tiles, mut count) = (plan.acceptance.clone(), plan.acceptance_count);
-        for ctx in price {
+        if let Some(ctx) = price {
             for cell in &ctx.outside {
                 let Some(want) = cell.block else { continue };
                 for tile in 0..34_u8 {
