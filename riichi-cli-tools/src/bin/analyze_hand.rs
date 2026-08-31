@@ -85,12 +85,13 @@ LEGEND:
                  hand to a smaller one, and where that smaller
                  hand is already a group it hangs there as
                  another share those tiles can be read for
-                 (chinitsu(m): ~11p5s goals 4m+1p:4), the cut
-                 being what unlocks it. Where the reduction cuts
+                 (goals 3m|4m:2|4m+1p+chinitsu(m):4 ev=777, with
+                 its own readings among the group's views), the
+                 cut being what unlocks it. Where the reduction cuts
                  across a group instead — tanyao strikes
                  terminals from inside one — there is no group to
-                 belong under and the goal follows the tree with
-                 a tree of its own. The same goals are offered
+                 belong under and the goal heads a tree of its
+                 own after the plain one. The same goals are offered
                  either way; only the showing differs
   Readings (--value)
                  every way the hand can be read, in one list,
@@ -1076,10 +1077,14 @@ struct BlockReading<'a> {
     price: Price,
 }
 
+/// What an arrangement holds and what for, cell by cell, plus
+/// what it throws away: the identity merged readings share.
+type CellShapes = (Vec<(Vec<u8>, (u8, u8))>, [u8; 34]);
+
 impl BlockReading<'_> {
     /// What every one of the merged arrangements holds, and
     /// what for: the cell identity they share.
-    fn shape(arrangement: &Arrangement) -> (Vec<(Vec<u8>, (u8, u8))>, [u8; 34]) {
+    fn shape(arrangement: &Arrangement) -> CellShapes {
         (
             arrangement
                 .blocks
@@ -1662,6 +1667,34 @@ struct ShapeGoal<'a> {
     /// What aiming at it is worth: its readings together, which
     /// is the figure to compare one goal with another on.
     ev: f64,
+}
+
+impl ShapeGoal<'_> {
+    /// This goal as an entry in a group's goal list: the share
+    /// it wants of these tiles, the yaku that buys it, and what
+    /// aiming at it is worth.
+    fn goal_token(&self, opts: RenderOpts) -> String {
+        let name = self
+            .goal
+            .yaku
+            .map_or_else(|| "plain".to_owned(), Yaku::name);
+        let share = self
+            .goal
+            .root
+            .as_ref()
+            .and_then(|root| root.goals.first().copied())
+            .unwrap_or((0, 0));
+        let ev = if self.goal.odds == Some(0.) {
+            format!("ev={:.0}*", self.ev)
+        } else {
+            format!("ev={:.0}", self.ev)
+        };
+        opts.color.emphasis(format!(
+            "{}+{name}:{} {ev}",
+            format_share(share, 0).trim_end_matches(":0"),
+            self.goal.distance,
+        ))
+    }
 }
 
 /// One yaku goal under the shape tree: what it costs and pays,
@@ -2983,7 +3016,7 @@ fn render_group(
         let token = format_block_token(b, committed);
         let summary = match committed {
             Some(share) => committed_stats(tg, share, opts),
-            None => group_summary(tg, opts),
+            None => group_summary(tg, opts, attach),
         };
         if summary.is_empty() {
             let _ = writeln!(out, "{indent}{token}");
@@ -2995,7 +3028,7 @@ fn render_group(
 
     let summary = match committed {
         Some(share) => committed_summary(tg, share, opts),
-        None => group_summary(tg, opts),
+        None => group_summary(tg, opts, attach),
     };
     let _ = writeln!(
         out,
@@ -3017,12 +3050,22 @@ fn render_group(
         return;
     }
 
-    render_views(out, &views, indent_level, opts, attach);
-    // Every goal this group's tiles can also be read for, once
-    // the reading throws the rest of the hand away.
+    let mut views = views;
+    // The extra readings the hung goals bring: ways to
+    // interpret these tiles that only make sense once the rest
+    // of the hand is thrown away, so they belong beside the
+    // group's own views rather than under a heading.
     for sub in attach.iter().filter(|sg| sg.tiles == tg.tiles) {
-        render_shape_goal(out, sub, indent_level + 1, opts, false);
+        let Some(root) = sub.goal.root.as_ref() else {
+            continue;
+        };
+        for view in visible_views(root, opts.all_views, None, opts.slack > 0) {
+            if !views.iter().any(|had| had.nodes == view.nodes) {
+                views.push(view);
+            }
+        }
     }
+    render_views(out, &views, indent_level, opts, attach);
 }
 
 /// A group's visible views, uncommitted: the structural
@@ -3576,7 +3619,7 @@ fn render_nodes(
     flush(out, &mut pending);
 }
 
-fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
+fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> String {
     let style = opts.color;
     let mut counts = [0u8; 34];
     for &t in &tg.tiles {
@@ -3618,6 +3661,19 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts) -> String {
                         odds(m, p)
                     )
                 }),
+        )
+        .chain(
+            // A yaku that restricts which tiles may be held
+            // reduces the hand to a smaller one, and where that
+            // smaller hand is these tiles the yaku is simply
+            // another share they can be read for — the rest of
+            // the hand being thrown away is what buys it. So it
+            // joins the goal list rather than heading a section
+            // of its own, named and priced in place.
+            attach
+                .iter()
+                .filter(|sub| sub.tiles == tg.tiles)
+                .map(|sub| sub.goal_token(opts)),
         )
         .collect::<Vec<_>>()
         .join("|");
@@ -3999,23 +4055,24 @@ mod tests {
         // share those tiles can be read for, rather than
         // reprinting them as a tree of its own.
         let out = shape_value_report(&["12345678m99m11p5s", "--yaku", "chinitsu(m)"]);
-        let lines: Vec<&str> = out.lines().collect();
-        let at = lines
-            .iter()
-            .position(|l| l.trim_start().starts_with("chinitsu(m):"))
+        let owner = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("Group: 1234567899m "))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(lines[at].contains("~11p5s"), "{out}");
-        assert!(lines[at].contains("goals 4m+1p:4"), "{out}");
-        // Beside the manzu group's own views, not beside the
-        // root's: its owner is the group whose tiles it shares.
+        // In the goal list of the group whose tiles it reads,
+        // not heading a section of its own.
         assert!(
-            lines[..at]
-                .iter()
-                .any(|l| l.starts_with("  Group: 1234567899m ")),
+            owner.contains("goals 3m|3m+1p:1|4m:2|4m+1p+chinitsu(m):4 ev="),
             "{out}"
         );
-        let indent = lines[at].len() - lines[at].trim_start().len();
-        assert_eq!(indent, 4, "{out}");
+        assert!(
+            !out.lines()
+                .any(|l| l.trim_start().starts_with("chinitsu(m):")),
+            "no header: {out}"
+        );
+        // And its readings are extra views of those tiles.
+        let views = out.lines().filter(|l| l.starts_with("    View ")).count();
+        assert!(views > 2, "chinitsu brings views of its own: {out}");
     }
 
     #[test]
