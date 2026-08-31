@@ -870,11 +870,25 @@ enum Row<'a> {
         plan: &'a Plan,
         price: &'a Price,
     },
-    /// One arrangement of a block-constrained yaku: a reading
-    /// with cells like any other, and nothing below it.
+    /// One reading of a block-constrained yaku: cells like any
+    /// other row's, and nothing below it.
     Blocks {
         goal: &'a ValueGoal,
-        arrangement: &'a Arrangement,
+        reading: BlockReading<'a>,
+    },
+    /// A goal that throws tiles away, as one row: what it cuts,
+    /// the blocks it holds back, and everything left as a
+    /// single group committed to the share the goal wants of
+    /// it.
+    ///
+    /// Its readings are that group's plans, one level down,
+    /// where the rest of the tree keeps its own. Listing them
+    /// at the top instead put fifteen ways of resolving one
+    /// decision beside the decision itself, and buried the
+    /// comparison the list exists for.
+    Reduced {
+        goal: &'a ValueGoal,
+        entry: &'a GoalPlans<'a>,
         price: Price,
     },
 }
@@ -883,7 +897,8 @@ impl Row<'_> {
     fn price(&self) -> &Price {
         match self {
             Self::Plan { price, .. } => price,
-            Self::Blocks { price, .. } => price,
+            Self::Blocks { reading, .. } => &reading.price,
+            Self::Reduced { price, .. } => price,
         }
     }
 
@@ -923,7 +938,7 @@ fn priced_arrangements<'a>(
     goal: &'a ValueGoal,
     opts: RenderOpts,
     valuer: &mut Valuer,
-) -> Vec<(&'a Arrangement, Price)> {
+) -> Vec<BlockReading<'a>> {
     let Some(pricing) = goal.pricing else {
         return Vec::new();
     };
@@ -933,7 +948,8 @@ fn priced_arrangements<'a>(
         .map(|a| a.odds(&opts.live, opts.unseen, opts.horizon))
         .collect();
     let total: f64 = odds.iter().sum();
-    goal.arrangements
+    let priced: Vec<(&Arrangement, Price)> = goal
+        .arrangements
         .iter()
         .zip(&odds)
         .map(|(arrangement, &own)| {
@@ -962,7 +978,58 @@ fn priced_arrangements<'a>(
             };
             (arrangement, price)
         })
-        .collect()
+        .collect();
+    merge_readings(priced)
+}
+
+/// Arrangements holding the same tiles for the same purposes,
+/// gathered into one reading each; see [`BlockReading`].
+///
+/// Readings whose completions land different yaku are left
+/// apart however alike their cells: what a row is worth is the
+/// one thing a reader cannot be asked to work out for
+/// themselves.
+fn merge_readings(priced: Vec<(&Arrangement, Price)>) -> Vec<BlockReading<'_>> {
+    let mut out: Vec<BlockReading> = Vec::new();
+    for (arrangement, price) in priced {
+        let shape = BlockReading::shape(arrangement);
+        let credits: Vec<&[Yaku]> = price.outcomes.iter().map(|o| o.yaku.as_slice()).collect();
+        let same = out.iter_mut().find(|have| {
+            BlockReading::shape(have.merged[0]) == shape
+                && have
+                    .price
+                    .outcomes
+                    .iter()
+                    .map(|o| o.yaku.as_slice())
+                    .eq(credits.iter().copied())
+        });
+        match same {
+            Some(have) => {
+                have.merged.push(arrangement);
+                // The shares partition the goal's odds, so the
+                // merged row's are their sum, and its outcomes
+                // are the old ones weighted by the odds each
+                // brought.
+                let total = have.price.odds + price.odds;
+                if total > 0. {
+                    for (mine, theirs) in have.price.outcomes.iter_mut().zip(&price.outcomes) {
+                        mine.share =
+                            (mine.share * have.price.odds + theirs.share * price.odds) / total;
+                        mine.tiles.extend_from_slice(&theirs.tiles);
+                        mine.tiles.sort_unstable();
+                        mine.tiles.dedup();
+                    }
+                }
+                have.price.odds = total;
+                have.price.ev += price.ev;
+            }
+            None => out.push(BlockReading {
+                merged: vec![arrangement],
+                price,
+            }),
+        }
+    }
+    out
 }
 
 /// An arrangement as cells the pricer can read: one per block,
@@ -986,22 +1053,138 @@ fn arrangement_cells(arrangement: &Arrangement) -> Vec<Cell> {
         .collect()
 }
 
-/// One arrangement's row: its blocks, what it still wants, and
-/// what it pays.
-fn blocks_row(
-    goal: &ValueGoal,
-    arrangement: &Arrangement,
-    price: &Price,
-    opts: RenderOpts,
-) -> String {
+/// One reading of a block-constrained goal.
+///
+/// A yaku that constrains block shape is enumerated one legal
+/// block at a time, so a lone 7s under pinfu comes back three
+/// times — as 567s, as 678s, as 789s. Those are not three
+/// readings: the cell is a 7s growing into a run, and which run
+/// is a question the draws answer, not the reader. Readings
+/// agreeing on what every cell *holds* and what it is for are
+/// therefore one reading, and the cells they disagree about
+/// drop the arrow that named a single completion.
+///
+/// Merging is not only tidier, it is more honest. Each
+/// arrangement takes its share of the goal's odds, so the
+/// merged share is their sum — the odds of the 7s becoming
+/// *any* run, which is what a reader who cannot choose actually
+/// faces, and strictly more than any one of them.
+struct BlockReading<'a> {
+    /// The arrangements this row stands for, the first of which
+    /// supplies the cells every one of them agrees on.
+    merged: Vec<&'a Arrangement>,
+    price: Price,
+}
+
+impl BlockReading<'_> {
+    /// What every one of the merged arrangements holds, and
+    /// what for: the cell identity they share.
+    fn shape(arrangement: &Arrangement) -> (Vec<(Vec<u8>, (u8, u8))>, [u8; 34]) {
+        (
+            arrangement
+                .blocks
+                .iter()
+                .map(|b| (b.held_tiles(), b.share))
+                .collect(),
+            arrangement.cut,
+        )
+    }
+
+    /// Tiles any of them still wants, with the copies left.
+    fn acceptance(&self, live: &[u8; 34]) -> (Vec<u8>, u8) {
+        let mut tiles: Vec<u8> = self
+            .merged
+            .iter()
+            .flat_map(|a| a.acceptance(live).0)
+            .collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        let count = tiles.iter().map(|&t| live[t as usize]).sum();
+        (tiles, count)
+    }
+}
+
+/// A goal that throws tiles away, on one line: its discards,
+/// the blocks it holds back, and the rest of the hand as a
+/// single group committed to the share the goal wants of it.
+fn reduced_row(goal: &ValueGoal, price: &Price, ctx: &PriceCtx, opts: RenderOpts) -> String {
+    let style = opts.color;
+    let credits = goal.pricing.map_or_else(Context::default, |p| p.ctx);
+    let root = goal.root.as_ref().expect("a reduced row has a tree");
+    let share = root.goals.first().copied().unwrap_or((0, 0));
+    let mut counts = [0_u8; 34];
+    for &t in &root.tiles {
+        counts[t as usize] += 1;
+    }
+    let cell = format!(
+        "{}→{}",
+        format_tiles(&root.tiles),
+        format_share(share, shape_distance(&counts, share.0, share.1))
+    );
+    // A goal holding blocks out of its tree owes their tiles on
+    // top of whatever the tree owes, and a tree with nothing
+    // left to do would otherwise say the hand accepts nothing.
+    let mut acc = root.stats.acceptance.clone();
+    let mut count = root.stats.acceptance_count;
+    for block in &goal.committed {
+        for tile in 0..34_u8 {
+            let at = tile as usize;
+            if block.want[at] > block.held[at] && !acc.contains(&tile) {
+                acc.push(tile);
+                // Against the whole wall, not this goal's live
+                // count: the goal has already spent that on the
+                // block itself.
+                count += ctx.wall[at];
+            }
+        }
+    }
+    acc.sort_unstable();
+    format!(
+        "{DETAIL_LINE_INDENT}{} {}{}  {}  {}  {}  {}",
+        style.neutral("Plan:"),
+        reading_lead(goal, opts),
+        cell,
+        format_acceptance("acc", &acc, count, style),
+        style.neutral(format!(
+            "{} away  p={:.1}%",
+            goal.distance,
+            price.odds * 100.
+        )),
+        style.emphasis(price.format_ev()),
+        style.neutral(format!(
+            "{}{}",
+            describe_outcomes(price, credits),
+            asked_for(goal)
+        )),
+    )
+}
+
+/// One reading's row: its blocks, what it still wants, and what
+/// it pays.
+fn blocks_row(goal: &ValueGoal, reading: &BlockReading, opts: RenderOpts) -> String {
     let style = opts.color;
     let ctx = goal.pricing.map_or_else(Context::default, |p| p.ctx);
-    let mut cells: Vec<String> = arrangement.blocks.iter().map(block_cell).collect();
+    let arrangement = reading.merged[0];
+    let price = &reading.price;
+    let mut cells: Vec<String> = arrangement
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| {
+            // A cell the merged readings disagree about is a
+            // cell with no single completion to name.
+            let pinned = reading
+                .merged
+                .iter()
+                .all(|a| a.blocks[at].want == block.want);
+            block_cell(block, pinned)
+        })
+        .collect();
     let cut = expand_counts(&arrangement.cut);
     if !cut.is_empty() {
         cells.push(style.neutral(format!("~{}", format_tiles(&cut))));
     }
-    let (tiles, count) = arrangement.acceptance(&opts.live);
+    let (tiles, count) = reading.acceptance(&opts.live);
     format!(
         "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}  {}",
         style.neutral("Plan:"),
@@ -1033,7 +1216,7 @@ fn asked_for(goal: &ValueGoal) -> &'static str {
 /// A block the hand has not started shows the tiles it wants
 /// rather than the ones it holds, since it holds none: `(EEE)`
 /// is a triplet of east from nothing, three draws out.
-fn block_cell(block: &PlannedBlock) -> String {
+fn block_cell(block: &PlannedBlock, pinned: bool) -> String {
     let held = block.held_tiles();
     if block.need() == 0 {
         return block_of(&held).map_or_else(
@@ -1041,17 +1224,21 @@ fn block_cell(block: &PlannedBlock) -> String {
             |b| format_block_token(&b, Some(block.share)),
         );
     }
-    // An unfinished block of an arrangement is committed to one
-    // completion, and which one is the whole difference between
-    // this row and the ordinary reading of the same tiles:
-    // `(23m)` takes a 1m or a 4m, `(23m→123m)` only the 1m. A
-    // block the hand has not started shows the tiles it wants
+    // An unfinished block of an arrangement may be committed to
+    // one completion, and which one is the whole difference
+    // between such a row and the ordinary reading of the same
+    // tiles: `(23m)` takes a 1m or a 4m, `(23m→123m)` only the
+    // 1m. A cell whose row stands for every completion the yaku
+    // allows drops the arrow, having no one completion to name.
+    // A block the hand has not started shows the tiles it wants
     // and nothing else, since it holds none.
     let want = format_tiles(&block.want_tiles());
     let body = if held.is_empty() {
         want
-    } else {
+    } else if pinned {
         format!("{}→{want}", format_tiles(&held))
+    } else {
+        format_tiles(&held)
     };
     if block.share == (0, 1) {
         format!("{{{body}}}")
@@ -1080,6 +1267,43 @@ fn expand_counts(counts: &[u8; 34]) -> Vec<u8> {
         .collect()
 }
 
+/// What one reading keeps and what it is waiting for.
+///
+/// The row's cells, not the plan's raw ones: a committed group
+/// that resolves to a single plan is spliced into the row, and
+/// what that plan cuts is cut. Counting the group whole kept
+/// tiles the row visibly discards, and two rows holding the
+/// same thirteen tiles then looked like different hands.
+fn plan_shape(
+    nodes: &[Node],
+    plan: &Plan,
+    goal: &ValueGoal,
+    opts: RenderOpts,
+) -> ([u8; 34], Vec<u8>) {
+    let mut kept = [0_u8; 34];
+    for cell in flatten_plan_cells(nodes, plan, opts) {
+        if cell.share != (0, 0) {
+            for (k, c) in kept.iter_mut().zip(node_counts(cell.node).iter()) {
+                *k += c;
+            }
+        }
+    }
+    let mut acc = plan.acceptance.clone();
+    for block in &goal.committed {
+        for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+            *k += h;
+        }
+        for tile in 0..34_u8 {
+            let at = tile as usize;
+            if block.want[at] > block.held[at] && !acc.contains(&tile) {
+                acc.push(tile);
+            }
+        }
+    }
+    acc.sort_unstable();
+    (kept, acc)
+}
+
 /// What a row keeps and what it is waiting for.
 ///
 /// A goal that holds blocks out of its tree keeps their tiles
@@ -1087,42 +1311,31 @@ fn expand_counts(counts: &[u8; 34]) -> Vec<u8> {
 /// knows nothing about — and a row compared on the tree alone
 /// looks like a different line from one that reads the same
 /// thirteen tiles without holding anything back.
-fn row_shape(row: &Row) -> Option<([u8; 34], Vec<u8>)> {
+fn row_shape(row: &Row, opts: RenderOpts) -> Option<([u8; 34], Vec<u8>)> {
     match row {
         Row::Plan {
             nodes, plan, goal, ..
-        } => {
-            let mut kept = [0_u8; 34];
-            for (node, share) in nodes.iter().zip(&plan.shares) {
-                if *share != (0, 0) {
-                    for (k, c) in kept.iter_mut().zip(node_counts(node).iter()) {
-                        *k += c;
-                    }
-                }
-            }
-            let mut acc = plan.acceptance.clone();
-            for block in &goal.committed {
-                for (k, h) in kept.iter_mut().zip(block.held.iter()) {
-                    *k += h;
-                }
-                for tile in 0..34_u8 {
-                    let at = tile as usize;
-                    if block.want[at] > block.held[at] && !acc.contains(&tile) {
-                        acc.push(tile);
-                    }
-                }
-            }
-            acc.sort_unstable();
-            Some((kept, acc))
+        } => Some(plan_shape(nodes, plan, goal, opts)),
+        // A goal stands or falls on the best reading it has: if
+        // that is a reading the hand as it stands already
+        // offers, aiming at the goal adds nothing to aim at.
+        Row::Reduced { goal, entry, .. } => {
+            let scored = entry.exact.first()?;
+            Some(plan_shape(
+                &entry.views[scored.view].nodes,
+                &entry.per_view[scored.view][scored.plan],
+                goal,
+                entry.opts,
+            ))
         }
-        Row::Blocks { arrangement, .. } => {
+        Row::Blocks { reading, .. } => {
             let mut kept = [0_u8; 34];
-            for block in &arrangement.blocks {
+            for block in &reading.merged[0].blocks {
                 for (k, h) in kept.iter_mut().zip(block.held.iter()) {
                     *k += h;
                 }
             }
-            Some((kept, arrangement.acceptance(&[4; 34]).0))
+            Some((kept, reading.acceptance(&[4; 34]).0))
         }
     }
 }
@@ -1149,8 +1362,9 @@ fn row_shape(row: &Row) -> Option<([u8; 34], Vec<u8>)> {
 /// its share of its goal's, so only the plans sum to the figure
 /// in the header — and the plan row unfolds, which the
 /// arrangement cannot.
-fn drop_undeclinable(rows: &mut Vec<Row>) {
-    let shapes: Vec<Option<([u8; 34], Vec<u8>)>> = rows.iter().map(row_shape).collect();
+fn drop_undeclinable(rows: &mut Vec<Row>, opts: RenderOpts) {
+    let shapes: Vec<Option<([u8; 34], Vec<u8>)>> =
+        rows.iter().map(|row| row_shape(row, opts)).collect();
     let mut keep = vec![true; rows.len()];
     for (i, mine) in shapes.iter().enumerate() {
         let Some((kept, acc)) = mine else { continue };
@@ -1158,10 +1372,17 @@ fn drop_undeclinable(rows: &mut Vec<Row>) {
         // costs, and that includes costing its own playability:
         // being told the line collapses into another is more use
         // than being told nothing.
-        if matches!(rows[i], Row::Plan { goal, .. } | Row::Blocks { goal, .. } if goal.forced) {
+        if matches!(
+            rows[i],
+            Row::Plan { goal, .. } | Row::Blocks { goal, .. } | Row::Reduced { goal, .. }
+            if goal.forced
+        ) {
             continue;
         }
-        let restating = matches!(rows[i], Row::Blocks { .. });
+        // A goal's row and a block-constrained yaku's row both
+        // restate a hand the plain readings may already offer;
+        // a plain reading restates nothing.
+        let restating = matches!(rows[i], Row::Blocks { .. } | Row::Reduced { .. });
         for (j, theirs) in shapes.iter().enumerate() {
             if i == j || !keep[j] {
                 continue;
@@ -1173,8 +1394,9 @@ fn drop_undeclinable(rows: &mut Vec<Row>) {
                 continue;
             }
             let narrower = acc.len() < other_acc.len();
-            let restated =
-                acc.len() == other_acc.len() && restating && matches!(rows[j], Row::Plan { .. });
+            let restated = acc.len() == other_acc.len()
+                && restating
+                && matches!(rows[j], Row::Plan { .. } | Row::Reduced { .. });
             if narrower || restated {
                 keep[i] = false;
                 break;
@@ -1277,7 +1499,7 @@ fn expand<'a>(entry: &'a GoalPlans<'a>, rows: &mut Vec<Row<'a>>) {
 /// this by comparing its rows; the shape tree has no rows to
 /// compare, so it asks the same question here rather than
 /// offering a goal the other view refuses.
-fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>) -> bool {
+fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>, opts: RenderOpts) -> bool {
     let Some(plain) = plain else { return true };
     let mut rows: Vec<Row> = Vec::new();
     expand(plain, &mut rows);
@@ -1286,19 +1508,79 @@ fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>) -> bool {
     if rows.len() == base {
         return false;
     }
-    drop_undeclinable(&mut rows);
+    drop_undeclinable(&mut rows, opts);
     rows.iter()
         .any(|row| matches!(row, Row::Plan { goal, .. } if std::ptr::eq(*goal, entry.goal)))
 }
 
-/// The value of a goal's best reading — its readings are sorted
-/// by ev, so the first is it. Zero for a goal with none.
-fn best_reading(entry: &GoalPlans) -> f64 {
+/// Several readings as one: their odds together, and their
+/// outcomes weighted by the odds each brought.
+///
+/// The shares of readings of the same goal partition that
+/// goal's odds, so summing them is exact rather than an
+/// approximation — what it loses is only which reading got
+/// there, which is the question the row below it answers.
+fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
+    let mut odds = 0.;
+    let mut ev = 0.;
+    let mut outcomes: Vec<Outcome> = Vec::new();
+    for price in prices {
+        odds += price.odds;
+        ev += price.ev;
+        for outcome in &price.outcomes {
+            let weight = outcome.share * price.odds;
+            match outcomes.iter_mut().find(|o| o.yaku == outcome.yaku) {
+                Some(have) => {
+                    have.share += weight;
+                    have.tiles.extend_from_slice(&outcome.tiles);
+                }
+                None => outcomes.push(Outcome {
+                    share: weight,
+                    ..outcome.clone()
+                }),
+            }
+        }
+    }
+    let total: f64 = outcomes.iter().map(|o| o.share).sum();
+    for outcome in &mut outcomes {
+        outcome.share = if total > 0. {
+            outcome.share / total
+        } else {
+            0.
+        };
+        outcome.tiles.sort_unstable();
+        outcome.tiles.dedup();
+    }
+    outcomes.sort_by(|a, b| b.points.cmp(&a.points));
+    if outcomes.is_empty() {
+        outcomes.push(Outcome {
+            yaku: Vec::new(),
+            han: 0,
+            points: 0,
+            dora: 0,
+            share: 1.,
+            tiles: Vec::new(),
+        });
+    }
+    Price { outcomes, odds, ev }
+}
+
+/// What aiming at a goal is worth: its readings together.
+///
+/// This is what a goal is admitted on, rather than its best
+/// reading alone. A goal's odds are divided between the ways it
+/// can resolve, so a goal with fifteen readings is judged on a
+/// fifteenth of itself if only its widest counts, while a goal
+/// with one is judged whole — and the flush that splits every
+/// which way is exactly the distant, expensive line the list is
+/// meant to volunteer.
+fn goal_ev(entry: &GoalPlans) -> f64 {
     entry
         .exact
-        .first()
-        .and_then(|e| e.price.as_ref())
-        .map_or(0., |p| p.ev)
+        .iter()
+        .filter_map(|e| e.price.as_ref())
+        .map(|p| p.ev)
+        .sum()
 }
 
 /// The yaku the hand as it stands is *certain* to land on some
@@ -1375,7 +1657,7 @@ struct ShapeGoal<'a> {
     tiles: Vec<u8>,
     /// Its readings, where its constraint is on block shape and
     /// there is no tree to show instead.
-    arrangements: Vec<(&'a Arrangement, Price)>,
+    readings: Vec<BlockReading<'a>>,
     header: String,
     /// What aiming at it is worth: its readings together, which
     /// is the figure to compare one goal with another on.
@@ -1411,8 +1693,8 @@ fn render_shape_goal(
     // legal blocks are a fixed list, so its readings are already
     // enumerated and there is nothing under them.
     let body = DETAIL_LINE_INDENT.repeat(indent_level + 1);
-    for (arrangement, price) in &sub.arrangements {
-        let row = blocks_row(sub.goal, arrangement, price, opts);
+    for reading in &sub.readings {
+        let row = blocks_row(sub.goal, reading, opts);
         let _ = writeln!(out, "{body}{}", row.trim_start());
     }
 }
@@ -1489,7 +1771,7 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
         if suppressed(goals, &landed, yaku, goal.distance) && !goal.forced {
             continue;
         }
-        if !goal.forced && (best_reading(entry) < bar || !declinable(entry, plain)) {
+        if !goal.forced && (goal_ev(entry) < bar || !declinable(entry, plain, opts)) {
             continue;
         }
         let ev: f64 = entry
@@ -1506,7 +1788,7 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
                 .map(|r| r.tiles.clone())
                 .unwrap_or_default(),
             header: shape_goal_header(goal, ev, top.map(Price::best), opts),
-            arrangements: Vec::new(),
+            readings: Vec::new(),
             ev,
             goal,
         });
@@ -1522,16 +1804,15 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
         let priced = valuer
             .as_mut()
             .map_or_else(Vec::new, |valuer| priced_arrangements(goal, opts, valuer));
-        let best = priced.iter().map(|(_, p)| p.ev).fold(0., f64::max);
-        if !goal.forced && best < bar {
+        let ev: f64 = priced.iter().map(|r| r.price.ev).sum();
+        if !goal.forced && ev < bar {
             continue;
         }
-        let ev: f64 = priced.iter().map(|(_, p)| p.ev).sum();
-        let top = priced.first().map(|(_, p)| p.best());
+        let top = priced.first().map(|r| r.price.best());
         subs.push(ShapeGoal {
             tiles: Vec::new(),
             header: shape_goal_header(goal, ev, top, opts),
-            arrangements: priced,
+            readings: priced,
             ev,
             goal,
         });
@@ -1605,8 +1886,12 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
         // summary line is not a reading, and one standing among
         // readings invited every comparison it could not
         // honour.
-        if goal.forced || best_reading(entry) >= bar {
-            expand(entry, &mut rows);
+        if goal.forced || goal_ev(entry) >= bar {
+            rows.push(Row::Reduced {
+                goal,
+                entry,
+                price: combined_price(entry.exact.iter().filter_map(|e| e.price.as_ref())),
+            });
         }
     }
     // A yaku with no tree has arrangements instead, and the
@@ -1626,18 +1911,18 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
         let priced = valuer
             .as_mut()
             .map_or_else(Vec::new, |valuer| priced_arrangements(goal, opts, valuer));
-        let best = priced.iter().map(|(_, p)| p.ev).fold(0., f64::max);
-        if goal.forced || best >= bar {
-            for (arrangement, price) in priced {
-                rows.push(Row::Blocks {
-                    goal,
-                    arrangement,
-                    price,
-                });
+        // A goal is admitted on what aiming at it is worth —
+        // its readings together — not on whichever one of them
+        // happens to be widest. Splitting into more readings is
+        // not a reason to be judged more harshly.
+        let total: f64 = priced.iter().map(|r| r.price.ev).sum();
+        if goal.forced || total >= bar {
+            for reading in priced {
+                rows.push(Row::Blocks { goal, reading });
             }
         }
     }
-    drop_undeclinable(&mut rows);
+    drop_undeclinable(&mut rows, opts);
     // A reading past the distance the odds are scored to has an
     // ev of zero that is a floor rather than a measurement, so
     // it cannot be ranked against a reading that was actually
@@ -1695,12 +1980,32 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                     },
                 );
             }
-            Row::Blocks {
-                goal,
-                arrangement,
-                price,
-            } => {
-                let _ = writeln!(out, "{}", blocks_row(goal, arrangement, price, opts));
+            Row::Blocks { goal, reading } => {
+                let _ = writeln!(out, "{}", blocks_row(goal, reading, opts));
+            }
+            Row::Reduced { goal, entry, price } => {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    reduced_row(goal, price, &entry.price, entry.opts)
+                );
+                // Only the leaders unfold, as with any other
+                // row: the cell names its tiles and its share,
+                // which is enough to compare goals by.
+                if rank == 0 {
+                    let root = goal.root.as_ref().expect("a reduced row has a tree");
+                    for &share in &root.goals {
+                        render_group(
+                            out,
+                            root,
+                            1,
+                            entry.opts,
+                            Some(share),
+                            Some(&entry.price),
+                            &[],
+                        );
+                    }
+                }
             }
         }
     }
@@ -1750,7 +2055,7 @@ fn reading_lead(goal: &ValueGoal, opts: RenderOpts) -> String {
         let _ = write!(
             lead,
             "{}{}  ",
-            block_cell(block),
+            block_cell(block, true),
             format_dist_suffix(block.need()),
         );
     }
@@ -2019,6 +2324,10 @@ impl Outcome {
     }
 }
 
+/// How many ways of finishing a row names before it starts
+/// counting them instead.
+const OUTCOMES_SHOWN: usize = 4;
+
 /// What a reading pays, written out: the single outcome where
 /// there is only one, and otherwise every outcome with the
 /// share of completions that lands it.
@@ -2037,8 +2346,21 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
     if price.outcomes.len() == 1 {
         return price.best().describe(ctx);
     }
-    price
-        .outcomes
+    // A row standing for a whole goal can have a dozen ways to
+    // finish, most of them a percent apiece. The likeliest few
+    // are the answer; the rest are counted rather than named,
+    // since a list nobody reads to the end says less than a
+    // short one.
+    let mut shown: Vec<&Outcome> = price.outcomes.iter().collect();
+    let mut rest = 0.;
+    if shown.len() > OUTCOMES_SHOWN {
+        shown.sort_by(|a, b| b.share.total_cmp(&a.share));
+        rest = shown[OUTCOMES_SHOWN..].iter().map(|o| o.share).sum();
+        shown.truncate(OUTCOMES_SHOWN);
+        shown.sort_by(|a, b| b.points.cmp(&a.points));
+    }
+    let hidden = price.outcomes.len() - shown.len();
+    let mut out = shown
         .iter()
         .map(|o| {
             let tiles = if o.tiles.is_empty() {
@@ -2049,7 +2371,11 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
             format!("{} ({tiles}{:.0}%)", o.describe(ctx), o.share * 100.)
         })
         .collect::<Vec<_>>()
-        .join(" · ")
+        .join(" · ");
+    if hidden > 0 {
+        let _ = write!(out, " · {hidden} cheaper ways ({:.0}%)", rest * 100.);
+    }
+    out
 }
 
 /// What it takes to price the rows of one subtree: the
@@ -3432,7 +3758,17 @@ mod tests {
         value_report_mode(argv, Mode::Plan)
     }
 
+    /// The list with the yaku goals held back, leaving only the
+    /// readings of the hand as it stands.
+    fn plain_report(argv: &[&str]) -> String {
+        value_report_goals(argv, Mode::Plan, true)
+    }
+
     fn value_report_mode(argv: &[&str], mode: Mode) -> String {
+        value_report_goals(argv, mode, false)
+    }
+
+    fn value_report_goals(argv: &[&str], mode: Mode, plain_only: bool) -> String {
         let args = Args::parse_from(
             std::iter::once("analyze_hand")
                 .chain(argv.iter().copied())
@@ -3456,7 +3792,10 @@ mod tests {
             inherited: 1.,
         };
         let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-        let goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts).unwrap();
+        let mut goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts).unwrap();
+        if plain_only {
+            goals.retain(|g| g.yaku.is_none());
+        }
         let mut out = String::new();
         if mode == Mode::Shape {
             render_shape_readings(&mut out, &goals, &args, opts);
@@ -3601,6 +3940,55 @@ mod tests {
                 "one spare mentsu, one dragon: {out}",
             );
         }
+    }
+
+    #[test]
+    fn interchangeable_completions_are_one_reading() {
+        // Pinfu enumerates one legal block at a time, so a lone
+        // 7s comes back as 567s, as 678s and as 789s. That is
+        // one cell — a 7s growing into a run — and the draws
+        // decide which, so the row says `(7s)` and takes the
+        // odds of all three.
+        let out = value_report(&["2345678p11z227s3m"]);
+        let row = readings(&out)
+            .into_iter()
+            .find(|r| r.contains("pinfu") && r.contains("(7s)"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(!row.contains("7s\u{2192}"), "no completion is named: {out}");
+        let acc = row
+            .split("acc=")
+            .nth(1)
+            .unwrap()
+            .split('\u{d7}')
+            .next()
+            .unwrap();
+        for tile in ["5s", "6s", "8s"] {
+            assert!(
+                acc.contains(tile.trim_end_matches('s')),
+                "{tile} widens the merged wait: {acc} in {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_goal_is_one_row_over_a_group_of_its_own() {
+        // chinitsu resolves fifteen ways, and listing all
+        // fifteen at the top puts the ways of resolving one
+        // decision beside the decision itself. The row is the
+        // cut and the rest of the hand as one group; the
+        // fifteen are that group's plans.
+        let out = value_report(&["12345678m99m11p5s"]);
+        let rows: Vec<&str> = readings(&out)
+            .into_iter()
+            .filter(|r| r.contains("chinitsu"))
+            .collect();
+        assert_eq!(rows.len(), 1, "{out}");
+        assert!(rows[0].contains("~11p5s"), "{out}");
+        assert!(rows[0].contains("1234567899m\u{2192}4m+1p:4"), "{out}");
+        // And it is admitted on what aiming at it is worth
+        // rather than on its widest single reading, which is a
+        // fifteenth of that and loses to the bar.
+        assert!(ev_of(rows[0]) > 700., "{out}");
     }
 
     #[test]
@@ -3794,7 +4182,14 @@ mod tests {
         // rows that read the hand as it stands are meant to
         // divide it. A row that restates another takes a second
         // share of the same odds and the column stops adding up.
-        let out = value_report(&["1113m789p123s99s2m"]);
+        //
+        // Only those rows: a goal that throws tiles away is one
+        // row worth its whole self, on the same scale as any
+        // other row with a subtree under it, and it has no
+        // share of the untouched hand's odds to divide. That a
+        // goal must not restate a reading it sits beside is
+        // [`one_reading_is_not_listed_twice_at_two_prices`].
+        let out = plain_report(&["1113m789p123s99s2m"]);
         let header: f64 = {
             let at = out.find("stands: ev=").unwrap() + 11;
             let rest = &out[at..];
