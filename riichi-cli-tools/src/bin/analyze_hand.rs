@@ -993,10 +993,10 @@ fn priced_arrangements<'a>(
 fn merge_readings(priced: Vec<(&Arrangement, Price)>) -> Vec<BlockReading<'_>> {
     let mut out: Vec<BlockReading> = Vec::new();
     for (arrangement, price) in priced {
-        let shape = BlockReading::shape(arrangement);
+        let shape = arrangement.reading_key();
         let credits: Vec<&[Yaku]> = price.outcomes.iter().map(|o| o.yaku.as_slice()).collect();
         let same = out.iter_mut().find(|have| {
-            BlockReading::shape(have.merged[0]) == shape
+            have.merged[0].reading_key() == shape
                 && have
                     .price
                     .outcomes
@@ -1077,24 +1077,7 @@ struct BlockReading<'a> {
     price: Price,
 }
 
-/// What an arrangement holds and what for, cell by cell, plus
-/// what it throws away: the identity merged readings share.
-type CellShapes = (Vec<(Vec<u8>, (u8, u8))>, [u8; 34]);
-
 impl BlockReading<'_> {
-    /// What every one of the merged arrangements holds, and
-    /// what for: the cell identity they share.
-    fn shape(arrangement: &Arrangement) -> CellShapes {
-        (
-            arrangement
-                .blocks
-                .iter()
-                .map(|b| (b.held_tiles(), b.share))
-                .collect(),
-            arrangement.cut,
-        )
-    }
-
     /// Tiles any of them still wants, with the copies left.
     fn acceptance(&self, live: &[u8; 34]) -> (Vec<u8>, u8) {
         let mut tiles: Vec<u8> = self
@@ -4128,18 +4111,24 @@ mod tests {
         // which is what a goal has to compete with.
         let out = value_report(&["2345678p11z227s3m"]);
         let rows = readings(&out);
-        let best: f64 = ev_of(rows[0]);
         let tanyao = rows
             .iter()
             .find(|r| r.contains("tanyao"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(ev_of(tanyao) < best, "{out}");
-        let weakest = rows
+        // It costs a fourth draw where the hand as it stands
+        // needs three, so a bar set at the best reading of the
+        // hand would never let it in.
+        assert!(tanyao.contains(" 4 away"), "{out}");
+        let plain: Vec<f64> = rows
             .iter()
             .filter(|r| r.contains(" 3 away"))
             .map(|r| ev_of(r))
-            .fold(f64::INFINITY, f64::min);
+            .collect();
+        assert!(!plain.is_empty(), "{out}");
+        let weakest = plain.iter().copied().fold(f64::INFINITY, f64::min);
+        let best = plain.iter().copied().fold(0., f64::max);
         assert!(ev_of(tanyao) >= weakest, "{out}");
+        assert!(weakest < best, "the bar is the weaker of the two: {out}");
     }
 
     #[test]

@@ -1648,6 +1648,28 @@ impl Arrangement {
             .map(|b| (b.want_tiles(), b.share))
             .collect()
     }
+
+    /// What this arrangement holds and what for, plus what it
+    /// throws away — everything about it except which of the
+    /// legal completions each unfinished block is named for.
+    ///
+    /// Arrangements sharing it are one reading of the hand: a
+    /// lone 7s under pinfu is a 7s growing into a run, and 567s,
+    /// 678s and 789s are the same advice at three names. Which
+    /// arrives is the draws' business, not the reader's, so the
+    /// three belong together — and the cap on how many
+    /// arrangements a hand may offer counts readings by this
+    /// key rather than names, or it would spend its whole budget
+    /// on one cell's spelling.
+    pub fn reading_key(&self) -> ReadingKey {
+        let mut cells: Vec<(Vec<u8>, (u8, u8))> = self
+            .blocks
+            .iter()
+            .map(|b| (b.held_tiles(), b.share))
+            .collect();
+        cells.sort();
+        (cells, self.cut)
+    }
 }
 
 fn expand(counts: &[u8; 34]) -> Vec<u8> {
@@ -1660,6 +1682,10 @@ fn expand(counts: &[u8; 34]) -> Vec<u8> {
 /// multisets that achieve it.
 type GroupWays = (u8, Vec<Vec<BlockShape>>);
 
+/// What every arrangement of one reading agrees on; see
+/// [`Arrangement::reading_key`].
+pub type ReadingKey = (Vec<(Vec<u8>, (u8, u8))>, [u8; 34]);
+
 /// How many arrangements one group may offer, and how many the
 /// whole hand may. Ties are common — a hand two draws from
 /// chanta is usually two draws from several chantas — and past
@@ -1667,6 +1693,16 @@ type GroupWays = (u8, Vec<Vec<BlockShape>>);
 /// between.
 const GROUP_ALTERNATIVES: usize = 6;
 const HAND_ARRANGEMENTS: usize = 8;
+
+/// How many block assignments the search may build before it
+/// knows which of them are the same reading.
+///
+/// The reading cap cannot be applied until the blocks have been
+/// dealt their tiles, so the raw search needs headroom for the
+/// several namings of each reading it will keep. Bounded only
+/// to keep the work finite: every candidate past this point is
+/// a spelling of a reading already found.
+const RAW_ARRANGEMENTS: usize = HAND_ARRANGEMENTS * 32;
 
 impl ConstrainedShape {
     /// Every cheapest way to reach `mg` mentsu and `pg` pairs
@@ -1731,8 +1767,50 @@ impl ConstrainedShape {
             .collect();
         res.sort_by_key(Arrangement::key);
         res.dedup_by_key(|a| a.key());
-        res.truncate(HAND_ARRANGEMENTS);
-        res
+        self.widest_readings(res)
+    }
+
+    /// The arrangements worth offering, capped at
+    /// [`HAND_ARRANGEMENTS`] *readings* rather than names for
+    /// them.
+    ///
+    /// A reading is kept whole or not at all, so a caller
+    /// gathering the namings of one cell back together is never
+    /// handed some of them — a hand could otherwise spend its
+    /// whole budget on which run a single lone tile grows into
+    /// and report a wait narrower than the one it has.
+    ///
+    /// Which readings survive is not arbitrary either: the
+    /// widest go first. Every arrangement here costs the same
+    /// number of draws, so what separates them is how many
+    /// tiles bring each one home, and the cap should fall on
+    /// the readings a player is least likely to be waiting on.
+    fn widest_readings(&self, res: Vec<Arrangement>) -> Vec<Arrangement> {
+        let mut readings: Vec<(ReadingKey, u8, Vec<Arrangement>)> = Vec::new();
+        for arrangement in res {
+            let key = arrangement.reading_key();
+            match readings.iter_mut().find(|(had, ..)| *had == key) {
+                Some((_, _, group)) => group.push(arrangement),
+                None => readings.push((key, 0, vec![arrangement])),
+            }
+        }
+        for (_, width, group) in &mut readings {
+            let mut tiles: Vec<u8> = group
+                .iter()
+                .flat_map(|a| a.acceptance(&self.live).0)
+                .collect();
+            tiles.sort_unstable();
+            tiles.dedup();
+            // At most 34 types of four copies, so the count
+            // cannot overflow.
+            *width = tiles.iter().map(|&t| self.live[t as usize]).sum::<u8>();
+        }
+        readings.sort_by(|a, b| b.1.cmp(&a.1));
+        readings.truncate(HAND_ARRANGEMENTS);
+        readings
+            .into_iter()
+            .flat_map(|(_, _, group)| group)
+            .collect()
     }
 }
 
@@ -1748,11 +1826,11 @@ fn combine(picks: &[&GroupWays], out: &mut Vec<Vec<BlockShape>>) {
                 next.push(blocks);
             }
         }
-        next.truncate(HAND_ARRANGEMENTS * 2);
+        next.truncate(RAW_ARRANGEMENTS);
         acc = next;
     }
     for blocks in acc {
-        if out.len() < HAND_ARRANGEMENTS * 2 {
+        if out.len() < RAW_ARRANGEMENTS {
             out.push(blocks);
         }
     }
@@ -2087,6 +2165,52 @@ pub fn count_dora(counts: &[u8; 34], indicators: &[u8]) -> u8 {
 mod tests {
     use super::*;
     use crate::hand::hand;
+
+    /// The cap on how many arrangements a hand may offer counts
+    /// readings, not names for them, so a reading arrives with
+    /// every completion its cells allow.
+    ///
+    /// `2345678p 11z 227s 3m` under pinfu holds a lone 7s that
+    /// can grow into 567s, 678s or 789s. Those are one cell, and
+    /// a caller merging them back together has to be handed all
+    /// of them or it reports a wait narrower than the hand has.
+    #[test]
+    fn a_reading_arrives_with_every_completion_of_its_cells() {
+        let tiles = hand("2345678p11z227s3m").unwrap();
+        let live = [4_u8; 34];
+        let mut shape = ConstrainedShape::new(Yaku::Pinfu, CLOSED, &live).unwrap();
+        let res = shape.arrangements(&tiles, 4, 1);
+        let mut readings: HashMap<ReadingKey, usize> = HashMap::new();
+        for arrangement in &res {
+            *readings.entry(arrangement.reading_key()).or_default() += 1;
+        }
+        assert!(
+            readings.len() <= HAND_ARRANGEMENTS,
+            "the cap is on readings: {} of them",
+            readings.len()
+        );
+        // The lone 7s reading is one of them, and it arrives
+        // whole: three runs, so the merged wait is 5s, 6s, 8s
+        // and 9s rather than any single pair of them.
+        let lone = res
+            .iter()
+            .filter(|a| {
+                a.blocks
+                    .iter()
+                    .any(|b| b.held_tiles() == vec![24] && b.share == (1, 0))
+            })
+            .max_by_key(|a| readings[&a.reading_key()])
+            .expect("a reading that grows the 7s into a run");
+        let mut wait: Vec<u8> = res
+            .iter()
+            .filter(|a| a.reading_key() == lone.reading_key())
+            .flat_map(|a| a.acceptance(&live).0)
+            .filter(|&t| (18..27).contains(&t))
+            .collect();
+        wait.sort_unstable();
+        wait.dedup();
+        assert_eq!(wait, vec![22, 23, 25, 26], "5s6s8s9s, not a subset");
+    }
 
     /// A deterministic stream of hands, so a sweep that finds a
     /// counterexample finds the same one again.
