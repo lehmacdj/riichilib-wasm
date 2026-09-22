@@ -39,7 +39,12 @@ pub fn hand_with_aka(s: &str) -> Result<[u8; 37]> {
         match b {
             b'0'..=b'9' => stack.push((b - b'0') as usize),
             b'm' | b'p' | b's' | b'z' => {
+                ensure!(!stack.is_empty(), "tile suit must follow a number");
                 for t in stack.drain(..) {
+                    ensure!(
+                        b != b'z' || (1..=7).contains(&t),
+                        "honor tiles must be numbered 1 through 7"
+                    );
                     let idx = if t == 0 {
                         match b {
                             b'm' => tuz!(5mr),
@@ -57,7 +62,8 @@ pub fn hand_with_aka(s: &str) -> Result<[u8; 37]> {
                         };
                         kind * 9 + t - 1
                     };
-                    ret[idx] += 1;
+                    ret[idx] = u8::checked_add(ret[idx], 1)
+                        .ok_or_else(|| anyhow::anyhow!("too many copies of a tile"))?;
                 }
             }
             b'E' | b'S' | b'W' | b'N' | b'P' | b'F' | b'C' | b'G' | b'R' => {
@@ -94,13 +100,25 @@ pub fn hand_with_aka(s: &str) -> Result<[u8; 37]> {
                     }
                     _ => unreachable!(),
                 };
-                ret[idx] += 1;
+                ret[idx] = u8::checked_add(ret[idx], 1)
+                    .ok_or_else(|| anyhow::anyhow!("too many copies of a tile"))?;
             }
             b' ' | b'\t' | b'\n' => (),
-            _ => bail!("unexpected byte {b}"),
+            _ => bail!("unexpected character '{}' in tile notation", char::from(b)),
         };
     }
 
+    ensure!(stack.is_empty(), "tile numbers must be followed by a suit");
+    for (i, &count) in ret[..34].iter().enumerate() {
+        let red = [4, 13, 22]
+            .iter()
+            .position(|&five| five == i)
+            .map_or(0, |suit| ret[34 + suit]);
+        ensure!(
+            u16::from(count) + u16::from(red) <= 4,
+            "a tile cannot have more than four copies, including red fives"
+        );
+    }
     Ok(ret)
 }
 

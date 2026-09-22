@@ -1,4 +1,4 @@
-import init, { analyzeHand } from 'libriichi-wasm';
+import init, { analyzeHand } from './ev-pkg/libriichi_wasm.js';
 
 async function run() {
     // Initialize WASM

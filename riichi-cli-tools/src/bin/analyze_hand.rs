@@ -225,6 +225,8 @@ LEGEND:
 #[derive(Parser, Debug)]
 #[command(author, version, about, after_help = LEGEND)]
 struct Args {
+    #[command(flatten)]
+    fractal: riichi_cli_tools::discard_ev::Options,
     /// Hand string (e.g. 234456m123p789s11z)
     hand: String,
 
@@ -2090,6 +2092,23 @@ fn format_dist_suffix(dist: u8) -> String {
 
 fn main() {
     let args = Args::parse();
+
+    if args.fractal.fractal {
+        match riichi_cli_tools::discard_ev::run(
+            &args.hand,
+            &args.fractal,
+            args.dora.as_deref(),
+            args.seat.as_deref(),
+            args.round.as_deref(),
+        ) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("Cannot analyze discards: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     let tehai = match hand(&args.hand) {
         Ok(t) => t,

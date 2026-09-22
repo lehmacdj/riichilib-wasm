@@ -8,6 +8,14 @@ use riichi::state::{ActionCandidate, PlayerState};
 
 use serde::Serialize;
 
+/// Exact self-draw EV and nested probability geometry for every discard.
+/// JSON uses the versioned libriichi::algo::discard_ev request/report schema.
+#[wasm_bindgen(js_name = "analyzeDiscardEv")]
+pub fn wasm_analyze_discard_ev(request_json: &str) -> Result<String, JsError> {
+    riichi::algo::discard_ev::analyze_json(request_json)
+        .map_err(|e| JsError::new(&format!("{e:#}")))
+}
+
 /// Initialize lookup tables and set up the panic hook for
 /// better error messages.
 #[wasm_bindgen]

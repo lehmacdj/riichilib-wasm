@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tile EV fractal · discard laboratory</title>
+  <link rel="stylesheet" href="./fractal.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">RIICHI / VALUE × PROBABILITY × TIME</p>
+      <h1>Tile EV fractal</h1>
+      <p class="intro">A future for every discard. Compare the chance, value,
+        and timing of your next winning hand.</p>
+    </header>
+    <form id="analysis-form">
+      <label class="hand-field">Your 14 tiles
+        <input id="hand" value="123m123p123s11z45s9m" required spellcheck="false">
+      </label>
+      <label>Own draws
+        <input id="horizon" type="number" min="1" max="6" value="2" required>
+      </label>
+      <button type="submit" id="analyze">Analyze discards</button>
+      <button type="button" id="cancel" hidden>Cancel</button>
+      <details class="context">
+        <summary>Table context & search budget</summary>
+        <div class="fields">
+          <label>Other visible tiles<input id="visible" placeholder="e.g. 123m EE"></label>
+          <label>Dora indicators<input id="dora" placeholder="e.g. 4s"></label>
+          <label>Seat<select id="seat"><option>E</option><option selected>S</option><option>W</option><option>N</option></select></label>
+          <label>Round<select id="round"><option>E</option><option>S</option><option>W</option><option>N</option></select></label>
+          <label>Unseen pool (optional)<input id="pool" placeholder="Leave empty for all unseen tiles"></label>
+          <label>Search work limit<input id="budget" type="number" min="1" max="10000000" value="2000000"></label>
+          <label class="check"><input type="checkbox" id="reds" checked>One red five per suit</label>
+        </div>
+      </details>
+    </form>
+    <p id="status" role="status" aria-live="polite">Loading the self-draw engine…</p>
+    <p id="error" role="alert" hidden></p>
+    <section id="results" hidden>
+      <div class="section-label"><h2>Choose a discard</h2><span>Hover or focus to preview · click to pin up to three</span></div>
+      <div id="tiles" aria-label="Discard choices"></div>
+      <div class="controls">
+        <label>Width
+          <select id="width-mode"><option value="combined">Combined · zoom to best</option><option value="absolute">Absolute · 0–100%</option></select>
+        </label>
+        <label>Value reference
+          <select id="value-scale"><option value="mangan">Mangan</option><option value="yakuman">Yakuman</option><option value="automatic">Automatic · shared maximum</option></select>
+        </label>
+        <label>Inspect through draw <output id="depth-value">2</output>
+          <input type="range" id="depth" min="0" max="2" value="2">
+        </label>
+        <label>View<select id="camera"><option value="3d">3D</option><option value="front">Front face · EV area</option></select></label>
+        <label class="check"><input type="checkbox" id="show-no-win" checked>Show no-win floor</label>
+      </div>
+      <div class="legend"><span><i class="win"></i>Win</span><span><i class="developing"></i>Developing / grouped future</span><span><i class="no-win"></i>No win within horizon · zero payoff</span></div>
+      <div id="comparison"></div>
+      <p id="branch-detail" role="status">Hover or focus a branch to inspect its draw and next action.</p>
+      <details open class="normalization">
+        <summary>Compare value scales</summary>
+        <p id="scale-explanation"></p>
+        <div id="scale-comparison"></div>
+      </details>
+      <details><summary>All discard statistics & model assumptions</summary>
+        <div class="table-scroll"><table><thead><tr><th>Discard</th><th>Shanten</th><th>Ukeire</th><th>Win</th><th>No win</th><th>EV</th><th>Mean win draw</th></tr></thead><tbody id="stats"></tbody></table></div>
+        <ul id="assumptions"></ul>
+        <p id="diagnostics"></p>
+        <button type="button" id="download">Download analysis JSON</button>
+      </details>
+    </section>
+    <footer>Self-draw EV · points received, not net table profit. Longer horizons
+      can exceed the exact-search budget; they never silently fall back to estimates.</footer>
+  </main>
+  <script type="module" src="./fractal.js"></script>
+</body>
+</html>

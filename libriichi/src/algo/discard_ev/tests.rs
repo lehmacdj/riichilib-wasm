@@ -1,0 +1,248 @@
+use super::*;
+
+fn request(hand: &str, pool: &str, horizon: u8) -> Request {
+    Request {
+        hand: hand.into(),
+        pool: Some(pool.into()),
+        horizon,
+        max_nodes: 4096,
+        ..Request::default()
+    }
+}
+
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-8, "{a} != {b}");
+}
+
+fn candidate<'a>(report: &'a Report, discard: &str) -> &'a Candidate {
+    report
+        .candidates
+        .iter()
+        .find(|c| c.discard == discard)
+        .unwrap()
+}
+
+#[test]
+fn exact_one_draw_and_zero_payoff_floor() {
+    let r = analyze(&request("123m123p123s11z45s9m", "36s2z", 1)).unwrap();
+    let c = candidate(&r, "9m");
+    close(c.win_probability, 2. / 3.);
+    assert_eq!(c.shanten, 0);
+    assert_eq!(c.ukeire, 2);
+    close(c.cumulative_win_probability[0], c.win_probability);
+    close(c.ev, c.win_probability * c.mean_win_points);
+    assert!(c.nodes.iter().any(|b| b.status == Status::NoWin));
+}
+
+fn conservation(report: &Report) {
+    for c in &report.candidates {
+        close(c.win_probability + c.no_win_probability, 1.);
+        close(
+            *c.cumulative_win_probability.last().unwrap(),
+            c.win_probability,
+        );
+        for node in &c.nodes {
+            close(
+                node.winning_mass * node.mean_win_points,
+                node.ev_contribution,
+            );
+            assert!(node.winning_mass <= node.path_probability + 1e-9);
+            if node.children.is_empty() {
+                continue;
+            }
+            let children: Vec<_> = node.children.iter().map(|&i| &c.nodes[i]).collect();
+            close(
+                children.iter().map(|b| b.path_probability).sum(),
+                node.path_probability,
+            );
+            close(
+                children.iter().map(|b| b.winning_mass).sum(),
+                node.winning_mass,
+            );
+            close(
+                children.iter().map(|b| b.ev_contribution).sum(),
+                node.ev_contribution,
+            );
+            let mut x = node.x;
+            for child in children {
+                close(child.x, x);
+                x += child.winning_mass;
+            }
+        }
+    }
+}
+
+#[test]
+fn tree_conserves_probability_ev_and_display_caps_do_not_change_results() {
+    let mut req = request("123m123p123s11z45s9m", "336s22z", 3);
+    let full = analyze(&req).unwrap();
+    conservation(&full);
+    req.max_nodes = 1;
+    let grouped = analyze(&req).unwrap();
+    conservation(&grouped);
+    for (a, b) in full.candidates.iter().zip(&grouped.candidates) {
+        assert_eq!(a.discard, b.discard);
+        close(a.ev, b.ev);
+        close(a.win_probability, b.win_probability);
+        assert_eq!(b.nodes.len(), 1);
+        if b.win_probability > 0. {
+            assert!(b.nodes[0].grouped);
+        }
+    }
+}
+
+// Independent un-memoized history enumeration. It considers each physical
+// copy separately, has no shanten pruning, and independently selects actions.
+fn oracle(engine: &Engine, hand: Counts, pool: Counts, remaining: u8) -> f64 {
+    if remaining == 0 {
+        return 0.;
+    }
+    let mut sum = 0.;
+    for draw in 0..37 {
+        for _copy in 0..pool[draw] {
+            let mut next_pool = pool;
+            let mut next_hand = hand;
+            next_pool[draw] -= 1;
+            next_hand[draw] += 1;
+            let mut best = engine.score(&next_hand, draw).unwrap_or(0.);
+            if remaining > 1 {
+                for discard in 0..37 {
+                    if next_hand[discard] == 0 {
+                        continue;
+                    }
+                    next_hand[discard] -= 1;
+                    best = best.max(oracle(engine, next_hand, next_pool, remaining - 1));
+                    next_hand[discard] += 1;
+                }
+            }
+            sum += best;
+        }
+    }
+    sum / f64::from(count(&pool))
+}
+
+#[test]
+fn adaptive_bellman_values_match_independent_history_enumeration() {
+    let req = request("123m123p123s11z45s9m", "36s22z", 2);
+    let (hand, pool, engine) = prepare(&req).unwrap();
+    let report = analyze(&req).unwrap();
+    for c in &report.candidates {
+        let mut kept = hand;
+        kept[c.discard_id as usize] -= 1;
+        close(c.ev, oracle(&engine, kept, pool, req.horizon));
+    }
+}
+
+#[test]
+fn misses_deplete_the_pool_and_discard_does_not_return_to_it() {
+    let req = request("123m123p123s11z45s9m", "366s2z", 2);
+    let report = analyze(&req).unwrap();
+    let c = candidate(&report, "9m");
+    // There is only one nonwinning copy. Two draws guarantee a win.
+    close(c.win_probability, 1.);
+    close(c.cumulative_win_probability[0], 0.75);
+    assert_eq!(report.unseen_tiles, 4);
+    conservation(&report);
+}
+
+#[test]
+fn winning_tile_dora_red_fives_and_dealer_scoring() {
+    let mut req = request("123m123p123s11z46s9m", "50s", 1);
+    let (_, _, engine) = prepare(&req).unwrap();
+    let mut hand = hand_with_aka("123m123p123s11z456s").unwrap();
+    let ordinary = engine.score(&hand, 22).unwrap();
+    hand[22] -= 1;
+    hand[36] += 1;
+    assert!(engine.score(&hand, 36).unwrap() > ordinary);
+    req.dora_indicators = "4s".into();
+    let (_, _, with_dora) = prepare(&req).unwrap();
+    assert!(with_dora.score(&hand, 36).unwrap() > engine.score(&hand, 36).unwrap());
+    req.seat = "E".into();
+    let (_, _, dealer) = prepare(&req).unwrap();
+    assert!(dealer.score(&hand, 36).unwrap() > with_dora.score(&hand, 36).unwrap());
+}
+
+#[test]
+fn special_hands_are_scored() {
+    let pairs = analyze(&request("11m22m33p44p55s66s7z9m", "7z1p", 1)).unwrap();
+    close(candidate(&pairs, "9m").win_probability, 0.5);
+    let orphans = analyze(&request("19m19p19s1234567z5m", "1m2p", 1)).unwrap();
+    let c = candidate(&orphans, "5m");
+    close(c.win_probability, 0.5);
+    close(c.mean_win_points, 32000.);
+}
+
+#[test]
+fn red_and_ordinary_fives_are_separate_discard_choices() {
+    let r = analyze(&request("123m123p123s11z50s9m", "46s", 1)).unwrap();
+    assert!(r.candidates.iter().any(|c| c.discard == "0s"));
+    assert!(r.candidates.iter().any(|c| c.discard == "5s"));
+}
+
+#[test]
+fn invalid_requests_are_errors_not_panics_or_clamps() {
+    for hand in [
+        "11111m123p123s11z9m",
+        "8z",
+        "0z",
+        "123m123",
+        "m",
+        "123m123p123s111z99m9m",
+        "55550m",
+        "💥",
+    ] {
+        assert!(analyze(&request(hand, "123m", 1)).is_err(), "{hand}");
+    }
+    let mut r = request("123m123p123s11z45s9m", "3s", 1);
+    r.visible = "111z".into();
+    analyze(&r).unwrap_err();
+    r.visible.clear();
+    r.dora_indicators = "1z1z1z".into();
+    analyze(&r).unwrap_err();
+    r.dora_indicators.clear();
+    r.seat = "5z".into();
+    analyze(&r).unwrap_err();
+    r.seat = "S".into();
+    r.horizon = 7;
+    analyze(&r).unwrap_err();
+    analyze_json(r#"{"unexpected":true}"#).unwrap_err();
+}
+
+#[test]
+fn exhausted_budget_is_explicit_and_zero_win_is_valid() {
+    let mut r = request("123m123p123s11z45s9m", "36s22z", 2);
+    r.max_work = 1;
+    assert!(analyze(&r).unwrap_err().to_string().contains("exceeded"));
+    let report = analyze(&request("147m147p147s1234z5m", "2z", 1)).unwrap();
+    close(report.best_win_probability, 0.);
+    assert!(report.candidates.iter().all(|c| c.mean_win_draw.is_none()));
+    conservation(&report);
+}
+
+#[test]
+fn indicators_and_visible_tiles_are_removed_from_default_pool() {
+    let mut r = Request {
+        hand: "123m123p123s11z45s9m".into(),
+        horizon: 1,
+        ..Request::default()
+    };
+    let a = analyze(&r).unwrap();
+    r.visible = "6s".into();
+    r.dora_indicators = "3s".into();
+    let b = analyze(&r).unwrap();
+    assert_eq!(a.unseen_tiles - b.unseen_tiles, 2);
+    assert_eq!(candidate(&a, "9m").ukeire - candidate(&b, "9m").ukeire, 2);
+}
+
+#[test]
+fn a_non_shanten_reducing_red_draw_changes_the_next_discard() {
+    let r = analyze(&request("123m123p123s11z45s9m", "03s6s2z", 2)).unwrap();
+    let c = candidate(&r, "9m");
+    let red_draw = c
+        .nodes
+        .iter()
+        .find(|n| n.depth == 1 && n.draw.as_deref() == Some("0s"))
+        .unwrap();
+    assert_eq!(red_draw.discard.as_deref(), Some("5s"));
+    assert!(red_draw.mean_win_points > 4000.);
+}
