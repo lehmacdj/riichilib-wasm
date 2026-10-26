@@ -1,4 +1,5 @@
 use clap::{Parser, ValueEnum};
+use riichi::algo::shanten;
 use riichi::algo::structure::{
     Block, GoalShape, Node, PlainShape, Plan, PlanScorer, TileGroup, View, ViewStyle,
     analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent, enumerate_plans_multi,
@@ -16,7 +17,7 @@ use std::io::{self, IsTerminal};
 const DETAIL_LINE_INDENT: &str = "  ";
 
 const LEGEND: &str = "\
-LEGEND:
+Reading the output:
   Brackets name a block's target — [ ] ( ) work toward a mentsu,
   < > { } toward a pair — and straight brackets are complete
   while curved ones are still forming, so a block's share and
@@ -31,6 +32,14 @@ LEGEND:
     5m             lone tile claiming no target (uncommitted
                    contexts only)
     ~46m ~5m       cut: tiles contributing nothing
+  shanten        a whole hand's distance — on the Tiles: line and
+                 a --value reading's row — is given in standard
+                 riichi terms: complete, tenpai (one tile away),
+                 then N-shanten (N+1 tiles away). It is standard
+                 form (4 mentsu + 1 pair) shanten; where chiitoitsu
+                 or kokushi is strictly closer, the Tiles: line
+                 names that too ('3-shanten; chiitoitsu: tenpai'),
+                 but the rest of the analysis is standard form only.
   Group          tiles whose shanten-optimal interpretations overlap;
                  each View is one interpretation (or, by default, a
                  cluster of interpretations with their shared blocks
@@ -48,6 +57,12 @@ LEGEND:
                  to its parent; several can be optimal simultaneously.
                  ':N' marks a share N tiles away (omitted when 0);
                  the group's own distance is the smallest of them.
+                 Share distances are tile counts, not shanten:
+                 a plan's shares add up to the hand's tiles away
+                 (shanten + 1), which shanten numbers would not —
+                 shares 2m:2 and 1m+1p:1 beside complete blocks
+                 make a hand three tiles away, 2-shanten. Plan
+                 cells (→2m:2) and «1m:1» count the same way.
                  'cut' means the group contributes nothing
   Plan           one jointly feasible split of a goal across the
                  sibling shapes of a view; each cell assigns one
@@ -96,7 +111,7 @@ LEGEND:
   Readings (--value)
                  every way the hand can be read, in one list,
                  best expected value first. A Plan row is one
-                 reading: its cells, then how far off it is, its
+                 reading: its cells, then its shanten, its
                  own odds of arriving (p=), what it pays (ev=)
                  and the yaku, riichi and dora that make up its
                  han. A reading that aims at a yaku is a reading
@@ -165,17 +180,20 @@ LEGEND:
                  is credited on its blocks alone because the
                  two-sided wait is not modelled. 'ev=0*' is a
                  floor rather than a measurement: the completion
-                 recursion returns an honest zero past four draws
-                 instead of guessing, so those readings are
-                 unranked among themselves and sort below every
-                 reading that was actually scored.
+                 recursion returns an honest zero for a shape
+                 more than four tiles from its target (a whole
+                 hand at 4-shanten or worse) instead of guessing,
+                 so those readings are unranked among themselves
+                 and sort below every reading that was actually
+                 scored.
                  Off unless --value is passed: by default the
                  tool ranks on speed alone and shows the hand's
                  own plan tree, and a hand shorter than 13
                  tiles is always ranked that way
-  acc=tiles×N    tiles that bring the shape closer to a goal share;
-                 N counts live copies (4 minus copies already in
-                 the hand)
+  uke=tiles×N    ukeire: tiles that bring the shape closer to a goal
+                 share; N counts live copies (4 minus copies
+                 already in the hand); 'uke=-' means no tile
+                 does, as for a complete shape
   ≈N (--score)   how likely a cell is to reach its share in the
                  draws left, as the width of a one-draw-away wait
                  with the same odds: a cell needing one of four
@@ -1134,10 +1152,10 @@ fn reduced_row(goal: &ValueGoal, price: &Price, ctx: &PriceCtx, opts: RenderOpts
         style.neutral("Plan:"),
         reading_lead(goal, opts),
         cell,
-        format_acceptance("acc", &acc, count, style),
+        format_acceptance("uke", &acc, count, style),
         style.neutral(format!(
-            "{} away  p={:.1}%",
-            goal.distance,
+            "{}  p={:.1}%",
+            format_shanten(goal.distance.into()),
             price.odds * 100.
         )),
         style.emphasis(price.format_ev()),
@@ -1179,10 +1197,10 @@ fn blocks_row(goal: &ValueGoal, reading: &BlockReading, opts: RenderOpts) -> Str
         "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}  {}",
         style.neutral("Plan:"),
         cells.join("  "),
-        format_acceptance("acc", &tiles, count, style),
+        format_acceptance("uke", &tiles, count, style),
         style.neutral(format!(
-            "{} away  p={:.1}%",
-            arrangement.cost,
+            "{}  p={:.1}%",
+            format_shanten(arrangement.cost.into()),
             price.odds * 100.
         )),
         style.emphasis(price.format_ev()),
@@ -1754,7 +1772,7 @@ fn shape_goal_header(goal: &ValueGoal, ev: f64, top: Option<&Outcome>, opts: Ren
         "{} {}{}  {}  {}  {}",
         style.emphasis(format!("{name}:")),
         lead,
-        style.neutral(format!("{} away", goal.distance)),
+        style.neutral(format_shanten(goal.distance.into())),
         style.neutral(odds),
         style.emphasis(ev),
         style.neutral(top.map_or_else(
@@ -2158,15 +2176,12 @@ fn main() {
     let _ = writeln!(out, "Analyzing: {}", args.hand);
     let _ = writeln!(
         out,
-        "Tiles: {}  Goal: {} mentsu + {} pair{}",
+        "Tiles: {}  Goal: {} mentsu + {} pair  ({}{})",
         count,
         mg,
         pg,
-        if root.stats.distance == 0 {
-            "  (complete)".to_owned()
-        } else {
-            format!("  ({} tile(s) away)", root.stats.distance)
-        }
+        format_shanten(root.stats.distance.into()),
+        irregular_note(&tehai, count, (mg, pg), root.stats.distance)
     );
     // Value only means anything for a hand that could win.
     // A fragment has no yaku to reach and no points to name, so
@@ -3092,7 +3107,7 @@ fn render_views(
             DETAIL_LINE_INDENT,
             opts.color.neutral("View"),
             i + 1,
-            format_acceptance("acc", &view.acceptance, view.acceptance_count, opts.color),
+            format_acceptance("uke", &view.acceptance, view.acceptance_count, opts.color),
         );
         render_nodes(out, &view.nodes, indent_level + 2, opts, attach);
     }
@@ -3258,7 +3273,7 @@ fn render_plan_row(
             }
         }
         tiles.sort_unstable();
-        ("Plan:", format_acceptance("acc", &tiles, count, opts.color))
+        ("Plan:", format_acceptance("uke", &tiles, count, opts.color))
     };
     let odds = match extras.ratio {
         Some(r) => opts
@@ -3270,9 +3285,11 @@ fn render_plan_row(
         (Some(price), Some(ctx)) => format!(
             "  {}  {}  {}",
             opts.color.neutral(format!(
-                "{} away  p={:.1}%",
-                plan.dists.iter().map(|&d| u16::from(d)).sum::<u16>()
-                    + u16::from(ctx.extra_draws()),
+                "{}  p={:.1}%",
+                format_shanten(
+                    plan.dists.iter().map(|&d| u16::from(d)).sum::<u16>()
+                        + u16::from(ctx.extra_draws())
+                ),
                 price.odds * 100.
             )),
             opts.color.emphasis(price.format_ev()),
@@ -3574,7 +3591,7 @@ fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String 
     let mut parts = Vec::new();
     if !stats.acceptance.is_empty() {
         parts.push(format_acceptance(
-            "acc",
+            "uke",
             &stats.acceptance,
             stats.acceptance_count,
             opts.color,
@@ -3685,7 +3702,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
             summary,
             "  {}",
             format_acceptance(
-                "acc",
+                "uke",
                 &tg.stats.acceptance,
                 tg.stats.acceptance_count,
                 style
@@ -3736,6 +3753,42 @@ fn format_acceptance(label: &str, tiles: &[u8], count: u8, style: ColorStyle) ->
         style.positive(format_tiles(tiles)),
         count
     )
+}
+
+/// A whole hand's distance in the standard riichi terms: shanten
+/// is the tiles still needed minus one, so one tile away is
+/// tenpai and none is complete. Only hand-level distances read
+/// this way; a share's `:N` stays a tile count, because shares
+/// add up to the hand's distance and shanten numbers do not.
+fn format_shanten(tiles_away: u16) -> String {
+    match tiles_away {
+        0 => "complete".to_owned(),
+        1 => "tenpai".to_owned(),
+        n => format!("{}-shanten", n - 1),
+    }
+}
+
+/// The header's shanten is the standard form's, which a riichi
+/// player reads as the hand's shanten outright. Where chiitoitsu
+/// or kokushi is strictly closer, say so beside it, so a complete
+/// seven pairs does not read as a 3-shanten hand.
+fn irregular_note(tehai: &[u8; 34], count: u8, goal: (u8, u8), tiles_away: u8) -> String {
+    if goal != (4, 1) || count < FULL_HAND {
+        return String::new();
+    }
+    let standard = i16::from(tiles_away) - 1;
+    [
+        ("chiitoitsu", shanten::calc_chitoi(tehai)),
+        ("kokushi", shanten::calc_kokushi(tehai)),
+    ]
+    .into_iter()
+    .filter(|&(_, s)| i16::from(s) < standard)
+    .min_by_key(|&(_, s)| s)
+    .map_or_else(String::new, |(name, s)| {
+        // Shanten + 1 is tiles away; the lowest shanten is -1.
+        let away = u16::try_from(i16::from(s) + 1).unwrap_or(0);
+        format!("; {name}: {}", format_shanten(away))
+    })
 }
 
 fn format_tiles(tiles: &[u8]) -> String {
@@ -4014,7 +4067,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{out}"));
         assert!(!row.contains("7s\u{2192}"), "no completion is named: {out}");
         let acc = row
-            .split("acc=")
+            .split("uke=")
             .nth(1)
             .unwrap()
             .split('\u{d7}')
@@ -4137,10 +4190,10 @@ mod tests {
         // It costs a fourth draw where the hand as it stands
         // needs three, so a bar set at the best reading of the
         // hand would never let it in.
-        assert!(tanyao.contains(" 4 away"), "{out}");
+        assert!(tanyao.contains(" 3-shanten"), "{out}");
         let plain: Vec<f64> = rows
             .iter()
-            .filter(|r| r.contains(" 3 away"))
+            .filter(|r| r.contains(" 2-shanten"))
             .map(|r| ev_of(r))
             .collect();
         assert!(!plain.is_empty(), "{out}");
@@ -4218,7 +4271,7 @@ mod tests {
             .find(|r| r.contains("789m"))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(
-            row.contains("acc=9m\u{d7}4"),
+            row.contains("uke=9m\u{d7}4"),
             "and weighs it against the whole wall, which the              goal has already spent on the block itself: {out}",
         );
     }
@@ -4236,7 +4289,7 @@ mod tests {
         let rows = readings(&out);
         let same = rows
             .iter()
-            .filter(|r| r.contains("acc=12s") && r.contains("(3s\u{2192}123s)"))
+            .filter(|r| r.contains("uke=12s") && r.contains("(3s\u{2192}123s)"))
             .count();
         assert_eq!(same, 1, "{out}");
     }
@@ -4354,7 +4407,7 @@ mod tests {
         let out = value_report(&["123m23m789p111s99s"]);
         let rows = readings(&out);
         assert_eq!(rows.len(), 1, "{out}");
-        assert!(rows[0].contains("acc=14m×7"), "{out}");
+        assert!(rows[0].contains("uke=14m×7"), "{out}");
     }
 
     #[test]
@@ -4453,7 +4506,7 @@ mod tests {
         for block in ["[123m]", "[789p]", "[111s]", "<99s>", "[111z]"] {
             assert!(chanta.contains(block), "{block} missing from {out}");
         }
-        assert!(chanta.contains("0 away"), "{out}");
+        assert!(chanta.contains("  complete  "), "{out}");
     }
 
     #[test]
@@ -4473,8 +4526,8 @@ mod tests {
             .into_iter()
             .find(|l| l.contains("chanta"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(chanta.contains("2 away"), "{out}");
-        assert!(chanta.contains("acc="), "{out}");
+        assert!(chanta.contains("1-shanten"), "{out}");
+        assert!(chanta.contains("uke="), "{out}");
     }
 
     #[test]
@@ -4495,15 +4548,22 @@ mod tests {
         assert!(asked.contains("toitoi"), "{asked}");
     }
 
-    /// How far off the best reading crediting `name` is.
+    /// How many tiles off the best reading crediting `name` is,
+    /// read back from the shanten its row prints.
     fn away_of(out: &str, name: &str) -> u8 {
         let row = out
             .lines()
             .find(|l| l.contains(name))
             .unwrap_or_else(|| panic!("no {name} row in:\n{out}"));
-        let words: Vec<&str> = row.split_whitespace().collect();
-        let at = words.iter().position(|w| *w == "away").unwrap();
-        words[at - 1].parse().unwrap()
+        let word = row
+            .split_whitespace()
+            .find(|w| matches!(*w, "complete" | "tenpai") || w.ends_with("-shanten"))
+            .unwrap_or_else(|| panic!("no distance in {row}"));
+        match word {
+            "complete" => 0,
+            "tenpai" => 1,
+            w => w.trim_end_matches("-shanten").parse::<u8>().unwrap() + 1,
+        }
     }
 
     #[test]
@@ -4515,7 +4575,7 @@ mod tests {
         let out = value_report(&["123m456m789m123p CC", "--yaku", "pinfu"]);
         let done = readings(&out)
             .into_iter()
-            .find(|l| l.contains("0 away"))
+            .find(|l| l.contains("  complete  "))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(
             !done.contains("pinfu"),
@@ -4524,7 +4584,7 @@ mod tests {
         // Every pinfu reading breaks the finished hand up to
         // buy a pair that scores nothing.
         for row in readings(&out).into_iter().filter(|r| r.contains("pinfu")) {
-            assert!(!row.contains("0 away"), "{out}");
+            assert!(!row.contains("  complete  "), "{out}");
         }
         assert!(away_of(&out, "pinfu") > 0, "{out}");
     }
@@ -4539,13 +4599,13 @@ mod tests {
         let known = value_report(&[hand_str, "--seat", "E", "--round", "E"]);
         let done = readings(&known)
             .into_iter()
-            .find(|l| l.contains("0 away"))
+            .find(|l| l.contains("  complete  "))
             .unwrap_or_else(|| panic!("{known}"));
         assert!(done.contains("pinfu"), "{known}");
         let blind = value_report(&[hand_str]);
         let done = readings(&blind)
             .into_iter()
-            .find(|l| l.contains("0 away"))
+            .find(|l| l.contains("  complete  "))
             .unwrap_or_else(|| panic!("{blind}"));
         assert!(
             !done.contains("pinfu"),
@@ -4728,7 +4788,7 @@ mod tests {
         let out = render("3456778m", 2, 1);
         assert!(out.contains("[345m]"), "output:\n{out}");
         assert!(out.contains("Group: 6778m"), "output:\n{out}");
-        assert!(out.contains("acc=7m×2"), "output:\n{out}");
+        assert!(out.contains("uke=7m×2"), "output:\n{out}");
         assert!(out.contains("View 1"), "output:\n{out}");
     }
 
@@ -4758,7 +4818,7 @@ mod tests {
         // Single-block groups collapse onto one line under
         // their block token...
         assert!(
-            collapsed.contains("(34m) goals cut|1m:1 acc=25m×8 imp=34m×6"),
+            collapsed.contains("(34m) goals cut|1m:1 uke=25m×8 imp=34m×6"),
             "output:\n{out}"
         );
         assert!(
@@ -4780,15 +4840,15 @@ mod tests {
         let out = render("34789m77p2355779s", 4, 1);
         assert!(!out.contains("3m 4m"), "output:\n{out}");
         assert!(!out.contains("7p 7p"), "output:\n{out}");
-        // Complete plans legitimately show acc=-, but no
+        // Complete plans legitimately show uke=-, but no
         // remaining view should (those were all cut-only).
-        assert!(!out.contains("View 1  acc=-"), "output:\n{out}");
-        assert!(!out.contains("View 2  acc=-"), "output:\n{out}");
+        assert!(!out.contains("View 1  uke=-"), "output:\n{out}");
+        assert!(!out.contains("View 2  uke=-"), "output:\n{out}");
         // 34m collapses to a single one-block view, so it
         // renders as its token, without a Group header.
         let collapsed = collapse(&out);
         assert!(
-            collapsed.contains("(34m) goals cut|1m:1 acc=25m×8 imp=34m×6"),
+            collapsed.contains("(34m) goals cut|1m:1 uke=25m×8 imp=34m×6"),
             "output:\n{out}"
         );
 
@@ -4803,11 +4863,11 @@ mod tests {
         let collapsed = collapse(&out);
         // Each root plan becomes a subtree of committed groups...
         assert!(
-            collapsed.contains("Plan: (34m) [789m] <77p> 2355779s→2m:2 acc=25m145678s×28"),
+            collapsed.contains("Plan: (34m) [789m] <77p> 2355779s→2m:2 uke=25m145678s×28"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("Group: 2355779s 2m:2 acc=145678s×20"),
+            collapsed.contains("Group: 2355779s 2m:2 uke=145678s×20"),
             "output:\n{out}"
         );
         // ...while cut, complete and one-away shapes stay in
@@ -4831,7 +4891,7 @@ mod tests {
         // single plan, so its cells are pre-expanded into the
         // root plan row rather than nested one level down.
         assert!(
-            collapsed.contains("Plan: (34m) [789m] ~77p (23s) 55779s→1m+1p:1 acc=25m14578s×24"),
+            collapsed.contains("Plan: (34m) [789m] ~77p (23s) 55779s→1m+1p:1 uke=25m14578s×24"),
             "output:\n{out}"
         );
         assert!(
@@ -4847,7 +4907,7 @@ mod tests {
         );
         assert!(
             collapsed
-                .contains("Group: 55779s 1m+1p:1 acc=578s×8 imp=3469s×14\nPlan: <55s> 779s→1m:1"),
+                .contains("Group: 55779s 1m+1p:1 uke=578s×8 imp=3469s×14\nPlan: <55s> 779s→1m:1"),
             "output:\n{out}"
         );
     }
@@ -4860,11 +4920,11 @@ mod tests {
         // instead of a one-line subtree its cells replace the
         // 5779s cell in the parent rows...
         assert!(
-            collapsed.contains("Plan: ~235s (57s) (79s) acc=68s×8"),
+            collapsed.contains("Plan: ~235s (57s) (79s) uke=68s×8"),
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("Plan: 235s→1m:1 (57s) (79s) acc=1468s×16"),
+            collapsed.contains("Plan: 235s→1m:1 (57s) (79s) uke=1468s×16"),
             "output:\n{out}"
         );
         assert!(!out.contains("Group: 5779s"), "output:\n{out}");
@@ -4880,7 +4940,7 @@ mod tests {
         assert!(!out.contains('«'), "output:\n{out}");
         let collapsed = collapse(&out);
         assert!(
-            collapsed.contains("Plan: (34p) (78p) [345s] ~4s [678s] <99s> acc=2569p×16"),
+            collapsed.contains("Plan: (34p) (78p) [345s] ~4s [678s] <99s> uke=2569p×16"),
             "output:\n{out}"
         );
     }
@@ -4892,7 +4952,7 @@ mod tests {
         // The sole exact plan still leads, rendered exactly as
         // without slack...
         assert!(
-            collapsed.contains("Plan: (34p) (78p) [345s] ~4s [678s] <99s> acc=2569p×16"),
+            collapsed.contains("Plan: (34p) (78p) [345s] ~4s [678s] <99s> uke=2569p×16"),
             "output:\n{out}"
         );
         // ...and the flexible souzu run now carries the upside:
@@ -4904,7 +4964,7 @@ mod tests {
         );
         // The committed upgrade subtree shows exact realizations.
         assert!(
-            collapsed.contains("Group: 344567899s 3m+1p:2 acc=234569s×17"),
+            collapsed.contains("Group: 344567899s 3m+1p:2 uke=234569s×17"),
             "output:\n{out}"
         );
         assert!(
@@ -4963,7 +5023,7 @@ mod tests {
         // Committed single-block groups still collapse onto
         // their token line, brackets carrying the share and
         // stats following.
-        assert!(out.contains("(34m)  acc=25m×8"), "output:\n{out}");
+        assert!(out.contains("(34m)  uke=25m×8"), "output:\n{out}");
         // A complete pair's line is just its token.
         assert!(out.contains("<77p>\n"), "output:\n{out}");
     }
