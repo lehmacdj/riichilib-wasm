@@ -11,7 +11,7 @@ use riichi::algo::structure::{
     horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    BlockReading, Goal, Goals, Outcome, Policy, Price, PriceCtx, Reading, ScoredPlan, Situation,
+    Goal, Goals, Outcome, Policy, Price, PriceCtx, RankedGoal, Reading, ScoredPlan, Situation,
     scored_plans,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
@@ -165,21 +165,29 @@ Reading the output:
                  worth showing is left out rather than summarised
                  on a line of its own, since a summary is not a
                  reading and cannot be compared with one. A goal
-                 is shown when its best reading is worth at least
-                 as much as the *weakest* reading of the hand as
-                 it stands at the best shanten — the line to beat
-                 is the cheapest thing already on offer, not the
-                 dearest, so an expensive goal several draws
-                 further out can still earn its place. It is
-                 dropped when the hand already lands it for
-                 certain on a reading above, when a yaku that
-                 supersedes it is no further off, when it holds
-                 the same tiles as another reading while
-                 accepting fewer of them (you cannot narrow your
-                 own wait to chase a yaku — passing the tile is
-                 furiten), and, for a family like the seven
-                 sanshoku, when it is not the closest member.
-                 --yaku overrides all of it. Chanta, junchan,
+                 is shown when its readings together are worth at
+                 least as much as the *weakest* reading of the
+                 hand as it stands at the best shanten — the line
+                 to beat is the cheapest thing already on offer,
+                 not the dearest, so an expensive goal several
+                 draws further out can still earn its place. It
+                 is dropped when the hand already lands it for
+                 certain on a reading above, or when a yaku that
+                 supersedes it is no further off. A reading that
+                 holds the same tiles as another while accepting
+                 fewer of them is not a line (you cannot narrow
+                 your own wait to chase a yaku — passing the tile
+                 is furiten): within one goal its share passes to
+                 the wider reading, whose outcomes then name what
+                 it paid, and between goals it is simply dropped.
+                 The same tiles with the same wait is one reading,
+                 listed once, under the hand as it stands if it
+                 is one of its readings. Of a family like the
+                 seven sanshoku, the members at the closest
+                 distance are priced and the one worth most is
+                 shown. --yaku overrides all of it but the last
+                 rule: a goal asked for is always shown, its
+                 narrower readings too. Chanta, junchan,
                  pinfu and toitoi have no plan tree — they
                  constrain which blocks may be built rather than
                  which tiles may be held, so the ordinary
@@ -656,10 +664,11 @@ fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
 /// A goal that throws tiles away, on one line: its discards,
 /// the blocks it holds back, and the rest of the hand as a
 /// single group committed to the share the goal wants of it.
-fn reduced_row(reading: &Reading, ctx: Context, opts: RenderOpts) -> String {
+fn reduced_row(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
     let style = opts.color;
-    let (goal, price) = (reading.goal(), reading.price());
+    let (goal, price) = (ranked.goal, &ranked.price);
     let root = goal.root.as_ref().expect("a reduced row has a tree");
+    let entry = ranked.plans.expect("a reduced row has a tree");
     let share = root.goals.first().copied().unwrap_or((0, 0));
     let cell = format!(
         "{}→{}",
@@ -669,7 +678,9 @@ fn reduced_row(reading: &Reading, ctx: Context, opts: RenderOpts) -> String {
             shape_distance(&counts_of(&root.tiles), share.0, share.1)
         )
     );
-    let (acc, count) = reading.acceptance();
+    let (acc, count) = entry
+        .price
+        .acceptance(&root.stats.acceptance, root.stats.acceptance_count);
     format!(
         "{DETAIL_LINE_INDENT}{} {}{}  {}  {}  {}  {}",
         style.neutral("Plan:"),
@@ -678,7 +689,7 @@ fn reduced_row(reading: &Reading, ctx: Context, opts: RenderOpts) -> String {
         format_acceptance("uke", &acc, count, style),
         style.neutral(format!(
             "{}  p={:.1}%",
-            format_shanten(reading.distance()),
+            format_shanten(goal.distance.into()),
             price.odds * 100.
         )),
         style.emphasis(format_ev(price)),
@@ -692,11 +703,13 @@ fn reduced_row(reading: &Reading, ctx: Context, opts: RenderOpts) -> String {
 
 /// One reading's row: its blocks, what it still wants, and what
 /// it pays.
-fn blocks_row(goal: &Goal, reading: &BlockReading, ctx: Context, opts: RenderOpts) -> String {
+fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
     let style = opts.color;
+    let Reading::Blocks { goal, reading, .. } = row else {
+        unreachable!("a blocks row is a block-constrained reading")
+    };
     let arrangement = reading.merged[0];
-    let price = &reading.price;
-    let row = Reading::Blocks { goal, reading };
+    let price = row.price();
     let mut cells: Vec<String> = arrangement
         .blocks
         .iter()
@@ -796,7 +809,7 @@ struct ShapeGoal<'a> {
     tiles: Vec<u8>,
     /// Its readings, where its constraint is on block shape and
     /// there is no tree to show instead.
-    readings: &'a [BlockReading<'a>],
+    readings: &'a [Reading<'a>],
     header: String,
     /// What its readings are credited against.
     ctx: Context,
@@ -863,7 +876,7 @@ fn render_shape_goal(
     // enumerated and there is nothing under them.
     let body = DETAIL_LINE_INDENT.repeat(indent_level + 1);
     for reading in sub.readings {
-        let row = blocks_row(sub.goal, reading, sub.ctx, opts);
+        let row = blocks_row(reading, sub.ctx, opts);
         let _ = writeln!(out, "{body}{}", row.trim_start());
     }
 }
@@ -933,10 +946,11 @@ fn shape_goal_header(
 /// worth considering — only about how to show it.
 fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpts) {
     let valued = goals.value();
-    let ranked = valued.ranked_goals(&Policy::default());
+    let ranked = valued.ranked(&Policy::default());
     let subs: Vec<ShapeGoal> = ranked
         .goals
         .iter()
+        .filter(|r| r.goal.yaku.is_some())
         .map(|r| ShapeGoal {
             goal: r.goal,
             tiles: r
@@ -945,10 +959,10 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
                 .as_ref()
                 .map(|root| root.tiles.clone())
                 .unwrap_or_default(),
-            readings: r.readings,
-            header: shape_goal_header(r.goal, r.ev, r.price.as_ref(), goals.ctx, opts),
+            readings: if r.plans.is_some() { &[] } else { &r.readings },
+            header: shape_goal_header(r.goal, r.ev(), Some(&r.price), goals.ctx, opts),
             ctx: goals.ctx,
-            ev: r.ev,
+            ev: r.ev(),
         })
         .collect();
     // The header quotes the figure the plan list's readings of
@@ -977,11 +991,46 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
     }
 }
 
+/// One row of the reading list: a reading, or a goal with a
+/// tree as the one row that stands for its readings.
+enum ListRow<'r, 'a> {
+    Reading(&'r Reading<'a>),
+    Reduced(&'r RankedGoal<'a>),
+    /// A goal asked for whose every reading is listed under
+    /// another goal.
+    Restated(&'r RankedGoal<'a>),
+}
+
+impl ListRow<'_, '_> {
+    fn price(&self) -> &Price {
+        match self {
+            Self::Reading(r) => r.price(),
+            Self::Reduced(g) | Self::Restated(g) => &g.price,
+        }
+    }
+}
+
 fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpts) {
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
+    let mut rows: Vec<ListRow> = Vec::new();
+    for g in &ranked.goals {
+        if g.goal.yaku.is_some() && g.plans.is_some() && !g.readings.is_empty() {
+            rows.push(ListRow::Reduced(g));
+        } else if g.readings.is_empty() {
+            rows.push(ListRow::Restated(g));
+        } else {
+            rows.extend(g.readings.iter().map(ListRow::Reading));
+        }
+    }
+    rows.sort_by(|a, b| {
+        let (a, b) = (a.price(), b.price());
+        a.floored
+            .cmp(&b.floored)
+            .then_with(|| b.ev.total_cmp(&a.ev))
+    });
     // A floored reading wears a star saying why it sorts last.
-    let floored = ranked.readings.iter().any(Reading::floored);
+    let floored = rows.iter().any(|r| r.price().floored);
     let _ = writeln!(
         out,
         "{}{}",
@@ -998,15 +1047,15 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
     // the hand as it stands has to be one of the two, or the
     // reader loses the line they are already on.
     let mut unfolded_plain = false;
-    for (rank, row) in ranked.readings.iter().enumerate() {
+    for (rank, row) in rows.iter().enumerate() {
         match row {
-            Reading::Plan {
+            ListRow::Reading(Reading::Plan {
                 goal,
                 entry,
                 nodes,
                 plan,
                 price,
-            } => {
+            }) => {
                 let opts = RenderOpts {
                     tree: entry.tree,
                     ..opts
@@ -1033,24 +1082,36 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                     },
                 );
             }
-            Reading::Blocks { goal, reading } => {
-                let _ = writeln!(out, "{}", blocks_row(goal, reading, goals.ctx, opts));
+            ListRow::Reading(reading) => {
+                let _ = writeln!(out, "{}", blocks_row(reading, goals.ctx, opts));
             }
-            Reading::Reduced { goal, entry, .. } => {
+            ListRow::Reduced(g) => {
+                let entry = g.plans.expect("a reduced row has a tree");
                 let opts = RenderOpts {
                     tree: entry.tree,
                     ..opts
                 };
-                let _ = writeln!(out, "{}", reduced_row(row, goals.ctx, opts));
+                let _ = writeln!(out, "{}", reduced_row(g, goals.ctx, opts));
                 // Only the leaders unfold, as with any other
                 // row: the cell names its tiles and its share,
                 // which is enough to compare goals by.
                 if rank == 0 {
-                    let root = goal.root.as_ref().expect("a reduced row has a tree");
+                    let root = g.goal.root.as_ref().expect("a reduced row has a tree");
                     for &share in &root.goals {
                         render_group(out, root, 1, opts, Some(share), Some(&entry.price), &[]);
                     }
                 }
+            }
+            ListRow::Restated(g) => {
+                let name = g.goal.yaku.map_or_else(|| "plain".to_owned(), Yaku::name);
+                let _ = writeln!(
+                    out,
+                    "{DETAIL_LINE_INDENT}{}",
+                    opts.color.neutral(format!(
+                        "{name}: every reading is another goal's, listed there{}",
+                        asked_for(g.goal)
+                    ))
+                );
             }
         }
     }

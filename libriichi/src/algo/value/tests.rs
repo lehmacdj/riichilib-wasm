@@ -1,6 +1,7 @@
 //! The reading list's rules, asserted on data. The CLI's tests
 //! assert the same rules on rendered text.
 
+use super::readings::family_order;
 use super::*;
 use crate::algo::plan_view::TreeOpts;
 use crate::algo::structure::{DEFAULT_PLAN_HORIZON, Draws, ViewStyle, analyze_hand_slack};
@@ -10,6 +11,11 @@ use crate::hand::hand;
 /// Every goal of a closed, dora-blind hand at the default
 /// horizon, as the CLI builds them.
 fn goals(hand_str: &str, yaku: &[&str]) -> Goals {
+    goals_with_dora(hand_str, yaku, "")
+}
+
+/// As [`goals`], with dora indicators.
+fn goals_with_dora(hand_str: &str, yaku: &[&str], dora: &str) -> Goals {
     let tehai = hand(hand_str).unwrap();
     let tree = TreeOpts {
         draws: Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON),
@@ -23,7 +29,11 @@ fn goals(hand_str: &str, yaku: &[&str]) -> Goals {
             seat: None,
             round: None,
         },
-        dora_indicators: Vec::new(),
+        dora_indicators: if dora.is_empty() {
+            Vec::new()
+        } else {
+            tiles(dora)
+        },
         yaku: yaku.iter().map(|&y| y.to_owned()).collect(),
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
@@ -34,6 +44,18 @@ fn goals(hand_str: &str, yaku: &[&str]) -> Goals {
 
 fn tiles(s: &str) -> Vec<u8> {
     crate::algo::structure::tiles_of(&hand(s).unwrap())
+}
+
+/// Every reading of the list, best first, whatever goal it is
+/// under.
+fn list<'r, 'a>(ranked: &'r Ranked<'a>) -> Vec<&'r Reading<'a>> {
+    let mut all: Vec<&Reading<'a>> = ranked.readings().collect();
+    all.sort_by(|a, b| {
+        a.floored()
+            .cmp(&b.floored())
+            .then_with(|| b.ev().total_cmp(&a.ev()))
+    });
+    all
 }
 
 /// Whether any outcome of the reading lands `yaku`.
@@ -54,8 +76,8 @@ fn a_reachable_yaku_is_not_a_certain_one_and_a_narrower_wait_is_not_a_reading() 
     let goals = goals("123m23m789p111s99s", &[]);
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    assert_eq!(ranked.readings.len(), 1);
-    let best = &ranked.readings[0];
+    assert_eq!(list(&ranked).len(), 1);
+    let best = list(&ranked)[0];
     assert_eq!(best.acceptance(), (tiles("14m"), 7));
     let price = best.price();
     assert_eq!(price.split, Split::Tiles);
@@ -75,7 +97,7 @@ fn a_reachable_yaku_is_not_a_certain_one_and_a_narrower_wait_is_not_a_reading() 
         furiten: false,
         ..Policy::default()
     });
-    assert!(lax.readings.len() > 1);
+    assert!(list(&lax).len() > 1);
 }
 
 #[test]
@@ -86,8 +108,7 @@ fn one_reading_is_not_listed_twice_at_two_prices() {
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
     let same = ranked
-        .readings
-        .iter()
+        .readings()
         .filter(|r| r.acceptance().0 == tiles("12s") && lands(r, Yaku::Junchan))
         .count();
     assert_eq!(same, 1);
@@ -99,8 +120,8 @@ fn the_readings_of_the_hand_sum_to_its_ev() {
     goals.goals.retain(|g| g.yaku.is_none());
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    let total: f64 = ranked.readings.iter().map(Reading::ev).sum();
-    assert!(ranked.readings.len() > 1);
+    let total: f64 = ranked.readings().map(Reading::ev).sum();
+    assert!(list(&ranked).len() > 1);
     assert!((total - ranked.hand_ev).abs() < 1e-9);
 }
 
@@ -113,8 +134,7 @@ fn a_goal_that_holds_blocks_back_still_says_what_it_wants() {
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
     let ittsu = ranked
-        .readings
-        .iter()
+        .readings()
         .find(|r| r.goal().yaku == Some(Yaku::Ittsu(0)))
         .unwrap();
     assert_eq!(ittsu.acceptance(), (tiles("9m"), 4));
@@ -137,11 +157,10 @@ fn pinfu_will_not_pair_a_dragon() {
     let goals = goals("123m456m789m123p77z", &["pinfu"]);
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    let done = ranked.readings.iter().find(|r| r.distance() == 0).unwrap();
+    let done = *list(&ranked).iter().find(|r| r.distance() == 0).unwrap();
     assert!(!lands(done, Yaku::Pinfu));
     let pinfu: Vec<&Reading<'_>> = ranked
-        .readings
-        .iter()
+        .readings()
         .filter(|r| lands(r, Yaku::Pinfu))
         .collect();
     assert!(!pinfu.is_empty());
@@ -153,7 +172,7 @@ fn a_hand_that_doubles_a_run_is_credited_with_the_iipeiko() {
     let goals = goals("223344m456p789p99s", &[]);
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    let best = ranked.readings[0].price().best();
+    let best = list(&ranked)[0].price().best();
     assert!(best.yaku.contains(&Yaku::Iipeiko(1)));
     assert!(best.yaku.contains(&Yaku::Pinfu));
     assert_eq!(best.han, 3);
@@ -167,18 +186,30 @@ fn a_goal_is_one_reading_over_a_group_of_its_own() {
     let goals = goals("12345678m99m11p5s", &[]);
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    let chinitsu: Vec<&Reading<'_>> = ranked
-        .readings
+    let chinitsu: Vec<&RankedGoal<'_>> = ranked
+        .goals
         .iter()
-        .filter(|r| r.goal().yaku == Some(Yaku::Chinitsu(0)))
+        .filter(|g| g.goal.yaku == Some(Yaku::Chinitsu(0)))
         .collect();
     assert_eq!(chinitsu.len(), 1);
-    let Reading::Reduced { goal, entry, price } = chinitsu[0] else {
+    let RankedGoal {
+        goal,
+        plans: Some(entry),
+        readings,
+        price,
+        ..
+    } = chinitsu[0]
+    else {
         panic!("{:?}", chinitsu[0]);
     };
     assert_eq!(goal.cut, tiles("11p5s"));
-    assert!(entry.exact.len() > 1);
+    // Its several plans hold the same tiles, and the narrower
+    // fold into the wider.
+    assert!(entry.exact.len() > readings.len());
+    assert!(!readings.is_empty());
     assert!((price.ev - entry.ev()).abs() < 1e-9);
+    let total: f64 = readings.iter().map(Reading::ev).sum();
+    assert!((price.ev - total).abs() < 1e-9);
     assert!(price.ev > 700.);
 }
 
@@ -192,10 +223,9 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
     // reading, whose wait is all of theirs.
     let seven = tiles("7s");
     let pinfu = ranked
-        .readings
-        .iter()
+        .readings()
         .find_map(|r| match r {
-            Reading::Blocks { goal, reading }
+            Reading::Blocks { goal, reading, .. }
                 if goal.yaku == Some(Yaku::Pinfu)
                     && reading.merged[0]
                         .blocks
@@ -218,14 +248,13 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
     // at the hand's own distance, not the best.
     let plain = valued.plain().unwrap();
     let tanyao = ranked
-        .readings
+        .goals
         .iter()
-        .find(|r| r.goal().yaku == Some(Yaku::Tanyao))
+        .find(|g| g.goal.yaku == Some(Yaku::Tanyao))
         .unwrap();
-    assert_eq!(tanyao.distance(), u16::from(plain.goal.distance) + 1);
+    assert_eq!(tanyao.goal.distance, plain.goal.distance + 1);
     let at_distance: Vec<f64> = ranked
-        .readings
-        .iter()
+        .readings()
         .filter(|r| r.goal().yaku.is_none() && r.distance() == u16::from(plain.goal.distance))
         .map(Reading::ev)
         .collect();
@@ -233,18 +262,6 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
     let best = at_distance.iter().copied().fold(0., f64::max);
     assert!(tanyao.ev() >= weakest);
     assert!(weakest < best);
-
-    // The goal view offers the same goals the list does.
-    let shown = valued.ranked_goals(&Policy::default());
-    for g in &shown.goals {
-        assert!(
-            ranked
-                .readings
-                .iter()
-                .any(|r| std::ptr::eq(r.goal(), g.goal))
-        );
-    }
-    assert!((shown.hand_ev - ranked.hand_ev).abs() < 1e-9);
 
     // A cap keeps the best of each goal, and says it cut.
     let capped = valued.ranked(&Policy {
@@ -254,8 +271,7 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
     assert!(capped.truncated);
     assert!(!ranked.truncated);
     let plain_kept = capped
-        .readings
-        .iter()
+        .readings()
         .filter(|r| r.goal().yaku.is_none())
         .count();
     assert_eq!(plain_kept, 1);
@@ -266,7 +282,7 @@ fn best_outcome(hand_str: &str) -> Outcome {
     let goals = goals(hand_str, &[]);
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    ranked.readings[0].price().best().clone()
+    list(&ranked)[0].price().best().clone()
 }
 
 #[test]
@@ -303,8 +319,7 @@ fn pinfu_needs_a_two_sided_wait_one_tile_from_home() {
         let valued = goals.value();
         let ranked = valued.ranked(&Policy::default());
         let tenpai: Vec<&Reading<'_>> = ranked
-            .readings
-            .iter()
+            .readings()
             .filter(|r| r.goal().yaku.is_none() && r.distance() == 1)
             .collect();
         assert!(!tenpai.is_empty());
@@ -330,8 +345,132 @@ fn a_triplet_still_forming_is_not_counted_concealed() {
     let ranked = valued.ranked(&Policy::default());
     assert!(
         ranked
-            .readings
-            .iter()
+            .readings()
             .all(|r| !lands(r, Yaku::Sanankou) && !lands(r, Yaku::Suuankou))
     );
+}
+
+#[test]
+fn a_narrower_wait_folds_into_the_wider_one_within_its_goal() {
+    // With a 4p indicator the pinfu reading waiting on 3m pays
+    // tanyao when the 3m becomes 234m or 345m. The narrow line
+    // taking only those tiles is furiten, so its share passes to
+    // the wide line, whose outcomes now name tanyao, and nothing
+    // of the goal's odds is lost on the way.
+    let goals = goals_with_dora("2345678p11z227s3m", &[], "4p");
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let pinfu = ranked
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
+        .unwrap();
+    let three = tiles("1245m5689s");
+    let wide: Vec<&Reading<'_>> = pinfu
+        .readings
+        .iter()
+        .filter(|r| r.acceptance().0 == three)
+        .collect();
+    assert!(!wide.is_empty());
+    assert!(wide.iter().all(|r| lands(r, Yaku::Tanyao)));
+    assert!(wide.iter().all(|r| r.price().outcomes.len() > 1));
+    let narrow = tiles("245m568s");
+    assert!(pinfu.readings.iter().all(|r| r.acceptance().0 != narrow));
+    let all: f64 = valued
+        .ranked(&Policy {
+            furiten: false,
+            ..Policy::default()
+        })
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
+        .unwrap()
+        .ev();
+    assert!((pinfu.ev() - all).abs() < 1e-9);
+    // The hand as it stands keeps all of its own worth.
+    let entry = valued.plain().unwrap();
+    assert!((ranked.hand_ev - entry.ev()).abs() < 1e-9);
+}
+
+#[test]
+fn a_family_is_represented_by_its_best_member_after_selection() {
+    // Six iipeiko tie at the family's distance. Choosing before
+    // pricing picked iipeiko(234p), which the furiten rule then
+    // dropped, and the family vanished; the best survivor is
+    // iipeiko(123s).
+    let goals = goals("2345678p11z227s3m", &[]);
+    let tied = goals
+        .goals
+        .iter()
+        .filter(|g| matches!(g.yaku, Some(Yaku::Iipeiko(_))))
+        .count();
+    assert!(tied > 1);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let iipeiko: Vec<Yaku> = ranked
+        .goals
+        .iter()
+        .filter_map(|g| g.goal.yaku)
+        .filter(|y| matches!(y, Yaku::Iipeiko(_)))
+        .collect();
+    assert_eq!(iipeiko, [Yaku::Iipeiko(18)]);
+}
+
+#[test]
+fn a_family_tie_goes_to_the_wider_then_the_first_member() {
+    use std::cmp::Ordering;
+    let (a, b) = (Some(Yaku::Iipeiko(18)), Some(Yaku::Iipeiko(19)));
+    assert_eq!(family_order((20., 8, a), (19., 30, b)), Ordering::Less);
+    assert_eq!(family_order((20., 8, a), (20., 30, b)), Ordering::Greater);
+    assert_eq!(
+        family_order((20., 8, a), (20. + 1e-12, 8, b)),
+        Ordering::Less
+    );
+    assert_eq!(family_order((20., 8, b), (20., 8, a)), Ordering::Greater);
+}
+
+#[test]
+fn one_line_is_listed_once_even_when_asked_for() {
+    // Both chanta readings hold the same tiles and wait for the
+    // same draws as readings of the hand as it stands, which
+    // already land chanta: they are listed there, at one price,
+    // and the chanta goal says so.
+    let goals = goals("1235789m1p49s555z", &["chanta"]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chanta = ranked
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Chanta))
+        .unwrap();
+    assert!(chanta.readings.is_empty());
+    assert!(chanta.restated);
+    let plain = ranked.plain().unwrap();
+    assert_eq!(
+        plain
+            .readings
+            .iter()
+            .filter(|r| lands(r, Yaku::Chanta))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn both_views_of_the_list_offer_the_goals_one_selection_admits() {
+    // Plan mode once tested a tree goal on its best reading and
+    // shape mode on any of them, so iipeiko(123m) was offered by
+    // one and not the other. There is one selection now, and the
+    // goal stands on the readings that survive it.
+    let goals = goals("1235789m1p49s555z", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let iipeiko = ranked
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Iipeiko(0)))
+        .unwrap();
+    assert!(!iipeiko.readings.is_empty());
+    let total: f64 = iipeiko.readings.iter().map(Reading::ev).sum();
+    assert!((iipeiko.ev() - total).abs() < 1e-9);
 }

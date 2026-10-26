@@ -9,17 +9,20 @@
 
 use super::arrangements::{BlockReading, priced_arrangements};
 use super::goals::{Goal, Goals};
-use super::plans::{PriceCtx, ScoredPlan, plan_distance, scored_plans};
+use super::plans::{PriceCtx, ScoredPlan, scored_plans};
 use super::price::{Price, Valuers, combined_price};
 use crate::algo::plan_view::{TreeOpts, flatten_plan_cells};
 use crate::algo::structure::{Node, Plan, View};
 use crate::algo::yaku::Yaku;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-/// One reading of the whole hand, with its price. A goal that
-/// has nothing worth showing is left out of the list rather than
-/// summarised in it.
+/// One reading of the whole hand, with its price.
+///
+/// The price is the reading's own share of its goal, plus the
+/// shares of any readings of the same goal the furiten rule
+/// folded into it; see [`Valued::ranked`].
 #[derive(Debug, Clone)]
 pub enum Reading<'a> {
     /// One exact plan of a goal's tree.
@@ -30,22 +33,13 @@ pub enum Reading<'a> {
         entry: &'a GoalPlans<'a>,
         nodes: &'a [Node],
         plan: &'a Plan,
-        price: &'a Price,
+        price: Price,
     },
     /// One reading of a block-constrained yaku: cells like any
     /// other reading's, and nothing below it.
     Blocks {
         goal: &'a Goal,
         reading: &'a BlockReading<'a>,
-    },
-    /// A goal that throws tiles away, as one reading: what it
-    /// cuts, the blocks it holds back, and everything left as a
-    /// single group committed to the share the goal wants of it.
-    /// Its own readings are that group's plans, one level down,
-    /// and `price` is theirs together.
-    Reduced {
-        goal: &'a Goal,
-        entry: &'a GoalPlans<'a>,
         price: Price,
     },
 }
@@ -53,17 +47,13 @@ pub enum Reading<'a> {
 impl Reading<'_> {
     pub const fn goal(&self) -> &Goal {
         match self {
-            Self::Plan { goal, .. } | Self::Blocks { goal, .. } | Self::Reduced { goal, .. } => {
-                goal
-            }
+            Self::Plan { goal, .. } | Self::Blocks { goal, .. } => goal,
         }
     }
 
     pub const fn price(&self) -> &Price {
         match self {
-            Self::Plan { price, .. } => price,
-            Self::Blocks { reading, .. } => &reading.price,
-            Self::Reduced { price, .. } => price,
+            Self::Plan { price, .. } | Self::Blocks { price, .. } => price,
         }
     }
 
@@ -82,7 +72,6 @@ impl Reading<'_> {
         match self {
             Self::Plan { entry, plan, .. } => entry.price.distance(plan),
             Self::Blocks { reading, .. } => reading.merged[0].cost.into(),
-            Self::Reduced { goal, .. } => goal.distance.into(),
         }
     }
 
@@ -95,13 +84,13 @@ impl Reading<'_> {
             Self::Plan { entry, plan, .. } => entry
                 .price
                 .acceptance(&plan.acceptance, plan.acceptance_count),
-            Self::Blocks { goal, reading } => reading.acceptance(&goal.live),
-            Self::Reduced { goal, entry, .. } => {
-                let root = goal.root.as_ref().expect("a reduced reading has a tree");
-                entry
-                    .price
-                    .acceptance(&root.stats.acceptance, root.stats.acceptance_count)
-            }
+            Self::Blocks { goal, reading, .. } => reading.acceptance(&goal.live),
+        }
+    }
+
+    const fn price_mut(&mut self) -> &mut Price {
+        match self {
+            Self::Plan { price, .. } | Self::Blocks { price, .. } => price,
         }
     }
 }
@@ -138,7 +127,8 @@ impl GoalPlans<'_> {
 
 /// Which goals and readings the list offers. Goals named in
 /// [`Situation::yaku`](super::Situation::yaku) bypass every
-/// rule.
+/// rule but one: a reading is one reading, listed once, however
+/// many goals reach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     /// Admit a yaku goal only when it is worth at least the
@@ -154,8 +144,8 @@ pub struct Policy {
     /// Drop a reading that holds the same tiles as another while
     /// accepting only some of what it accepts — you cannot narrow
     /// your own wait, because passing your winning tile is
-    /// furiten — and a goal's reading that merely restates a
-    /// reading of the hand as it stands.
+    /// furiten. Within one goal its share passes to the wider
+    /// reading; see [`Valued::ranked`].
     pub furiten: bool,
     /// At most this many readings of any one goal, the best
     /// kept. `None` keeps every one; the readings of the hand as
@@ -175,43 +165,54 @@ impl Default for Policy {
     }
 }
 
-/// The reading list, best first.
+/// The reading list: every goal the policy admits, with the
+/// readings it keeps.
 #[derive(Debug, Clone)]
 pub struct Ranked<'a> {
-    /// Ordered by expected value, with every reading whose odds
-    /// are a floor after every reading that was measured.
-    pub readings: Vec<Reading<'a>>,
+    /// Best expected value first, every goal whose odds are a
+    /// floor after every goal that was measured. The hand as it
+    /// stands is one of them.
+    pub goals: Vec<RankedGoal<'a>>,
     /// What the readings of the hand as it stands are worth
-    /// together, before any cap: the plain goal's readings that
-    /// survive the furiten rule sum to it.
+    /// together: its goal's [`RankedGoal::ev`].
     pub hand_ev: f64,
     /// Whether [`Policy::per_goal_cap`] dropped any reading.
     pub truncated: bool,
 }
 
-/// One yaku goal the list would offer, as a whole rather than as
-/// readings.
+impl<'a> Ranked<'a> {
+    /// Every reading of every goal, goal by goal.
+    pub fn readings(&self) -> impl Iterator<Item = &Reading<'a>> {
+        self.goals.iter().flat_map(|g| g.readings.iter())
+    }
+
+    /// The hand as it stands.
+    pub fn plain(&self) -> Option<&RankedGoal<'a>> {
+        self.goals.iter().find(|g| g.goal.yaku.is_none())
+    }
+}
+
+/// One goal the list offers, with the readings it keeps.
 #[derive(Debug, Clone)]
 pub struct RankedGoal<'a> {
     pub goal: &'a Goal,
     /// Its scored tree, for a goal that has one.
     pub plans: Option<&'a GoalPlans<'a>>,
-    /// Its readings, for a block-constrained yaku with no tree.
-    pub readings: &'a [BlockReading<'a>],
-    /// What aiming at it is worth: its readings together.
-    pub ev: f64,
-    /// Its readings' prices combined, if it has any readings.
-    pub price: Option<Price>,
+    /// Its readings, best first, each carrying the shares of the
+    /// readings of this goal the furiten rule folded into it.
+    pub readings: Vec<Reading<'a>>,
+    /// Its readings' prices combined: what aiming at it is worth.
+    pub price: Price,
+    /// Whether some of its readings were the same line as another
+    /// goal's, and are listed there instead.
+    pub restated: bool,
 }
 
-/// The goals the list would offer, best first.
-#[derive(Debug, Clone)]
-pub struct RankedGoals<'a> {
-    /// Ordered by expected value, with every goal whose odds are
-    /// a floor after every goal that was measured.
-    pub goals: Vec<RankedGoal<'a>>,
-    /// As [`Ranked::hand_ev`].
-    pub hand_ev: f64,
+impl RankedGoal<'_> {
+    /// What aiming at this goal is worth: its readings together.
+    pub const fn ev(&self) -> f64 {
+        self.price.ev
+    }
 }
 
 /// Every goal of a hand, scored and priced; see [`Goals::value`].
@@ -248,6 +249,29 @@ impl Goals {
     }
 }
 
+/// A goal the list might offer, with every reading it has.
+struct Candidate<'a> {
+    goal: &'a Goal,
+    plans: Option<&'a GoalPlans<'a>>,
+    readings: Vec<Reading<'a>>,
+    /// What each reading keeps and waits for; see [`row_shape`].
+    shapes: Vec<([u8; 34], Vec<u8>)>,
+}
+
+impl Candidate<'_> {
+    /// Which of two goals keeps a reading they both are: the
+    /// hand as it stands first, then a goal with a tree, then a
+    /// block-constrained one. Only the hand's own readings sum
+    /// to the header, and a tree's reading unfolds.
+    const fn precedence(&self) -> u8 {
+        match (self.goal.yaku, self.plans) {
+            (None, _) => 0,
+            (Some(_), Some(_)) => 1,
+            (Some(_), None) => 2,
+        }
+    }
+}
+
 impl<'a> Valued<'a> {
     pub const fn goals(&self) -> &'a Goals {
         self.goals
@@ -263,116 +287,149 @@ impl<'a> Valued<'a> {
         self.plans.iter().find(|g| g.goal.yaku.is_none())
     }
 
-    /// Every reading `policy` admits, best first.
+    /// Every goal `policy` admits, with the readings it keeps,
+    /// best first. This is the one selection: every view of the
+    /// list — readings, or goals hung on the shape tree — shows
+    /// what it returns.
+    ///
+    /// A reading that holds the same tiles as another and accepts
+    /// only some of what it accepts is not a line you can play
+    /// (see [`Policy::furiten`]), but what it says is still true:
+    /// the wider line sometimes pays what the narrow one does.
+    /// So within one goal the narrow reading's share of the
+    /// goal's odds passes to the wide one, whose outcomes then
+    /// name it, and the goal's readings still sum to the goal.
+    /// Two goals' odds come from separate whole-hand recursions,
+    /// so between goals nothing passes: the narrow reading is
+    /// simply dropped, and the hand as it stands never gives a
+    /// reading up to another goal.
+    ///
+    /// The same tiles with the same acceptance is one reading,
+    /// listed once: under one goal it is merged, and between goals
+    /// it stays with the goal that comes first (the hand as it
+    /// stands, then a goal with a tree), even when the other was
+    /// asked for — one line quoted at two prices is a
+    /// contradiction, not a comparison.
+    ///
+    /// Goals are then admitted against the bar (see
+    /// [`Policy::bar`]) on what their surviving readings are worth
+    /// together, and a family of yaku (the seven sanshoku, the
+    /// iipeiko) is represented by its best admitted member: the
+    /// highest ev, then the widest acceptance, then the first in
+    /// [`Yaku`] order. Admission and selection repeat until they
+    /// agree, since a goal left out can no longer take a reading
+    /// from another.
     pub fn ranked(&self, policy: &Policy) -> Ranked<'_> {
-        let mut readings = self.reading_rows(policy);
-        let hand_ev = hand_ev(&readings);
-        // A reading past the distance the odds are scored to has
-        // an ev of zero that is a floor rather than a
-        // measurement, so it cannot be ranked against a reading
-        // that was measured: it sorts below every one of them.
-        readings.sort_by(|a, b| {
-            a.floored()
-                .cmp(&b.floored())
-                .then_with(|| b.ev().total_cmp(&a.ev()))
-        });
-        let mut truncated = false;
-        if let Some(cap) = policy.per_goal_cap {
-            let mut shown: Vec<(*const Goal, usize)> = Vec::new();
-            readings.retain(|r| {
-                let goal: *const Goal = r.goal();
-                let count = match shown.iter().position(|&(g, _)| g == goal) {
-                    Some(at) => &mut shown[at].1,
-                    None => {
-                        shown.push((goal, 0));
-                        &mut shown.last_mut().expect("just pushed").1
-                    }
-                };
-                *count += 1;
-                truncated |= *count > cap;
-                *count <= cap
-            });
-        }
-        Ranked {
-            readings,
-            hand_ev,
-            truncated,
-        }
-    }
-
-    /// Every yaku goal `policy` admits, each as a whole, best
-    /// first: the same goals [`Valued::ranked`] offers readings
-    /// of, for a view that shows goals rather than readings.
-    pub fn ranked_goals(&self, policy: &Policy) -> RankedGoals<'_> {
-        let t = self.goals.tree;
-        let plain = self.plain();
-        let bar = self.bar(policy);
         let skip = self.skips(policy);
-
-        let mut ranked: Vec<RankedGoal<'_>> = Vec::new();
+        // The bar depends only on the hand as it stands, which
+        // gives nothing up to another goal, and selection only
+        // ever lowers a yaku goal's worth. So a goal already
+        // under the bar before selection never clears it, and is
+        // not worth comparing with anything.
+        let bar = match self.plain() {
+            Some(entry) if policy.bar => {
+                let mut readings = Vec::new();
+                expand(entry, &mut readings);
+                let plain = Candidate {
+                    goal: entry.goal,
+                    plans: Some(entry),
+                    shapes: readings.iter().map(row_shape).collect(),
+                    readings,
+                };
+                let kept = select(std::slice::from_ref(&plain), &[true], policy.furiten);
+                reading_bar(kept[0].readings.iter().map(|r| (entry.goal, r)))
+            }
+            _ => f64::NEG_INFINITY,
+        };
+        let hopeless = |goal: &Goal, ev: f64| goal.yaku.is_some() && !goal.forced && ev < bar;
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
         for entry in &self.plans {
-            let goal = entry.goal;
-            if goal.yaku.is_none() || skip(goal) {
+            if skip(entry.goal) || hopeless(entry.goal, entry.ev()) {
                 continue;
             }
-            // The goal view has no readings to compare, so it asks
-            // the furiten question of the goal as a whole.
-            if !goal.forced
-                && (goal_ev(entry) < bar || (policy.furiten && !declinable(entry, plain, t)))
-            {
-                continue;
-            }
-            let prices: Vec<&Price> = entry
-                .exact
-                .iter()
-                .filter_map(|e| e.price.as_ref())
-                .collect();
-            ranked.push(RankedGoal {
-                goal,
+            let mut readings = Vec::new();
+            expand(entry, &mut readings);
+            candidates.push(Candidate {
+                goal: entry.goal,
                 plans: Some(entry),
-                readings: &[],
-                ev: goal_ev(entry),
-                price: (!prices.is_empty()).then(|| combined_price(prices.into_iter())),
+                shapes: readings.iter().map(row_shape).collect(),
+                readings,
             });
         }
         for (goal, priced) in &self.arrangements {
-            if skip(goal) {
+            if skip(goal) || hopeless(goal, priced.iter().map(|r| r.price.ev).sum()) {
                 continue;
             }
-            let ev: f64 = priced.iter().map(|r| r.price.ev).sum();
-            if !goal.forced && ev < bar {
-                continue;
-            }
-            ranked.push(RankedGoal {
+            let readings: Vec<Reading<'_>> = priced
+                .iter()
+                .map(|reading| Reading::Blocks {
+                    goal,
+                    reading,
+                    price: reading.price.clone(),
+                })
+                .collect();
+            candidates.push(Candidate {
                 goal,
                 plans: None,
-                readings: priced,
-                ev,
-                price: (!priced.is_empty())
-                    .then(|| combined_price(priced.iter().map(|r| &r.price))),
+                shapes: readings.iter().map(row_shape).collect(),
+                readings,
             });
         }
-        // Best first, and a goal whose odds are a floor rather
-        // than a measurement below every goal that was scored.
-        let horizon = t.draws.horizon;
-        ranked.sort_by(|a, b| {
-            let floored = |r: &RankedGoal<'_>| r.goal.floored(horizon);
-            floored(a)
-                .cmp(&floored(b))
-                .then_with(|| b.ev.total_cmp(&a.ev))
-        });
-        RankedGoals {
-            goals: ranked,
-            hand_ev: hand_ev(&self.reading_rows(policy)),
-        }
-    }
 
-    /// The ev a yaku goal must reach to be admitted.
-    fn bar(&self, policy: &Policy) -> f64 {
-        if policy.bar {
-            reading_bar(self.plain())
-        } else {
-            f64::NEG_INFINITY
+        let mut admitted = vec![true; candidates.len()];
+        let kept = loop {
+            let kept = select(&candidates, &admitted, policy.furiten);
+            let next = admit(&candidates, &kept, &admitted, policy);
+            if next == admitted {
+                break kept;
+            }
+            admitted = next;
+        };
+
+        let mut truncated = false;
+        let mut goals: Vec<RankedGoal<'_>> = Vec::new();
+        for ((candidate, selected), &admit) in candidates.iter().zip(kept).zip(&admitted) {
+            if !admit {
+                continue;
+            }
+            let Selected {
+                mut readings,
+                restated,
+            } = selected;
+            sort_best_first(&mut readings);
+            let price = combined_price(readings.iter().map(Reading::price));
+            if let Some(cap) = policy.per_goal_cap
+                && readings.len() > cap
+            {
+                truncated = true;
+                readings.truncate(cap);
+            }
+            goals.push(RankedGoal {
+                goal: candidate.goal,
+                plans: candidate.plans,
+                readings,
+                price,
+                restated,
+            });
+        }
+        // A goal past the distance the odds are scored to has an
+        // ev of zero that is a floor rather than a measurement,
+        // so it cannot be ranked against one that was measured:
+        // it sorts below every one of them.
+        goals.sort_by(|a, b| {
+            a.price
+                .floored
+                .cmp(&b.price.floored)
+                .then_with(|| b.ev().total_cmp(&a.ev()))
+        });
+        let hand_ev = goals
+            .iter()
+            .find(|g| g.goal.yaku.is_none())
+            .map_or(0., RankedGoal::ev);
+        Ranked {
+            goals,
+            hand_ev,
+            truncated,
         }
     }
 
@@ -389,55 +446,215 @@ impl<'a> Valued<'a> {
                     .is_some_and(|y| suppressed(&self.goals.goals, &landed, y, goal.distance))
         }
     }
+}
 
-    /// The readings of the list, before ordering: the readings of
-    /// the hand as it stands, then every goal `policy` admits,
-    /// with the undeclinable ones dropped.
-    fn reading_rows(&self, policy: &Policy) -> Vec<Reading<'_>> {
-        let plain = self.plain();
-        let bar = self.bar(policy);
-        let skip = self.skips(policy);
+/// Readings best first, every one whose odds are a floor after
+/// every one that was measured.
+fn sort_best_first(readings: &mut [Reading<'_>]) {
+    readings.sort_by(|a, b| {
+        a.floored()
+            .cmp(&b.floored())
+            .then_with(|| b.ev().total_cmp(&a.ev()))
+    });
+}
 
-        let mut rows: Vec<Reading<'_>> = Vec::new();
-        if let Some(entry) = plain {
-            expand(entry, &mut rows);
-        }
-        for entry in &self.plans {
-            let goal = entry.goal;
-            if goal.yaku.is_none() || skip(goal) {
-                continue;
-            }
-            // A goal is shown as its readings or not at all: a
-            // summary line is not a reading, and one standing
-            // among readings invites every comparison it cannot
-            // honour.
-            if goal.forced || goal_ev(entry) >= bar {
-                rows.push(Reading::Reduced {
-                    goal,
-                    entry,
-                    price: combined_price(entry.exact.iter().filter_map(|e| e.price.as_ref())),
+/// What one candidate keeps under the furiten rule.
+struct Selected<'a> {
+    readings: Vec<Reading<'a>>,
+    /// Whether a reading of it was the same line as another
+    /// goal's, and left to that goal.
+    restated: bool,
+}
+
+/// The readings each admitted candidate keeps under the furiten
+/// rule; see [`Valued::ranked`]. A candidate not admitted keeps
+/// nothing and takes nothing from anyone.
+fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) -> Vec<Selected<'a>> {
+    // Within each goal: widest first, so a reading only ever
+    // folds into one that is itself kept, and chains end at the
+    // widest reading in one step.
+    let mut kept: Vec<Vec<usize>> = Vec::with_capacity(candidates.len());
+    let mut folded: Vec<Vec<Vec<usize>>> = Vec::with_capacity(candidates.len());
+    for (c, &admit) in candidates.iter().zip(admitted) {
+        let mut mine: Vec<usize> = Vec::new();
+        let mut into: Vec<Vec<usize>> = Vec::new();
+        if admit {
+            let mut order: Vec<usize> = (0..c.readings.len()).collect();
+            order.sort_by(|&a, &b| {
+                c.shapes[b]
+                    .1
+                    .len()
+                    .cmp(&c.shapes[a].1.len())
+                    .then_with(|| c.readings[b].ev().total_cmp(&c.readings[a].ev()))
+                    .then(a.cmp(&b))
+            });
+            // Only readings keeping the same tiles are compared,
+            // so they are bucketed by them: the hand as it stands
+            // can have thousands of readings.
+            let mut by_tiles: HashMap<&[u8; 34], Vec<usize>> = HashMap::new();
+            for i in order {
+                let (tiles, acc) = &c.shapes[i];
+                let bucket = by_tiles.entry(tiles).or_default();
+                let wider = bucket.iter().copied().find(|&slot| {
+                    let other_acc = &c.shapes[mine[slot]].1;
+                    acc.iter().all(|t| other_acc.contains(t))
+                        && ((furiten && !c.goal.forced) || acc.len() == other_acc.len())
                 });
-            }
-        }
-        // A yaku with no tree has arrangements instead, and the
-        // same rule decides whether they are shown: on what
-        // aiming at it is worth, its readings together.
-        for (goal, priced) in &self.arrangements {
-            if skip(goal) {
-                continue;
-            }
-            let total: f64 = priced.iter().map(|r| r.price.ev).sum();
-            if goal.forced || total >= bar {
-                for reading in priced {
-                    rows.push(Reading::Blocks { goal, reading });
+                match wider {
+                    Some(slot) => into[slot].push(i),
+                    None => {
+                        bucket.push(mine.len());
+                        mine.push(i);
+                        into.push(Vec::new());
+                    }
                 }
             }
         }
-        if policy.furiten {
-            drop_undeclinable(&mut rows, self.goals.tree);
-        }
-        rows
+        kept.push(mine);
+        folded.push(into);
     }
+
+    // Between goals: drop without passing anything on.
+    let mut by_tiles: HashMap<&[u8; 34], Vec<(usize, usize)>> = HashMap::new();
+    for (cj, mine) in kept.iter().enumerate() {
+        for &j in mine {
+            by_tiles
+                .entry(&candidates[cj].shapes[j].0)
+                .or_default()
+                .push((cj, j));
+        }
+    }
+    let mut res = Vec::with_capacity(candidates.len());
+    for (ci, c) in candidates.iter().enumerate() {
+        let mut out = Vec::new();
+        let mut restated = false;
+        for (slot, &i) in kept[ci].iter().enumerate() {
+            let (tiles, acc) = &c.shapes[i];
+            // Narrower than another goal's reading, or the same
+            // line as the reading of a goal that comes first.
+            let mut narrower = false;
+            let mut same = false;
+            if c.goal.yaku.is_some() {
+                for &(cj, j) in by_tiles.get(tiles).into_iter().flatten() {
+                    let other = &candidates[cj];
+                    let other_acc = &other.shapes[j].1;
+                    if cj == ci || !acc.iter().all(|t| other_acc.contains(t)) {
+                        continue;
+                    }
+                    if acc.len() < other_acc.len() {
+                        narrower |= furiten && !c.goal.forced;
+                    } else {
+                        same |= (other.precedence(), cj) < (c.precedence(), ci);
+                    }
+                }
+            }
+            restated |= same;
+            if narrower || same {
+                continue;
+            }
+            let mut reading = c.readings[i].clone();
+            let merged = &folded[ci][slot];
+            if !merged.is_empty() {
+                let price = combined_price(
+                    std::iter::once(c.readings[i].price())
+                        .chain(merged.iter().map(|&m| c.readings[m].price())),
+                );
+                *reading.price_mut() = price;
+            }
+            out.push(reading);
+        }
+        res.push(Selected {
+            readings: out,
+            restated,
+        });
+    }
+    res
+}
+
+/// Which candidates `policy` admits given what each keeps.
+fn admit(
+    candidates: &[Candidate<'_>],
+    kept: &[Selected<'_>],
+    admitted: &[bool],
+    policy: &Policy,
+) -> Vec<bool> {
+    let ev = |ci: usize| kept[ci].readings.iter().map(Reading::ev).sum::<f64>();
+    let bar = if policy.bar {
+        reading_bar(
+            candidates
+                .iter()
+                .zip(kept)
+                .filter(|(c, _)| c.goal.yaku.is_none())
+                .flat_map(|(c, k)| k.readings.iter().map(move |r| (c.goal, r))),
+        )
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mut next: Vec<bool> = candidates
+        .iter()
+        .enumerate()
+        .map(|(ci, c)| {
+            admitted[ci]
+                && (c.goal.yaku.is_none()
+                    || c.goal.forced
+                    || (!kept[ci].readings.is_empty() && ev(ci) >= bar))
+        })
+        .collect();
+    // One member per family: the best, then the widest, then
+    // the first. Members asked for by name are each shown.
+    let acceptance = |ci: usize| -> u16 {
+        let mut tiles: Vec<u8> = kept[ci]
+            .readings
+            .iter()
+            .flat_map(|r| r.acceptance().0)
+            .collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        tiles
+            .iter()
+            .map(|&t| u16::from(candidates[ci].goal.live[t as usize]))
+            .sum()
+    };
+    for ci in 0..candidates.len() {
+        let goal = candidates[ci].goal;
+        let (Some(yaku), true, false) = (goal.yaku, next[ci], goal.forced) else {
+            continue;
+        };
+        let Some(family) = yaku.family() else {
+            continue;
+        };
+        let better = (0..candidates.len()).any(|cj| {
+            let other = candidates[cj].goal;
+            cj != ci
+                && next[cj]
+                && !other.forced
+                && other.yaku.and_then(Yaku::family) == Some(family)
+                && family_order(
+                    (ev(cj), acceptance(cj), other.yaku),
+                    (ev(ci), acceptance(ci), goal.yaku),
+                )
+                .is_lt()
+        });
+        if better {
+            next[ci] = false;
+        }
+    }
+    next
+}
+
+/// Which of two family members represents the family: the higher
+/// ev (compared rounded, so float noise between members that
+/// really tie cannot decide it), then the wider acceptance, then
+/// the first in [`Yaku`] order. `Less` means `a` wins.
+pub(super) fn family_order(
+    a: (f64, u16, Option<Yaku>),
+    b: (f64, u16, Option<Yaku>),
+) -> std::cmp::Ordering {
+    let key = |ev: f64| (ev * 1e6).round();
+    key(b.0)
+        .total_cmp(&key(a.0))
+        .then(b.1.cmp(&a.1))
+        .then(a.2.cmp(&b.2))
 }
 
 /// Every goal with a tree, scored and priced. A goal whose
@@ -486,17 +703,12 @@ fn scored_goals<'a>(
 /// is exactly what it hides. Readings past the best shanten are
 /// excluded so a single stray one cannot drop the bar to the
 /// floor.
-fn reading_bar(plain: Option<&GoalPlans<'_>>) -> f64 {
-    plain.map_or(0., |g| {
-        let floor = g
-            .exact
-            .iter()
-            .filter(|e| plan_distance(&g.per_view[e.view][e.plan]) == g.goal.distance)
-            .filter_map(|e| e.price.as_ref())
-            .map(|p| p.ev)
-            .fold(f64::INFINITY, f64::min);
-        if floor.is_finite() { floor } else { 0. }
-    })
+fn reading_bar<'a, 'b: 'a>(plain: impl Iterator<Item = (&'a Goal, &'a Reading<'b>)>) -> f64 {
+    let floor = plain
+        .filter(|(goal, r)| r.distance() == u16::from(goal.distance))
+        .map(|(_, r)| r.ev())
+        .fold(f64::INFINITY, f64::min);
+    if floor.is_finite() { floor } else { 0. }
 }
 
 /// One goal's readings, as rows.
@@ -508,35 +720,10 @@ fn expand<'a>(entry: &'a GoalPlans<'a>, rows: &mut Vec<Reading<'a>>) {
                 entry,
                 nodes: &entry.views[e.view].nodes,
                 plan: &entry.per_view[e.view][e.plan],
-                price,
+                price: price.clone(),
             });
         }
     }
-}
-
-/// Whether any reading of this goal is a line you could
-/// actually declare, given what the hand as it stands already
-/// offers.
-///
-/// A reading holding the same tiles as another while accepting
-/// fewer of them is not a choice — passing your own winning
-/// tile is furiten — and a goal all of whose readings are that
-/// is not a goal, however much it pays. The plan list learns
-/// this by comparing its rows; the shape tree has no rows to
-/// compare, so it asks the same question here rather than
-/// offering a goal the other view refuses.
-fn declinable(entry: &GoalPlans<'_>, plain: Option<&GoalPlans<'_>>, t: TreeOpts) -> bool {
-    let Some(plain) = plain else { return true };
-    let mut rows: Vec<Reading<'_>> = Vec::new();
-    expand(plain, &mut rows);
-    let base = rows.len();
-    expand(entry, &mut rows);
-    if rows.len() == base {
-        return false;
-    }
-    drop_undeclinable(&mut rows, t);
-    rows.iter()
-        .any(|row| matches!(row, Reading::Plan { goal, .. } if std::ptr::eq(*goal, entry.goal)))
 }
 
 /// What aiming at a goal is worth: its readings together.
@@ -601,18 +788,6 @@ fn suppressed(goals: &[Goal], landed: &[Yaku], yaku: Yaku, distance: u8) -> bool
     shown || implied
 }
 
-/// What the readings of the hand as it stands that the list
-/// actually shows are worth together: the figure in the header.
-/// Summed over the rows that survive [`drop_undeclinable`], so
-/// a reading the list drops as unplayable does not count toward
-/// a total the listed ones are said to add up to.
-fn hand_ev(rows: &[Reading<'_>]) -> f64 {
-    rows.iter()
-        .filter(|row| matches!(row, Reading::Plan { goal, .. } if goal.yaku.is_none()))
-        .map(Reading::ev)
-        .sum()
-}
-
 /// What one reading keeps and what it is waiting for.
 ///
 /// The row's cells, not the plan's raw ones: a committed group
@@ -652,23 +827,15 @@ fn plan_shape(nodes: &[Node], plan: &Plan, goal: &Goal, t: TreeOpts) -> ([u8; 34
 /// knows nothing about — and a row compared on the tree alone
 /// looks like a different line from one that reads the same
 /// thirteen tiles without holding anything back.
-fn row_shape(row: &Reading<'_>, t: TreeOpts) -> Option<([u8; 34], Vec<u8>)> {
+fn row_shape(row: &Reading<'_>) -> ([u8; 34], Vec<u8>) {
     match row {
         Reading::Plan {
-            nodes, plan, goal, ..
-        } => Some(plan_shape(nodes, plan, goal, t)),
-        // A goal stands or falls on the best reading it has: if
-        // that is a reading the hand as it stands already
-        // offers, aiming at the goal adds nothing to aim at.
-        Reading::Reduced { goal, entry, .. } => {
-            let scored = entry.exact.first()?;
-            Some(plan_shape(
-                &entry.views[scored.view].nodes,
-                &entry.per_view[scored.view][scored.plan],
-                goal,
-                entry.tree,
-            ))
-        }
+            nodes,
+            plan,
+            goal,
+            entry,
+            ..
+        } => plan_shape(nodes, plan, goal, entry.tree),
         Reading::Blocks { reading, .. } => {
             let mut kept = [0_u8; 34];
             for block in &reading.merged[0].blocks {
@@ -676,74 +843,7 @@ fn row_shape(row: &Reading<'_>, t: TreeOpts) -> Option<([u8; 34], Vec<u8>)> {
                     *k += h;
                 }
             }
-            Some((kept, reading.acceptance(&[4; 34]).0))
+            (kept, reading.acceptance(&[4; 34]).0)
         }
     }
-}
-
-/// Drop readings that hold the same tiles as another and accept
-/// only some of what it accepts, and readings that are simply
-/// the same line said twice.
-///
-/// A narrower row is not a line you can play. Narrowing a wait
-/// means passing a tile that would have completed the hand, and
-/// a hand that passes its own winning tile is furiten — so
-/// "keep the same thirteen tiles but only take the 1m" is not
-/// an alternative to "take the 1m or the 4m", it is the same
-/// hand with a worse ending. What the narrow row was really
-/// saying is that the wide one does not always pay the same,
-/// and that now lives in the wide row's outcomes.
-///
-/// The same tiles and the *same* acceptance is not a choice at
-/// all, and a yaku whose blocks the ordinary decomposition
-/// happens to agree with produces one: an arrangement and a
-/// plan saying the same five blocks. Then the arrangement gives
-/// way, because the two are not quoting the same price. A plan
-/// takes its share of the hand's own odds and an arrangement
-/// its share of its goal's, so only the plans sum to the figure
-/// in the header — and the plan row unfolds, which the
-/// arrangement cannot.
-fn drop_undeclinable(rows: &mut Vec<Reading<'_>>, t: TreeOpts) {
-    let shapes: Vec<Option<([u8; 34], Vec<u8>)>> =
-        rows.iter().map(|row| row_shape(row, t)).collect();
-    let mut keep = vec![true; rows.len()];
-    for (i, mine) in shapes.iter().enumerate() {
-        let Some((kept, acc)) = mine else { continue };
-        // A goal named on the command line is shown whatever it
-        // costs, and that includes costing its own playability:
-        // being told the line collapses into another is more use
-        // than being told nothing.
-        if matches!(
-            rows[i],
-            Reading::Plan { goal, .. } | Reading::Blocks { goal, .. } | Reading::Reduced { goal, .. }
-            if goal.forced
-        ) {
-            continue;
-        }
-        // A goal's row and a block-constrained yaku's row both
-        // restate a hand the plain readings may already offer;
-        // a plain reading restates nothing.
-        let restating = matches!(rows[i], Reading::Blocks { .. } | Reading::Reduced { .. });
-        for (j, theirs) in shapes.iter().enumerate() {
-            if i == j || !keep[j] {
-                continue;
-            }
-            let Some((other_kept, other_acc)) = theirs else {
-                continue;
-            };
-            if kept != other_kept || !acc.iter().all(|t| other_acc.contains(t)) {
-                continue;
-            }
-            let narrower = acc.len() < other_acc.len();
-            let restated = acc.len() == other_acc.len()
-                && restating
-                && matches!(rows[j], Reading::Plan { .. } | Reading::Reduced { .. });
-            if narrower || restated {
-                keep[i] = false;
-                break;
-            }
-        }
-    }
-    let mut iter = keep.iter();
-    rows.retain(|_| *iter.next().unwrap_or(&true));
 }

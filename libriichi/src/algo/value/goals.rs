@@ -4,8 +4,8 @@
 use super::price::{Pricing, unscored};
 use crate::algo::plan_view::TreeOpts;
 use crate::algo::structure::{
-    Draws, GoalShape, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live, shape_completion,
-    tiles_of,
+    Draws, GoalShape, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live,
+    shape_completion, tiles_of,
 };
 use crate::algo::yaku::{
     Arrangement, ConstrainedShape, Context, PlannedBlock, Yaku, count_dora, points,
@@ -243,9 +243,10 @@ impl Goals {
     /// `plain` (the hand's tree under `tree`), plus each yaku
     /// whose restricted hand is within `situation.yaku_slack`
     /// tiles of the plain distance, plus any named in
-    /// `situation.yaku` however far off they are. A family of
-    /// yaku (the seven sanshoku) is represented by its closest
-    /// member only, unless others are named.
+    /// `situation.yaku` however far off they are. Of a family of
+    /// yaku (the seven sanshoku) only the members at its closest
+    /// distance are goals, unless others are named; the reading
+    /// list then chooses one of them.
     pub fn new(
         tehai: &[u8; 34],
         plain: TileGroup,
@@ -320,16 +321,27 @@ fn value_goals(
         }
     }
     // A family is one plan at several numbers, and only its
-    // closest member earns a row; see [`Yaku::family`]. Ties go
-    // to the one worth more han, which is what makes
-    // sanshoku(123) beat sanshoku(234) when both are four draws
-    // out and only one of them keeps junchan company.
+    // closest members are goals; see [`Yaku::family`]. Every
+    // member tied at the family's distance is priced, and which
+    // of them represents it is decided once they are, by what
+    // each is worth after the reading list's own rules
+    // ([`Valued::ranked`](super::Valued::ranked)): choosing by
+    // anything cheaper picked one the furiten rule then dropped,
+    // and the family vanished.
+    //
+    // Past the distance odds are scored to, every member's odds
+    // are the same unscored zero, so pricing cannot tell them
+    // apart and is not paid for: the member worth the most han
+    // is the one, then the first. That is what makes
+    // sanshoku(123) beat sanshoku(234) when only one of them
+    // keeps junchan company.
+    let distances: Vec<(Yaku, Option<u8>)> = candidates
+        .into_iter()
+        .map(|y| (y, y.distance(ctx, tehai, &t.draws.live, mg, pg)))
+        .collect();
     let mut closest: HashMap<u8, (u8, u8, Yaku)> = HashMap::new();
-    for &yaku in &candidates {
-        let (Some(family), Some(d)) = (
-            yaku.family(),
-            yaku.distance(ctx, tehai, &t.draws.live, mg, pg),
-        ) else {
+    for &(yaku, d) in &distances {
+        let (Some(family), Some(d)) = (yaku.family(), d) else {
             continue;
         };
         let rank = (d, u8::MAX - yaku.han(ctx), yaku);
@@ -337,13 +349,11 @@ fn value_goals(
             closest.insert(family, rank);
         }
     }
-    for yaku in candidates {
+    for (yaku, distance) in distances {
         let forced = forced.contains(&yaku);
         if !forced
-            && yaku
-                .family()
-                .and_then(|f| closest.get(&f))
-                .is_some_and(|&(_, _, best)| best != yaku)
+            && let Some(&(nearest, _, best)) = yaku.family().and_then(|f| closest.get(&f))
+            && (distance != Some(nearest) || (nearest > MAX_EXACT_DISTANCE && yaku != best))
         {
             continue;
         }
@@ -354,7 +364,7 @@ fn value_goals(
         if yaku.han(ctx) == 0 {
             continue;
         }
-        let Some(distance) = yaku.distance(ctx, tehai, &t.draws.live, mg, pg) else {
+        let Some(distance) = distance else {
             continue;
         };
         if !forced && distance > plain_distance.saturating_add(situation.yaku_slack) {
