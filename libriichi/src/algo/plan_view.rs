@@ -47,9 +47,13 @@ impl TreeOpts {
     }
 
     /// The options for everything below `plan`: a slack plan
-    /// spends the path's budget.
-    pub const fn below(self, plan: &Plan) -> Self {
+    /// spends the path's budget, and a plan that cuts a cell has
+    /// named the tile a hand owing a discard throws now.
+    pub fn below(self, plan: &Plan) -> Self {
+        let mut draws = self.draws;
+        draws.discard_first &= !plan.shares.contains(&(0, 0));
         Self {
+            draws,
             budget: self.budget - plan.slack,
             ..self
         }
@@ -60,7 +64,7 @@ impl TreeOpts {
     /// unless a committed share needs them.
     pub fn shown_views(self, tg: &TileGroup, committed: Option<(u8, u8)>) -> Vec<&View> {
         let upgrades = self.slack > 0 && committed.is_some();
-        visible_views(tg, self.all_views, committed, upgrades)
+        visible_views(tg, self, committed, upgrades)
     }
 
     /// The views a group's plans are enumerated over. Wider than
@@ -68,33 +72,148 @@ impl TreeOpts {
     /// so slack plans can be judged against every exact one.
     pub fn plan_views(self, tg: &TileGroup, committed: Option<(u8, u8)>) -> Vec<&View> {
         let upgrades = self.slack > 0 && (committed.is_some() || self.budget > 0);
-        visible_views(tg, self.all_views, committed, upgrades)
+        visible_views(tg, self, committed, upgrades)
     }
 
     /// The views of a goal's whole tree: the ones its readings
     /// are scored over.
     pub fn goal_views(self, tg: &TileGroup) -> Vec<&View> {
-        visible_views(tg, self.all_views, None, self.slack > 0)
+        visible_views(tg, self, None, self.slack > 0)
     }
+
+    /// Every plan of `views` against `goals`, per view, as a
+    /// tree lists them: [`enumerate_plans_multi`] at this path's
+    /// budget, less the exact plans that keep a tile the hand
+    /// must throw now (see [`keeps_owed_discard`]) and those a
+    /// taatsu read as the pair subsumes (see [`pairs_wider`]).
+    pub fn plans(self, views: &[&View], goals: &[(u8, u8)]) -> Vec<Vec<Plan>> {
+        let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
+        let mut per_view = enumerate_plans_multi(
+            &lists,
+            goals,
+            &self.draws.live,
+            self.draws.unseen,
+            self.budget,
+            self.draws.horizon,
+        );
+        if self.draws.discard_first {
+            for (nodes, plans) in lists.iter().zip(&mut per_view) {
+                plans.retain(|p| p.slack > 0 || !keeps_owed_discard(nodes, p));
+            }
+        }
+        let held: Vec<Vec<[u8; 34]>> = lists
+            .iter()
+            .zip(&per_view)
+            .map(|(nodes, plans)| plans.iter().map(|p| kept_tiles(nodes, p)).collect())
+            .collect();
+        let pairers: Vec<(&Plan, &[u8; 34])> = lists
+            .iter()
+            .zip(&per_view)
+            .zip(&held)
+            .flat_map(|((nodes, plans), held)| {
+                plans
+                    .iter()
+                    .zip(held)
+                    .filter(|(p, _)| p.slack == 0 && pairs_a_taatsu(nodes, p))
+            })
+            .collect();
+        let keep: Vec<Vec<bool>> = per_view
+            .iter()
+            .zip(&held)
+            .map(|(plans, held)| {
+                plans
+                    .iter()
+                    .zip(held)
+                    .map(|(p, kept)| {
+                        p.slack > 0
+                            || !pairers
+                                .iter()
+                                .any(|&(w, w_kept)| pairs_wider(w, w_kept, p, kept))
+                    })
+                    .collect()
+            })
+            .collect();
+        for (plans, keep) in per_view.iter_mut().zip(keep) {
+            let mut keep = keep.into_iter();
+            plans.retain(|_| keep.next().unwrap_or(true));
+        }
+        per_view
+    }
+}
+
+/// Whether `plan`, in a hand that must throw a tile before its
+/// next draw, keeps that tile. A taatsu read as the pair holds a
+/// tile more than the pair, but which tile goes is decided by the
+/// draw that pairs it, so it cannot be the one thrown now; a plan
+/// cutting nothing else has nothing to throw. (Its sub-plans may
+/// cut, which this cannot see, so it errs toward the split
+/// readings that name the discard.)
+fn keeps_owed_discard(nodes: &[Node], plan: &Plan) -> bool {
+    pairs_a_taatsu(nodes, plan) && !plan.shares.contains(&(0, 0))
+}
+
+/// Whether `plan` reads a taatsu as the pair.
+fn pairs_a_taatsu(nodes: &[Node], plan: &Plan) -> bool {
+    nodes.iter().zip(&plan.shares).any(|(node, &share)| {
+        share == (0, 1)
+            && matches!(
+                node,
+                Node::Block(Block::Ryanmen(..) | Block::Kanchan(..) | Block::Penchan(..))
+            )
+    })
+}
+
+/// The tiles a plan keeps: every cell it does not cut. A group
+/// cell counts whole, though its own plans may cut a tile, which
+/// only ever makes a plan look harder to subsume.
+fn kept_tiles(nodes: &[Node], plan: &Plan) -> [u8; 34] {
+    let mut kept = [0_u8; 34];
+    for (node, &share) in nodes.iter().zip(&plan.shares) {
+        if share != (0, 0) {
+            for (k, c) in kept.iter_mut().zip(node.counts()) {
+                *k += c;
+            }
+        }
+    }
+    kept
+}
+
+/// Whether `w`, a plan reading a taatsu as the pair, says
+/// everything the exact plan `p` for the same goal does: it
+/// keeps every tile `p` keeps, accepts every tile `p` accepts,
+/// and does one or the other more. `{4m} ~6m` is such a plan
+/// against `{46m}`: cutting one tile of the taatsu gives up the
+/// other tile's chance to pair and gains nothing. (Only where no
+/// discard is owed: [`keeps_owed_discard`] has already removed a
+/// `w` that keeps the tile a hand must throw now.)
+fn pairs_wider(w: &Plan, w_kept: &[u8; 34], p: &Plan, p_kept: &[u8; 34]) -> bool {
+    let held = p_kept.iter().zip(w_kept).all(|(a, b)| a <= b);
+    let accepted = p.acceptance.iter().all(|t| w.acceptance.contains(t));
+    w.goal == p.goal
+        && held
+        && accepted
+        && (p_kept != w_kept || p.acceptance.len() < w.acceptance.len())
 }
 
 /// The views worth showing: by default, views serving only the
 /// 'cut' share are dropped — they carry no block structure a
 /// real goal can use, and 'cut' in the goals line already says
-/// abandoning the group is optimal. With `upgrades`, views that
-/// serve an upgrade share survive that cut. A committed share
+/// abandoning the group is optimal — and so are views that a
+/// taatsu read whole or split says no more than (see
+/// [`subsumes`]). With `upgrades`, views that
+/// serve an upgrade share survive the cut. A committed share
 /// further restricts to views that can serve it (through their
 /// goals or, with `upgrades`, their upgrade goals). Falls back
 /// to the unrestricted list whenever a filter would leave
 /// nothing.
 pub fn visible_views(
     tg: &TileGroup,
-    all_views: bool,
+    t: TreeOpts,
     committed: Option<(u8, u8)>,
     upgrades: bool,
 ) -> Vec<&View> {
     let mut views: Vec<&View> = tg.views.iter().collect();
-    if !all_views {
+    if !t.all_views {
         let kept: Vec<&View> = tg
             .views
             .iter()
@@ -105,6 +224,11 @@ pub fn visible_views(
         if !kept.is_empty() {
             views = kept;
         }
+        let all = views.clone();
+        views.retain(|&v| {
+            !all.iter()
+                .any(|&w| subsumes(w, v, t.draws.discard_first, upgrades))
+        });
     }
     if let Some(share) = committed {
         let kept: Vec<&View> = views
@@ -117,6 +241,55 @@ pub fn visible_views(
         }
     }
     views
+}
+
+/// Whether view `w` says everything view `v` does, where one is
+/// the other with a taatsu split into its two lone tiles: `w`
+/// serves every share `v` serves and accepts every tile `v`
+/// accepts. Once a taatsu can be the pair, the split reading's
+/// pair — either tile pairing up — is the taatsu's own, and
+/// keeping both tiles keeps both chances, so the whole taatsu
+/// subsumes its split. Not while the hand owes a discard: then
+/// one of the tiles goes now, the split reading is the one that
+/// says which, and it is the whole taatsu that is subsumed.
+fn subsumes(w: &View, v: &View, discard_first: bool, upgrades: bool) -> bool {
+    let (whole, split) = if discard_first { (v, w) } else { (w, v) };
+    let serves = |g: &(u8, u8)| w.goals.contains(g) || (upgrades && w.upgrade_goals.contains(g));
+    splits_a_taatsu(&whole.nodes, &split.nodes)
+        && v.goals.iter().all(serves)
+        && (!upgrades || v.upgrade_goals.iter().all(serves))
+        && v.acceptance.iter().all(|t| w.acceptance.contains(t))
+}
+
+/// Whether `split` is `whole` with one taatsu replaced by its
+/// two tiles as lone tiles.
+fn splits_a_taatsu(whole: &[Node], split: &[Node]) -> bool {
+    split.len() == whole.len() + 1
+        && whole.iter().enumerate().any(|(k, node)| {
+            let Node::Block(Block::Ryanmen(a, b) | Block::Kanchan(a, b) | Block::Penchan(a, b)) =
+                node
+            else {
+                return false;
+            };
+            let lone = [
+                Node::Block(Block::Isolated(*a)),
+                Node::Block(Block::Isolated(*b)),
+            ];
+            let mut left: Vec<&Node> = split.iter().collect();
+            whole
+                .iter()
+                .enumerate()
+                .filter(|&(at, _)| at != k)
+                .map(|(_, n)| n)
+                .chain(&lone)
+                .all(|n| match left.iter().position(|m| *m == n) {
+                    Some(at) => {
+                        left.swap_remove(at);
+                        true
+                    }
+                    None => false,
+                })
+        })
 }
 
 /// One cell of a plan row as shown: the node, and the share and
@@ -197,16 +370,8 @@ pub fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, t: TreeOpts) -> Ve
 /// keeps upside plans is never spliced — its subtree has more
 /// to say than the parent cell.
 fn sole_committed_plan(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<(&[Node], Plan)> {
-    let views = visible_views(tg, t.all_views, Some(share), t.slack > 0);
-    let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view = enumerate_plans_multi(
-        &lists,
-        &[share],
-        &t.draws.live,
-        t.draws.unseen,
-        t.budget,
-        t.draws.horizon,
-    );
+    let views = visible_views(tg, t, Some(share), t.slack > 0);
+    let per_view = t.plans(&views, &[share]);
     let mut found: Option<(&[Node], Plan)> = None;
     for (view, plans) in views.iter().zip(per_view) {
         for plan in plans {
@@ -243,8 +408,8 @@ pub fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
 /// (23p→1m is just the taatsu): such a cell reads as that
 /// block. Only exact servers count — a reading that needs slack
 /// to serve the share doesn't change what the cell is.
-pub fn committed_single_block(tg: &TileGroup, share: (u8, u8), all_views: bool) -> Option<&Block> {
-    match visible_views(tg, all_views, Some(share), false)[..] {
+pub fn committed_single_block(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<&Block> {
+    match visible_views(tg, t, Some(share), false)[..] {
         [view] => match view.nodes.as_slice() {
             [Node::Block(b)] => Some(b),
             _ => None,
@@ -295,6 +460,7 @@ mod tests {
         DEFAULT_PLAN_HORIZON, ShapeStats, ViewStyle, analyze_hand_slack, enumerate_plans_multi,
     };
     use crate::hand::hand;
+    use crate::tu8;
 
     fn view(goals: &[(u8, u8)], upgrade_goals: &[(u8, u8)]) -> View {
         View {
@@ -322,21 +488,177 @@ mod tests {
         }
     }
 
+    fn opts(all_views: bool) -> TreeOpts {
+        TreeOpts {
+            draws: Draws::for_hand(&[0; 34], DEFAULT_PLAN_HORIZON),
+            all_views,
+            slack: 0,
+            budget: 0,
+        }
+    }
+
     #[test]
     fn a_view_serving_only_the_cut_is_hidden_unless_nothing_else_is_left() {
         let tg = group(vec![view(&[(0, 0)], &[]), view(&[(1, 0)], &[])]);
-        assert_eq!(visible_views(&tg, false, None, false).len(), 1);
-        assert_eq!(visible_views(&tg, true, None, false).len(), 2);
+        assert_eq!(visible_views(&tg, opts(false), None, false).len(), 1);
+        assert_eq!(visible_views(&tg, opts(true), None, false).len(), 2);
         // Upside keeps a cut-only view that serves an upgrade.
         let tg = group(vec![view(&[(0, 0)], &[(1, 0)]), view(&[(1, 0)], &[])]);
-        assert_eq!(visible_views(&tg, false, None, false).len(), 1);
-        assert_eq!(visible_views(&tg, false, None, true).len(), 2);
+        assert_eq!(visible_views(&tg, opts(false), None, false).len(), 1);
+        assert_eq!(visible_views(&tg, opts(false), None, true).len(), 2);
         // A filter that would leave nothing leaves everything.
         let tg = group(vec![view(&[(0, 0)], &[]), view(&[(0, 0)], &[])]);
-        assert_eq!(visible_views(&tg, false, None, false).len(), 2);
+        assert_eq!(visible_views(&tg, opts(false), None, false).len(), 2);
         let tg = group(vec![view(&[(1, 0)], &[]), view(&[(0, 1)], &[])]);
-        assert_eq!(visible_views(&tg, false, Some((0, 1)), false).len(), 1);
-        assert_eq!(visible_views(&tg, false, Some((2, 0)), false).len(), 2);
+        assert_eq!(
+            visible_views(&tg, opts(false), Some((0, 1)), false).len(),
+            1
+        );
+        assert_eq!(
+            visible_views(&tg, opts(false), Some((2, 0)), false).len(),
+            2
+        );
+    }
+
+    /// A hand's tree and the options the CLI renders it with.
+    fn tree(hand_str: &str) -> (TileGroup, TreeOpts) {
+        let tehai = hand(hand_str).unwrap();
+        let count = tehai.iter().sum();
+        let (mg, pg) = crate::algo::structure::default_goal(count);
+        let root = analyze_hand_slack(&tehai, mg, pg, ViewStyle::Refined, 0);
+        let t = TreeOpts {
+            draws: Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON),
+            all_views: false,
+            slack: 0,
+            budget: 0,
+        };
+        (root, t)
+    }
+
+    /// Every row the tree shows, as its cells: the root's rows
+    /// and, recursively, the rows of each committed group cell.
+    fn rows(
+        tg: &TileGroup,
+        committed: Option<(u8, u8)>,
+        t: TreeOpts,
+    ) -> Vec<Vec<(Node, (u8, u8))>> {
+        let goals = committed.map_or_else(|| tg.goals.clone(), |share| vec![share]);
+        let views = t.plan_views(tg, committed);
+        let mut out = Vec::new();
+        for (view, plans) in views.iter().zip(t.plans(&views, &goals)) {
+            for plan in plans.iter().filter(|p| p.goal != (0, 0)) {
+                let below = t.below(plan);
+                let cells = flatten_plan_cells(&view.nodes, plan, below);
+                out.push(cells.iter().map(|c| (c.node.clone(), c.share)).collect());
+                for c in &cells {
+                    if let Node::Group(sub) = c.node
+                        && c.share != (0, 0)
+                    {
+                        out.extend(rows(sub, Some(c.share), below));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn is_taatsu(node: &Node) -> bool {
+        matches!(
+            node,
+            Node::Block(Block::Ryanmen(..) | Block::Kanchan(..) | Block::Penchan(..))
+        )
+    }
+
+    #[test]
+    fn a_taatsu_serving_the_pair_is_read_whole() {
+        // Beside a complete hand, 23p as the pair is {23p}, not
+        // {2p} ~3p and ~2p {3p}: the split readings keep less and
+        // accept less.
+        let (root, t) = tree("334455m2367p789s");
+        let rows = rows(&root, None, t);
+        assert!(rows.iter().any(|row| row.iter().any(|(n, share)| {
+            *share == (0, 1) && *n == Node::Block(Block::Ryanmen(tu8!(2p), tu8!(3p)))
+        })));
+        for row in &rows {
+            assert!(
+                !row.iter().any(|(n, share)| *share == (0, 1)
+                    && matches!(n, Node::Block(Block::Isolated(t)) if *t == tu8!(2p) || *t == tu8!(3p))),
+                "a split reading of 23p survived: {row:?}"
+            );
+        }
+
+        // The same holds for a row reading the hand whole: in
+        // 3467m, {3m} beside 467m toward one mentsu keeps the same
+        // tiles as {34m} (67m) and accepts less.
+        let (root, t) = tree("3467m");
+        let views = t.plan_views(&root, None);
+        let per_view = t.plans(&views, &root.goals);
+        let plans: Vec<(&View, &Plan)> = views
+            .iter()
+            .zip(&per_view)
+            .flat_map(|(v, plans)| plans.iter().map(move |p| (*v, p)))
+            .collect();
+        let pairers: Vec<&Plan> = plans
+            .iter()
+            .filter(|(v, p)| {
+                v.nodes
+                    .iter()
+                    .zip(&p.shares)
+                    .any(|(n, &s)| s == (0, 1) && is_taatsu(n))
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        assert!(!pairers.is_empty());
+        for (v, p) in &plans {
+            let lone_pair = v
+                .nodes
+                .iter()
+                .zip(&p.shares)
+                .any(|(n, &s)| s == (0, 1) && matches!(n, Node::Block(Block::Isolated(_))));
+            if lone_pair {
+                assert!(
+                    !pairers
+                        .iter()
+                        .any(|w| p.acceptance.iter().all(|a| w.acceptance.contains(a))),
+                    "{p:?} is subsumed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_owing_a_discard_does_not_keep_both_tiles_of_a_taatsu() {
+        // 11 tiles must throw before drawing, and 2p or 3p is the
+        // only tile to throw: each reading cuts one and waits on
+        // the other, and nothing reads 23p whole as the pair.
+        for hand_str in ["123m456m789m23p", "46m"] {
+            let (root, t) = tree(hand_str);
+            assert!(t.draws.discard_first);
+            let rows = rows(&root, None, t);
+            let pairs = rows
+                .iter()
+                .filter(|row| {
+                    row.iter()
+                        .any(|(n, share)| *share == (0, 1) && matches!(n, Node::Block(_)))
+                })
+                .count();
+            assert_eq!(pairs, 2, "{hand_str}: {rows:?}");
+            for row in &rows {
+                assert!(
+                    !row.iter()
+                        .any(|(n, share)| *share == (0, 1) && is_taatsu(n)),
+                    "{hand_str}: {row:?}"
+                );
+            }
+        }
+
+        // A 14-tile hand that throws another tile keeps both.
+        let (root, t) = tree("334455m2367p789s1z");
+        assert!(rows(&root, None, t).iter().any(|row| {
+            row.iter()
+                .any(|(n, share)| *share == (0, 1) && is_taatsu(n))
+                && row.iter().any(|(_, share)| *share == (0, 0))
+        }));
     }
 
     #[test]

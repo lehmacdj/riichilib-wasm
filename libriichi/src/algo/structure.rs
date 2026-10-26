@@ -74,6 +74,19 @@ impl Block {
     /// tile-type indices (0..34).
     pub fn upgrades(&self) -> Vec<BlockUpgrade> {
         let mut res = Vec::new();
+        // A taatsu also pairs up on a copy of either tile, leaving
+        // the other tile alone.
+        if let Self::Ryanmen(a, b) | Self::Kanchan(a, b) | Self::Penchan(a, b) = *self {
+            for tile in [a, b] {
+                res.push(BlockUpgrade {
+                    tile,
+                    dm: 0,
+                    dp: 1,
+                    dt: -1,
+                    di: 1,
+                });
+            }
+        }
         let mut taatsu_to_mentsu = |tile: u8| {
             res.push(BlockUpgrade {
                 tile,
@@ -240,8 +253,9 @@ pub struct Partition {
 /// Minimum number of tiles that must be drawn to turn a
 /// partition tallied as (m mentsu, p pairs, t taatsu, i
 /// isolated) into `mg` mentsu plus `pg` pairs. Leftover pairs
-/// serve as taatsu (1 tile from a kotsu); unused blocks cost
-/// nothing.
+/// serve as taatsu (1 tile from a kotsu), and a taatsu no mentsu
+/// needs can be the pair (1 tile: a copy of either of its
+/// tiles); unused blocks cost nothing.
 pub fn block_tally_cost(m: u8, p: u8, t: u8, i: u8, mg: u8, pg: u8) -> u8 {
     let mut m_needed = (mg as i32 - m as i32).max(0);
     let mut cost = 0;
@@ -256,6 +270,14 @@ pub fn block_tally_cost(m: u8, p: u8, t: u8, i: u8, mg: u8, pg: u8) -> u8 {
     let t_used = (t as i32 + p_left).min(m_needed);
     m_needed -= t_used;
     cost += t_used;
+    // A taatsu left over once the mentsu are seeded can be the
+    // pair (a spare pair would already be it). Taking one a
+    // mentsu needs never pays: that mentsu then costs at least
+    // one tile more than the pair saves.
+    if pair_needed && t as i32 + p_left > t_used {
+        pair_needed = false;
+        cost += 1;
+    }
 
     let mut i_left = i as i32;
     if pair_needed && i_left > 0 {
@@ -1096,6 +1118,10 @@ pub struct Draws {
     pub unseen: u16,
     /// Draws left in the hand.
     pub horizon: u8,
+    /// Whether the hand holds a tile over its draws (3k+2 tiles):
+    /// it throws one before it draws again, so a reading of it
+    /// must name a tile it can throw now.
+    pub discard_first: bool,
 }
 
 impl Draws {
@@ -1110,6 +1136,7 @@ impl Draws {
             live,
             unseen: unseen_of(&live),
             horizon,
+            discard_first: tehai.iter().sum::<u8>() % 3 == 2,
         }
     }
 
@@ -2768,6 +2795,45 @@ mod tests {
             }
         }
         check(&root);
+    }
+
+    #[test]
+    fn a_spare_taatsu_can_be_the_pair() {
+        // One draw pairs either tile of a taatsu, the same as a
+        // lone tile; the tally used to charge it as a pair from
+        // nothing.
+        assert_eq!(block_tally_cost(0, 0, 1, 0, 0, 1), 1);
+        // Three mentsu, two taatsu: one taatsu seeds the fourth
+        // mentsu and the other the pair.
+        assert_eq!(block_tally_cost(3, 0, 2, 0, 4, 1), 2);
+        // A taatsu the mentsu need is not taken for the pair.
+        assert_eq!(block_tally_cost(2, 0, 2, 1, 4, 1), 3);
+        let pairs_on: Vec<u8> = Block::Kanchan(tu8!(4m), tu8!(6m))
+            .upgrades()
+            .iter()
+            .filter(|u| u.dp == 1)
+            .map(|u| u.tile)
+            .collect();
+        assert_eq!(pairs_on, tu8![4m, 6m]);
+
+        // So beside a complete hand, a taatsu's own view serves
+        // the pair, accepting both of its tiles.
+        let root = analyze_hand(&hand("334455m2367p789s").unwrap(), 4, 1);
+        let taatsu = root.views[0]
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                Node::Group(tg) if tg.tiles == tu8![2p, 3p] => Some(tg),
+                _ => None,
+            })
+            .expect("23p should form a group");
+        let whole = taatsu
+            .views
+            .iter()
+            .find(|v| v.nodes.len() == 1)
+            .expect("23p read whole");
+        assert!(whole.goals.contains(&(0, 1)));
+        assert!(whole.acceptance.contains(&tu8!(2p)) && whole.acceptance.contains(&tu8!(3p)));
     }
 
     #[test]

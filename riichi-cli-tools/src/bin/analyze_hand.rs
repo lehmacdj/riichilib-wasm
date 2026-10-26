@@ -33,7 +33,11 @@ Reading the output:
                    kotsu seed)
     (5m)           lone tile committed to a mentsu, two away
     {5m} {46m}     one tile from a pair (lone tile pairing up /
-                   taatsu pairing one tile, sparing the other)
+                   taatsu pairing either tile, sparing the other;
+                   a taatsu kept whole replaces the readings that
+                   cut one of its tiles, unless the hand must
+                   throw a tile before it draws and nothing else
+                   is cut: then {4m} ~6m names that discard)
     5m             lone tile claiming no target (uncommitted
                    contexts only)
     ~46m ~5m       cut: tiles contributing nothing
@@ -1808,7 +1812,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     let token = match node {
         Node::Block(b) => format_block_token(b, Some(share)),
         Node::Group(tg) => {
-            if let Some(b) = committed_single_block(tg, share, opts.tree.all_views) {
+            if let Some(b) = committed_single_block(tg, share, opts.tree) {
                 format_block_token(b, Some(share))
             } else {
                 let tiles = format_tiles(&tg.tiles);

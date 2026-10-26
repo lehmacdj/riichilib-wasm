@@ -2,7 +2,7 @@
 
 use super::price::{Price, Pricing, Valuers, outcomes_of, unscored};
 use crate::algo::plan_view::{FlatCell, TreeOpts, plan_cells};
-use crate::algo::structure::{Node, Plan, PlanScorer, View, enumerate_plans_multi};
+use crate::algo::structure::{Plan, PlanScorer, View};
 use crate::algo::yaku::{Cell, PlannedBlock};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -178,23 +178,16 @@ pub fn scored_plans(
     price: Option<&PriceCtx>,
 ) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
     let mut scorer = PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon);
-    let node_lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-    let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(
-        &node_lists,
-        goals,
-        &t.draws.live,
-        t.draws.unseen,
-        t.budget,
-        t.draws.horizon,
-    )
-    .into_iter()
-    .map(|plans| {
-        plans
-            .into_iter()
-            .filter(|p| p.goal != (0, 0))
-            .collect::<Vec<Plan>>()
-    })
-    .collect();
+    let per_view: Vec<Vec<Plan>> = t
+        .plans(views, goals)
+        .into_iter()
+        .map(|plans| {
+            plans
+                .into_iter()
+                .filter(|p| p.goal != (0, 0))
+                .collect::<Vec<Plan>>()
+        })
+        .collect();
 
     let mut exact: Vec<ScoredPlan> = Vec::new();
     for (vi, plans) in per_view.iter().enumerate() {
