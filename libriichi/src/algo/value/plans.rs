@@ -237,9 +237,15 @@ pub fn scored_plans(
             }
         }
         let share = if total > 0. { entry.odds / total } else { 0. };
-        let odds = pricing.hand_odds * share;
-        let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, valuer);
         let distance = plan_distance(plan).saturating_add(price.extra_draws());
+        // A reading owing more tiles than there are draws left
+        // cannot finish, whatever share of its goal it would take.
+        let odds = if distance > t.draws.horizon {
+            0.
+        } else {
+            pricing.hand_odds * share
+        };
+        let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, valuer);
         entry.price = Some(Price {
             ev: odds
                 * outcomes

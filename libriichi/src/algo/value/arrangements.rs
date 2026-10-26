@@ -49,7 +49,14 @@ pub(super) fn priced_arrangements<'a>(
             // there is nothing left for the draws to decide: its
             // yaku is not in doubt the way a plan's is.
             let share = if total > 0. { own / total } else { 0. };
-            let odds = pricing.hand_odds * share;
+            // Each block is scored over the whole horizon, so a
+            // reading owing more than the draws left in all would
+            // otherwise keep odds it does not have.
+            let odds = if arrangement.cost > draws.horizon {
+                0.
+            } else {
+                pricing.hand_odds * share
+            };
             let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, draws, &kept, odds, valuer);
             let price = Price {
                 ev: odds

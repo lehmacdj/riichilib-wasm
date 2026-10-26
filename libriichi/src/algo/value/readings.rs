@@ -371,6 +371,14 @@ impl<'a> Valued<'a> {
             _ => f64::NEG_INFINITY,
         };
         let hopeless = |goal: &Goal, ev: f64| goal.yaku.is_some() && !goal.forced && ev < bar;
+        // A reading owing more tiles than there are draws left
+        // cannot finish, so it is not on offer either; the hand as
+        // it stands still lists its own, to show its shape, and a
+        // goal asked for is shown whatever it costs.
+        let horizon = self.goals.tree.draws.horizon;
+        let finishes = |goal: &Goal, r: &Reading<'_>| {
+            goal.yaku.is_none() || goal.forced || r.distance() <= u16::from(horizon)
+        };
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         for entry in &self.plans {
             if skip(entry.goal) || hopeless(entry.goal, entry.ev()) {
@@ -378,6 +386,7 @@ impl<'a> Valued<'a> {
             }
             let mut readings = Vec::new();
             expand(entry, &mut readings);
+            readings.retain(|r| finishes(entry.goal, r));
             candidates.push(Candidate {
                 goal: entry.goal,
                 plans: Some(entry),
@@ -396,6 +405,7 @@ impl<'a> Valued<'a> {
                     reading,
                     price: reading.price.clone(),
                 })
+                .filter(|r| finishes(goal, r))
                 .collect();
             candidates.push(Candidate {
                 goal,
@@ -741,10 +751,13 @@ fn scored_goals<'a>(
 /// expensive-but-distant line the reader most wants told about
 /// is exactly what it hides. Readings past the best shanten are
 /// excluded so a single stray one cannot drop the bar to the
-/// floor.
+/// floor, and so are readings that pay nothing — an open hand
+/// with no yaku, or one that cannot finish in the draws left —
+/// since a line that cannot win is not on offer. With none left
+/// the bar is zero, and a hopeless hand admits everything.
 fn reading_bar<'a, 'b: 'a>(plain: impl Iterator<Item = (&'a Goal, &'a Reading<'b>)>) -> f64 {
     let floor = plain
-        .filter(|(goal, r)| r.distance() == u16::from(goal.distance))
+        .filter(|(goal, r)| r.distance() == u16::from(goal.distance) && r.ev() > 0.)
         .map(|(_, r)| r.ev())
         .fold(f64::INFINITY, f64::min);
     if floor.is_finite() { floor } else { 0. }

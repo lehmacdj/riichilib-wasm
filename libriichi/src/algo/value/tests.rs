@@ -16,16 +16,22 @@ fn goals(hand_str: &str, yaku: &[&str]) -> Goals {
 
 /// As [`goals`], with dora indicators.
 fn goals_with_dora(hand_str: &str, yaku: &[&str], dora: &str) -> Goals {
+    goals_in(hand_str, yaku, dora, true, DEFAULT_PLAN_HORIZON)
+}
+
+/// As [`goals`], with dora indicators, open or closed, with
+/// `horizon` draws left.
+fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8) -> Goals {
     let tehai = hand(hand_str).unwrap();
     let tree = TreeOpts {
-        draws: Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON),
+        draws: Draws::for_hand(&tehai, horizon),
         all_views: false,
         slack: 0,
         budget: 0,
     };
     let situation = Situation {
         ctx: Context {
-            closed: true,
+            closed,
             seat: None,
             round: None,
         },
@@ -580,4 +586,65 @@ fn the_shares_of_the_hand_are_priced_on_the_scale_of_the_header() {
     assert!((shares.iter().sum::<f64>() - whole.ev).abs() < 1e-9);
     let ittsu = prices.get(group, (3, 0)).unwrap().ev;
     assert!(shares.iter().all(|&ev| ev <= ittsu));
+}
+
+#[test]
+fn the_bar_is_the_weakest_plain_reading_that_pays() {
+    // Open, the hand's readings land no yaku but the two ittsu
+    // ones, so the bar is theirs rather than zero, and goals
+    // that pay less, or nothing measurable, are not offered.
+    let goals = goals_in("2345678p11z227s3m", &[], "", false, DEFAULT_PLAN_HORIZON);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let plain = ranked.plain().unwrap();
+    let bar = plain
+        .readings
+        .iter()
+        .filter(|r| r.distance() == u16::from(plain.goal.distance) && r.ev() > 0.)
+        .map(Reading::ev)
+        .fold(f64::INFINITY, f64::min);
+    assert!(bar > 1.);
+    let offered: Vec<Yaku> = ranked.goals.iter().filter_map(|g| g.goal.yaku).collect();
+    assert!(offered.contains(&Yaku::Tanyao));
+    assert!(!offered.iter().any(|y| matches!(y, Yaku::Yakuhai(_))));
+    assert!(ranked.goals.iter().all(|g| !g.price.floored));
+    assert!(
+        ranked
+            .goals
+            .iter()
+            .all(|g| g.goal.yaku.is_none() || g.ev() >= bar)
+    );
+}
+
+#[test]
+fn a_reading_that_cannot_finish_in_the_draws_left_is_not_offered() {
+    // Three draws left. Sanshoku is four tiles away counting the
+    // blocks it holds back; scored part by part its odds came out
+    // above zero.
+    let goals = goals_in("2345678p11z227s3m", &[], "", true, 3);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert!(ranked.goals.iter().all(|g| g.goal.finishes(3)));
+    assert!(ranked.readings().all(|r| r.distance() <= 3));
+    // Asked for, it is shown, at nothing, and not as a floor.
+    let goals = goals_in("2345678p11z227s3m", &["sanshoku(234)"], "", true, 3);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let sanshoku = ranked
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Sanshoku(1)))
+        .unwrap();
+    assert!(!sanshoku.goal.finishes(3));
+    assert!(sanshoku.price.odds <= 0.);
+    assert!(!sanshoku.price.floored);
+    // With one draw left the hand itself cannot finish: its zero
+    // is a verdict, not a floor, and its readings stay listed.
+    let goals = goals_in("2345678p11z227s3m", &[], "", true, 1);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let plain = ranked.plain().unwrap();
+    assert!(!plain.goal.finishes(1));
+    assert!(!plain.readings.is_empty());
+    assert!(ranked.readings().all(|r| r.ev() == 0. && !r.floored()));
 }

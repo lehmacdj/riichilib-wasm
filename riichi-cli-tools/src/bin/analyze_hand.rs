@@ -11,8 +11,8 @@ use riichi::algo::structure::{
     horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    Goal, Goals, Outcome, Policy, Price, PriceCtx, RankedGoal, Reading, ScoredPlan, SharePrices,
-    Situation, scored_plans, share_prices,
+    Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, ScoredPlan,
+    SharePrices, Situation, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -190,10 +190,18 @@ Reading the output:
   which goals   a goal with nothing worth showing is left out.
                  A goal is shown when its readings together are
                  worth at least as much as the *weakest* reading
-                 of the hand as it stands at the best shanten — the line
-                 to beat is the cheapest thing already on offer,
-                 not the dearest, so an expensive goal several
-                 draws further out can still earn its place. It
+                 of the hand as it stands at the best shanten that
+                 pays anything — the line to beat is the cheapest
+                 thing already on offer, not the dearest, so an
+                 expensive goal several draws further out can
+                 still earn its place, and a reading that cannot
+                 win (an open hand with no yaku) is not on offer.
+                 With none, every goal is admitted. A reading that
+                 owes more tiles than there are draws left (--turn)
+                 cannot finish, held blocks included, and is
+                 dropped; the hand as it stands still lists its
+                 own, at p=0 ev=0, and a goal asked for says
+                 'cannot finish in N draws' instead of p= and ev=. It
                  is dropped when the hand already lands it for
                  certain on a reading above, or when a yaku that
                  supersedes it is no further off. A reading that
@@ -697,6 +705,21 @@ fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
     )
 }
 
+/// What the hand as it stands is worth, for the header — or,
+/// when none of its readings can finish in the draws left, that:
+/// its zero is then a verdict, and the readings below are listed
+/// only to show the hand's shape.
+fn hand_note(ranked: &Ranked, opts: RenderOpts) -> String {
+    let horizon = opts.tree.draws.horizon;
+    match ranked.plain() {
+        Some(plain) if !plain.goal.finishes(horizon) => {
+            let draws = if horizon == 1 { "draw" } else { "draws" };
+            format!("  [the hand cannot complete in the {horizon} {draws} left]")
+        }
+        _ => format!("  [the hand as it stands: ev={:.0}]", ranked.hand_ev),
+    }
+}
+
 /// A goal's heading in the reading list: its name, what it
 /// throws away and holds back, how far off it is, and what aiming
 /// at it is worth — its readings together, so the heading is the
@@ -734,18 +757,37 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
         describe_outcomes(price, ctx)
     };
     format!(
-        "{} {}{}  {}  {}{}{}",
+        "{} {}{}  {}{}{}",
         style.emphasis(format!("{name}:")),
         lead,
-        style.neutral(format!(
-            "{}  p={:.1}%",
-            format_shanten(goal.distance.into()),
-            price.odds * 100.
-        )),
-        style.emphasis(format_ev(price)),
+        odds_cells(goal.distance.into(), price, goal.forced, opts),
         style.neutral(outcomes),
         style.neutral(asked_for(goal)),
         style.neutral(incomplete_note(ranked)),
+    )
+}
+
+/// A reading's or goal's shanten, odds and ev — or, for one asked
+/// for that cannot finish in the draws left, its shanten and that
+/// fact: its odds are not small, they are none.
+fn odds_cells(distance: u16, price: &Price, forced: bool, opts: RenderOpts) -> String {
+    let style = opts.color;
+    let horizon = opts.tree.draws.horizon;
+    if forced && distance > u16::from(horizon) {
+        let draws = if horizon == 1 { "draw" } else { "draws" };
+        return style.neutral(format!(
+            "{}  cannot finish in {horizon} {draws}",
+            format_shanten(distance)
+        ));
+    }
+    format!(
+        "{}  {}",
+        style.neutral(format!(
+            "{}  p={:.1}%",
+            format_shanten(distance),
+            price.odds * 100.
+        )),
+        style.emphasis(format_ev(price)),
     )
 }
 
@@ -810,16 +852,11 @@ fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
     }
     let (tiles, count) = row.acceptance();
     format!(
-        "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}  {}",
+        "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}",
         style.neutral("Plan:"),
         cells.join("  "),
         format_acceptance("uke", &tiles, count, style),
-        style.neutral(format!(
-            "{}  p={:.1}%",
-            format_shanten(row.distance()),
-            price.odds * 100.
-        )),
-        style.emphasis(format_ev(price)),
+        odds_cells(row.distance(), price, row.goal().forced, opts),
         style.neutral(describe_outcomes(price, ctx)),
     )
 }
@@ -1017,13 +1054,12 @@ fn shape_goal_header(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> Str
         }
     }
     format!(
-        "{} {}{}  {}  {}  {}{}",
+        "{} {}{}  {}{}{}",
         style.emphasis(format!("{name}:")),
         lead,
-        style.neutral(format_shanten(goal.distance.into())),
-        style.neutral(format!("p={:.1}%", price.odds * 100.)),
-        style.emphasis(format_ev(price)),
+        odds_cells(goal.distance.into(), price, goal.forced, opts),
         style.neutral(describe_outcomes(price, ctx)),
+        style.neutral(asked_for(goal)),
         style.neutral(incomplete_note(ranked)),
     )
 }
@@ -1061,15 +1097,12 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
         .collect();
     // The header quotes the figure the plan list's readings of
     // the hand add up to, so the two modes quote one header.
-    let floored = subs.iter().any(|s| s.goal.floored(opts.tree.draws.horizon));
+    let floored = ranked.goals.iter().any(|g| g.price.floored);
     let _ = writeln!(
         out,
         "{}{}",
         reading_header(args, opts.color, floored),
-        opts.color.neutral(format!(
-            "  [the hand as it stands: ev={:.0}]",
-            ranked.hand_ev
-        )),
+        opts.color.neutral(hand_note(&ranked, opts)),
     );
     let Some(plain) = valued.plain() else { return };
     let root = plain.goal.root.as_ref().expect("a scored goal has a tree");
@@ -1122,10 +1155,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
         out,
         "{}{}",
         reading_header(args, opts.color, floored),
-        opts.color.neutral(format!(
-            "  [the hand as it stands: ev={:.0}]",
-            ranked.hand_ev
-        )),
+        opts.color.neutral(hand_note(&ranked, opts)),
     );
     for (rank, g) in ranked.goals.iter().enumerate() {
         let opts = RenderOpts {
@@ -1157,7 +1187,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                         price: Some(price),
                         lead: reading_lead(goal, opts),
                         ctx: Some(&entry.price),
-                        note: "",
+                        forced: goal.forced,
                         subtrees: at == 0,
                         out_of_reach: false,
                     },
@@ -1618,10 +1648,9 @@ struct RowExtras<'a> {
     /// everything an ancestor row fixed — which the plan's own
     /// distances do not count.
     ctx: Option<&'a PriceCtx>,
-    /// Trailing note, for a row the list would not have
-    /// volunteered. Without it a `--yaku` row is
-    /// indistinguishable from one the hand earned.
-    note: &'static str,
+    /// Whether the row is a reading of a goal asked for with
+    /// `--yaku`, which is shown even when it cannot finish.
+    forced: bool,
     /// Whether the row needs more tiles than there are draws
     /// left, so that it cannot complete: its percentage is `—`
     /// and its subtree quotes none.
@@ -1633,7 +1662,7 @@ impl RowExtras<'_> {
     /// tree that is not being priced.
     fn none() -> Self {
         Self {
-            note: "",
+            forced: false,
             ratio: None,
             price: None,
             lead: String::new(),
@@ -1860,7 +1889,7 @@ fn render_group_plans(
                 lead: String::new(),
                 ctx: price,
                 subtrees: true,
-                note: "",
+                forced: false,
                 out_of_reach,
             },
         );
@@ -1947,18 +1976,10 @@ fn render_plan_row(
     };
     let value = match (extras.price, price) {
         (Some(price), Some(ctx)) => format!(
-            "  {}  {}  {}",
-            opts.color.neutral(format!(
-                "{}  p={:.1}%",
-                format_shanten(ctx.distance(plan)),
-                price.odds * 100.
-            )),
-            opts.color.emphasis(format_ev(price)),
-            opts.color.neutral(format!(
-                "{}{}",
-                describe_outcomes(price, ctx.pricing().ctx),
-                extras.note
-            )),
+            "  {}  {}",
+            odds_cells(ctx.distance(plan), price, extras.forced, opts),
+            opts.color
+                .neutral(describe_outcomes(price, ctx.pricing().ctx)),
         ),
         _ => String::new(),
     };
@@ -3988,6 +4009,31 @@ mod tests {
         let out = value_report(&["2345678p11z227s3m", "--turn", "17"]);
         assert!(!out.contains("ev=0*"), "{out}");
         assert!(out.contains("ev=0 "), "{out}");
+        assert!(
+            out.lines()
+                .next()
+                .unwrap()
+                .ends_with("[the hand cannot complete in the 1 draw left]"),
+            "{out}"
+        );
+        // A goal asked for that cannot finish says so, rather
+        // than quoting odds it does not have.
+        let out = value_report(&[
+            "2345678p11z227s3m",
+            "--turn",
+            "15",
+            "--yaku",
+            "sanshoku(234)",
+        ]);
+        let head = headings(&out)
+            .into_iter()
+            .find(|l| l.starts_with("sanshoku(234):"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            head.contains("3-shanten  cannot finish in 3 draws"),
+            "{out}"
+        );
+        assert!(!head.contains("p="), "{out}");
         // Further out than the odds are scored, with draws to
         // spare, is still a floor.
         let out = value_report(&["1234789m147p25s1z"]);

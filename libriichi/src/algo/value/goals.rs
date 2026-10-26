@@ -1,7 +1,7 @@
 //! The goals a hand can aim at: the plain shape goal, and each
 //! yaku goal worth pricing, with its tree, odds and price.
 
-use super::price::{Pricing, unscored};
+use super::price::Pricing;
 use crate::algo::plan_view::TreeOpts;
 use crate::algo::structure::{
     Draws, GoalShape, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live,
@@ -65,13 +65,11 @@ impl Goal {
         Some(self.odds? * f64::from(self.points))
     }
 
-    /// Whether this goal's odds are zero because it is further
-    /// out than completion odds are scored to, rather than
-    /// because it cannot finish in `horizon` draws; see
-    /// [`Price::floored`](super::Price::floored).
-    pub fn floored(&self, horizon: u8) -> bool {
-        self.odds
-            .is_some_and(|odds| unscored(odds, self.distance, horizon))
+    /// Whether it can finish at all in `horizon` draws: its
+    /// distance counts every tile it still owes, the blocks it
+    /// holds back included.
+    pub const fn finishes(&self, horizon: u8) -> bool {
+        self.distance <= horizon
     }
 }
 
@@ -423,12 +421,21 @@ fn value_goals(
             .iter()
             .map(|block| block.odds(&t.draws.live, t.draws.unseen, t.draws.horizon))
             .product();
-        let odds = goal_odds(
-            &mut PlainShape,
-            &red.tiles,
-            (red.mg, red.pg),
-            t.draws.with_live(red.live),
-        ) * held_odds;
+        //
+        // Each is scored over the whole horizon, though, so a goal
+        // further off than the draws left can still multiply out
+        // to odds above zero; it cannot finish, and its odds are
+        // zero.
+        let odds = if distance > t.draws.horizon {
+            0.
+        } else {
+            goal_odds(
+                &mut PlainShape,
+                &red.tiles,
+                (red.mg, red.pg),
+                t.draws.with_live(red.live),
+            ) * held_odds
+        };
         goals.push(Goal {
             odds: Some(odds),
             yaku: Some(yaku),
