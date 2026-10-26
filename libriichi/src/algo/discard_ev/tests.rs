@@ -295,6 +295,26 @@ fn a_non_shanten_reducing_red_draw_changes_the_next_discard() {
     assert!(red_draw.mean_win_points > 4000.);
 }
 
+#[test]
+fn branches_say_where_the_cut_leaves_the_hand() {
+    let r = analyze(&request("123m123p123s11z45s9m", "03s6s2z", 2)).unwrap();
+    let c = candidate(&r, "9m");
+    assert_eq!(c.nodes[0].shanten, Some(0));
+    assert_eq!(c.nodes[0].ukeire, c.ukeire);
+    for node in &c.nodes[1..] {
+        assert_eq!(node.shanten.is_none(), node.status == Status::Win);
+        assert_eq!(node.ukeire, ukeire(&node.improving_tiles));
+    }
+    // 0s for 5s keeps the 45s wait on the one 3s and 6s left.
+    let red = c
+        .nodes
+        .iter()
+        .find(|n| n.draw.as_deref() == Some("0s"))
+        .unwrap();
+    assert_eq!(red.shanten, Some(0));
+    assert_eq!(red.ukeire, 2);
+}
+
 fn auto(hand: &str, pool: &str) -> Request {
     Request {
         horizon: None,

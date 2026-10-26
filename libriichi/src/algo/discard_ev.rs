@@ -170,6 +170,11 @@ pub struct Branch {
     pub draw: Option<String>,
     pub discard: Option<String>,
     pub status: Status,
+    /// Shanten of the hand after this branch's discard, with the
+    /// unseen draws that lower it. Absent for a win.
+    pub shanten: Option<i8>,
+    pub ukeire: u16,
+    pub improving_tiles: Vec<LiveTile>,
     /// Probability of reaching this state, including unsuccessful futures.
     pub path_probability: f64,
     /// Unconditional winning mass within this branch (the winning width).
@@ -551,6 +556,9 @@ fn branch(id: usize, depth: u8, p: f64, stats: Stats, status: Status) -> Branch 
         draw: None,
         discard: None,
         status,
+        shanten: None,
+        ukeire: 0,
+        improving_tiles: vec![],
         path_probability: p,
         winning_mass: p * stats.win,
         ev_contribution: p * stats.ev,
@@ -607,6 +615,10 @@ fn tree(engine: &mut Engine, state: State, stats: Stats, limit: usize) -> Result
             child.discard = choice.discard.map(tile_name);
             if let Some(discard) = choice.discard {
                 next.hand[discard] -= 1;
+                let (shanten, improving) = acceptance(&next.hand, &next.pool);
+                child.shanten = Some(shanten);
+                child.ukeire = ukeire(&improving);
+                child.improving_tiles = improving;
             }
             children.push((child, next));
         }
@@ -782,6 +794,10 @@ fn search(
     engine.budget = MAX_WORK;
     for (candidate, (state, stats)) in candidates.iter_mut().zip(roots) {
         candidate.nodes = tree(&mut engine, state, stats, request.max_nodes)?;
+        let root = &mut candidate.nodes[0];
+        root.shanten = Some(candidate.shanten);
+        root.ukeire = candidate.ukeire;
+        root.improving_tiles.clone_from(&candidate.improving_tiles);
         candidate.grouped_nodes = candidate.nodes.iter().filter(|n| n.grouped).count();
     }
     // Where the horizon cannot tell discards apart, the shape

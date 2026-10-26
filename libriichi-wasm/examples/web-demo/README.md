@@ -76,7 +76,9 @@ The report supplies:
   live ukeire tiles, EV, win/no-win probability, conditional mean payoff and
   win draw, and cumulative win probability by draw;
 - a flat array of branches, with child indices, depth, draw, chosen discard,
-  status, absolute path probability, winning mass, EV contribution, and x;
+  status, absolute path probability, winning mass, EV contribution, x, and
+  (except for a win) the shanten after the chosen discard with its live
+  ukeire tiles;
 - shared scale references, search diagnostics, and model assumptions.
 
 For a branch, width is `winning_mass / probabilityReference`, height is

@@ -278,8 +278,11 @@ Reading the output:
                  dropping the spare when it would exceed
                  --max-work (as it does for a few 2-shanten hands
                  and most worse ones); the header says which.
-                 Self-draw only: no calls, ron, riichi or
-                 opponents
+                 --branches lists each top discard's first draws:
+                 the cut that follows (tsumogiri when it is the
+                 draw), the hand it leaves with its uke, and that
+                 line's part of the row's win and EV. Self-draw
+                 only: no calls, ron, riichi or opponents
 
 Exit status: 0 on success; 2 when the input is refused or the
 analysis cannot finish, with the reason after 'error:'.";
