@@ -5,7 +5,7 @@ use super::agari::{Agari, AgariCalculator};
 use super::shanten;
 use crate::hand::hand_with_aka;
 use crate::tile::Tile;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -219,6 +219,55 @@ fn wind(text: &str) -> Result<u8> {
     Ok(id as u8)
 }
 
+/// Copies of one tile the request already accounts for, or an
+/// error naming where they all are when that is more than exist.
+fn known_copies(
+    id: usize,
+    hand: &Counts,
+    visible: &Counts,
+    indicators: &Counts,
+    stock: &Counts,
+) -> Result<u8> {
+    let sources = [
+        ("hand", hand[id]),
+        ("visible", visible[id]),
+        ("dora_indicators", indicators[id]),
+    ];
+    let known: u16 = sources.iter().map(|&(_, n)| u16::from(n)).sum();
+    if known <= u16::from(stock[id]) {
+        return Ok(known as u8);
+    }
+    let held: Vec<String> = sources
+        .iter()
+        .filter(|&&(_, n)| n > 0)
+        .map(|(source, n)| format!("{source} {n}"))
+        .collect();
+    let total = if held.len() > 1 {
+        format!(" = {known}")
+    } else {
+        String::new()
+    };
+    let (name, limit) = if id >= 34 {
+        (
+            format!("{} (red 5{})", tile_name(id), ["m", "p", "s"][id - 34]),
+            format!("the red-five inventory (red_fives) has {}", stock[id]),
+        )
+    } else if stock[id] < 4 {
+        (
+            tile_name(id),
+            format!(
+                "only {} plain {} exist beside {} red",
+                stock[id],
+                tile_name(id),
+                4 - stock[id]
+            ),
+        )
+    } else {
+        (tile_name(id), "only 4 exist".to_owned())
+    };
+    bail!("too many {name}: {}{total}, but {limit}", held.join(" + "))
+}
+
 fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     ensure!(
         (1..=MAX_HORIZON as u8).contains(&request.horizon),
@@ -239,10 +288,11 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     let hand = hand_with_aka(&request.hand).context("invalid hand")?;
     ensure!(
         count(&hand) == 14,
-        "discard analysis requires a closed 14-tile hand"
+        "discard analysis needs a closed 14-tile hand, one that has just drawn; got {} tiles",
+        count(&hand)
     );
     let visible = hand_with_aka(&request.visible).context("invalid visible tiles")?;
-    let indicators = hand_with_aka(&request.dora_indicators).context("invalid dora indicators")?;
+    let indicators = hand_with_aka(&request.dora_indicators).context("invalid dora_indicators")?;
     ensure!(
         count(&indicators) <= 5,
         "at most five dora indicators are allowed"
@@ -254,22 +304,19 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     }
     let mut available = [0; 37];
     for id in 0..37 {
-        let known = u16::from(hand[id]) + u16::from(visible[id]) + u16::from(indicators[id]);
-        ensure!(
-            known <= u16::from(stock[id]),
-            "too many known {} tiles for the configured red-five inventory; \
-             visible tiles must exclude the hand and dora indicators",
-            tile_name(id)
-        );
-        available[id] = stock[id] - known as u8;
+        let known = known_copies(id, &hand, &visible, &indicators, &stock)?;
+        available[id] = stock[id] - known;
     }
     let pool = if let Some(text) = &request.pool {
-        let pool = hand_with_aka(text).context("invalid unseen pool")?;
+        let pool = hand_with_aka(text).context("invalid pool")?;
         for id in 0..37 {
             ensure!(
                 pool[id] <= available[id],
-                "unseen pool has too many {} tiles after known tiles",
-                tile_name(id)
+                "pool has {} {} but only {} remain unseen beside the hand, visible \
+                 tiles and dora_indicators",
+                pool[id],
+                tile_name(id),
+                available[id]
             );
         }
         pool
@@ -278,7 +325,10 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     };
     ensure!(
         count(&pool) >= u16::from(request.horizon),
-        "unseen pool must contain at least as many tiles as the draw horizon"
+        "pool holds {} tile{}, fewer than the {} draws horizon asks for",
+        count(&pool),
+        if count(&pool) == 1 { "" } else { "s" },
+        request.horizon
     );
     let mut dora = [0; 34];
     for (id, n) in indicators.into_iter().enumerate() {
@@ -326,12 +376,18 @@ impl Engine {
 
     fn solve(&mut self, state: State) -> Result<Stats> {
         self.work += 1;
-        ensure!(
-            self.work <= self.budget,
-            "exact search exceeded max_work={}; reduce the horizon or increase \
-             the search budget. No partial discard ranking was returned",
-            self.budget
-        );
+        if self.work > self.budget {
+            let advice = if self.budget < MAX_WORK {
+                format!("lower horizon or raise max_work (at most {MAX_WORK})")
+            } else {
+                "lower horizon; max_work is already at its cap".to_owned()
+            };
+            bail!(
+                "exact search exceeded max_work={}; {advice}. No partial discard \
+                 ranking was returned",
+                self.budget
+            );
+        }
         if state.remaining == 0
             || shanten::calc_all(&plain(&state.hand), 4) >= state.remaining as i8
         {
@@ -342,7 +398,7 @@ impl Engine {
         }
         ensure!(
             self.cache.len() < 150_000,
-            "exact search reached its memory limit; reduce the horizon"
+            "exact search reached its memory limit; lower horizon"
         );
         let total = f64::from(count(&state.pool));
         let mut result = Stats::default();

@@ -209,6 +209,40 @@ fn invalid_requests_are_errors_not_panics_or_clamps() {
 }
 
 #[test]
+fn an_overfull_tile_names_where_its_copies_are() {
+    let mut r = request("234m456p678s22p45s1z", "", 1);
+    r.pool = None;
+    r.dora_indicators = "2222p".into();
+    let e = analyze(&r).unwrap_err().to_string();
+    assert!(e.contains("2p: hand 2 + dora_indicators 4 = 6"), "{e}");
+    assert!(!e.contains("red"), "{e}");
+    r.dora_indicators.clear();
+    r.hand = "234m400p678s22p45s1z".into();
+    let e = analyze(&r).unwrap_err().to_string();
+    assert!(e.contains("0p (red 5p): hand 2,"), "{e}");
+    r.hand = "123m456p78s1199s5z".into();
+    let e = analyze(&r).unwrap_err().to_string();
+    assert!(e.contains("got 13 tiles"), "{e}");
+}
+
+#[test]
+fn a_budget_at_its_cap_is_not_offered_as_the_way_out() {
+    let mut r = request("123m123p123s11z45s9m", "36s22z", 2);
+    r.max_work = 1;
+    assert!(
+        analyze(&r)
+            .unwrap_err()
+            .to_string()
+            .contains("raise max_work")
+    );
+    r.pool = None;
+    r.horizon = 4;
+    r.max_work = MAX_WORK;
+    let e = analyze(&r).unwrap_err().to_string();
+    assert!(e.contains("exceeded") && !e.contains("raise"), "{e}");
+}
+
+#[test]
 fn exhausted_budget_is_explicit_and_zero_win_is_valid() {
     let mut r = request("123m123p123s11z45s9m", "36s22z", 2);
     r.max_work = 1;

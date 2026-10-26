@@ -239,7 +239,10 @@ Reading the output:
                  default; --slack 1 turns it on)
   «1m:1»         an upgrade goal share: reachable only at the
                  parent's distance + 1, so pursuing it spends the
-                 slack budget";
+                 slack budget
+
+Exit status: 0 on success; 2 when the input is refused or the
+analysis cannot finish, with the reason after 'error:'.";
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, after_long_help = LEGEND)]
@@ -313,8 +316,8 @@ struct Args {
     /// Dora indicators, as tiles (e.g. --dora 3m5p). Without
     /// them the analysis is simply dora-blind: every plan is
     /// valued as if it held none
-    #[arg(long)]
-    dora: Option<String>,
+    #[arg(long, value_parser = parse_indicators)]
+    dora: Option<Indicators>,
 
     /// Value the hand as one you intend to open. Costs the
     /// riichi han the closed assumption grants, and scores the
@@ -327,12 +330,12 @@ struct Args {
     /// not candidates: the analysis is blind to them rather than
     /// guessing which wind scores. --fractal cannot be blind to
     /// winds: it assumes seat S and round E, and says so
-    #[arg(long)]
-    seat: Option<String>,
+    #[arg(long, value_parser = parse_wind)]
+    seat: Option<u8>,
 
     /// Round wind (E/S/W/N), as --seat
-    #[arg(long)]
-    round: Option<String>,
+    #[arg(long, value_parser = parse_wind)]
+    round: Option<u8>,
 
     /// Rank the hand's readings by what they are worth rather
     /// than by speed alone: one list of every way to read the
@@ -372,6 +375,40 @@ struct Args {
 
     #[command(flatten)]
     fractal: riichi_cli_tools::discard_ev::Options,
+}
+
+/// `--seat` and `--round`: one wind, as its tile id.
+fn parse_wind(text: &str) -> Result<u8, String> {
+    const EXPECTED: &str = "expected one wind: E, S, W, N or 1z-4z";
+    let counts = hand(text).map_err(|e| format!("{EXPECTED} ({e})"))?;
+    match (27..31).find(|&t| counts[t] > 0) {
+        Some(t) if counts.iter().sum::<u8>() == 1 => Ok(t as u8),
+        _ => Err(EXPECTED.to_owned()),
+    }
+}
+
+/// `--dora`: the indicators as written, and as tiles.
+#[derive(Debug, Clone)]
+struct Indicators {
+    text: String,
+    tiles: Vec<u8>,
+}
+
+fn parse_indicators(text: &str) -> Result<Indicators, String> {
+    let counts = hand(text).map_err(|e| format!("expected tiles, e.g. 3m5p ({e})"))?;
+    let tiles: Vec<u8> = (0..34_u8)
+        .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
+        .collect();
+    if tiles.len() > 5 {
+        return Err(format!(
+            "{} indicators given; there are at most five",
+            tiles.len()
+        ));
+    }
+    Ok(Indicators {
+        text: text.to_owned(),
+        tiles,
+    })
 }
 
 /// One entry of the `--score` list. The entries are
@@ -664,25 +701,16 @@ fn value_goals(
     args: &Args,
     opts: RenderOpts,
 ) -> Result<Vec<ValueGoal>, String> {
-    let wind = |name: &Option<String>| -> Option<u8> {
-        let counts = hand(name.as_deref()?).ok()?;
-        (27..31).find(|&t| counts[t as usize] > 0)
-    };
     let ctx = Context {
         closed: !args.open,
-        seat: wind(&args.seat),
-        round: wind(&args.round),
+        seat: args.seat,
+        round: args.round,
     };
     let closed = ctx.closed;
     let dora_indicators: Vec<u8> = args
         .dora
-        .as_deref()
-        .and_then(|s| hand(s).ok())
-        .map(|counts| {
-            (0..34_u8)
-                .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
-                .collect()
-        })
+        .as_ref()
+        .map(|d| d.tiles.clone())
         .unwrap_or_default();
     let forced = forced_yaku(args, ctx, tehai, &opts.live, mg, pg)?;
 
@@ -853,7 +881,7 @@ fn value_goals(
 fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
     let context = [
         Some(if args.open { "open" } else { "closed, riichi" }.to_owned()),
-        args.dora.as_ref().map(|d| format!("dora {d}")),
+        args.dora.as_ref().map(|d| format!("dora {}", d.text)),
     ]
     .into_iter()
     .flatten()
@@ -2105,27 +2133,47 @@ fn format_dist_suffix(dist: u8) -> String {
     }
 }
 
+/// The flags among `ids` typed on the command line, as typed.
+fn given_flags(matches: &clap::ArgMatches, ids: &[&str]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|id| format!("--{}", id.replace('_', "-")))
+        .collect()
+}
+
+/// The refusal for --fractal's own flags given without it.
+fn stray_fractal_flags(matches: &clap::ArgMatches) -> Option<String> {
+    if matches.get_flag("fractal") {
+        return None;
+    }
+    let stray = given_flags(matches, &riichi_cli_tools::discard_ev::FRACTAL_ONLY);
+    let verb = if stray.len() == 1 { "needs" } else { "need" };
+    (!stray.is_empty()).then(|| format!("{} {verb} --fractal", stray.join(", ")))
+}
+
 fn main() {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Some(stray) = stray_fractal_flags(&matches) {
+        fail(&stray);
+    }
 
     if args.fractal.fractal {
         // The plan tree's flags have nothing to act on here, and
         // --turn's draws left would compete with --horizon.
-        let ignored: Vec<String> = [
-            "turn",
-            "mode",
-            "flat",
-            "all_views",
-            "score",
-            "no_score",
-            "slack",
-            "yaku_slack",
-        ]
-        .into_iter()
-        .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
-        .map(|id| format!("--{}", id.replace('_', "-")))
-        .collect();
+        let ignored = given_flags(
+            &matches,
+            &[
+                "turn",
+                "mode",
+                "flat",
+                "all_views",
+                "score",
+                "no_score",
+                "slack",
+                "yaku_slack",
+            ],
+        );
         if !ignored.is_empty() {
             eprintln!(
                 "Note: {} ignored: --fractal ranks discards rather than drawing \
@@ -2136,31 +2184,37 @@ fn main() {
         match riichi_cli_tools::discard_ev::run(
             &args.hand,
             &args.fractal,
-            args.dora.as_deref(),
-            args.seat.as_deref(),
-            args.round.as_deref(),
+            args.dora.as_ref().map(|d| d.text.as_str()),
+            args.seat,
+            args.round,
         ) {
             Ok(report) => println!("{report}"),
-            Err(error) => {
-                eprintln!("Cannot analyze discards: {error}");
-                std::process::exit(1);
-            }
+            Err(error) => fail(&error),
         }
         return;
     }
 
-    let tehai = match hand(&args.hand) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error parsing hand: {e}");
-            std::process::exit(1);
-        }
-    };
-
+    let tehai =
+        hand(&args.hand).unwrap_or_else(|e| fail(&format!("invalid hand {:?}: {e}", args.hand)));
     let count: u8 = tehai.iter().sum();
+    if count == 0 {
+        fail("the hand is empty");
+    }
+    if count > 14 {
+        fail(&format!("got {count} tiles; a hand holds at most 14"));
+    }
     let (default_mg, default_pg) = default_goal(count);
     let mg = args.mg.unwrap_or(default_mg);
     let pg = args.pg.unwrap_or(default_pg);
+    // One tile over the hand is the most it can hold after a draw.
+    let needed = 3 * mg + 2 * pg;
+    if needed > count + 1 {
+        fail(&format!(
+            "a goal of {mg} mentsu + {pg} pair needs {needed} tiles, but a {count}-tile \
+             hand holds at most {} after a draw",
+            count + 1
+        ));
+    }
 
     let style = if args.flat {
         ViewStyle::Flat
@@ -2236,10 +2290,7 @@ fn main() {
 
     let goals = match value_goals(&tehai, root, mg, pg, style, &args, opts) {
         Ok(goals) => goals,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => fail(&e),
     };
     if opts.mode == Mode::Shape {
         render_shape_readings(&mut out, &goals, &args, opts);
@@ -2247,6 +2298,13 @@ fn main() {
         render_readings(&mut out, &goals, &args, opts);
     }
     print!("{out}");
+}
+
+/// Every refusal ends the same way, as clap's own do: `error:`
+/// and exit status 2.
+fn fail(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4816,6 +4874,26 @@ mod tests {
             assert!(Args::try_parse_from(full).is_err(), "{argv:?}");
         }
         assert!(Args::try_parse_from(["analyze_hand", "123m", "--turn", "18"]).is_ok());
+    }
+
+    #[test]
+    fn fractal_flags_need_fractal_even_beside_value() {
+        let stray = |argv: &[&str]| {
+            let argv = ["analyze_hand", "123m"]
+                .into_iter()
+                .chain(argv.iter().copied());
+            stray_fractal_flags(&Args::command().try_get_matches_from(argv).unwrap())
+        };
+        assert_eq!(
+            stray(&["--value", "--horizon", "3"]).as_deref(),
+            Some("--horizon needs --fractal")
+        );
+        assert_eq!(
+            stray(&["--open", "--json", "--no-red-fives"]).as_deref(),
+            Some("--json, --no-red-fives need --fractal")
+        );
+        assert_eq!(stray(&["--fractal", "--json"]), None);
+        assert_eq!(stray(&["--value"]), None);
     }
 
     #[test]
