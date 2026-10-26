@@ -2,9 +2,10 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::shanten;
 use riichi::algo::structure::{
-    Block, GoalShape, Node, PlainShape, Plan, PlanScorer, TileGroup, View, ViewStyle,
-    analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent, enumerate_plans_multi,
-    node_wait_equivalent, shape_completion, shape_distance, shape_stats_with_live, unseen_of,
+    Block, GoalShape, MAX_EXACT_DISTANCE, Node, PlainShape, Plan, PlanScorer, TileGroup, View,
+    ViewStyle, analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent,
+    enumerate_plans_multi, node_wait_equivalent, shape_completion, shape_distance,
+    shape_stats_with_live, unseen_of,
 };
 use riichi::algo::yaku::{
     Arrangement, Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
@@ -179,11 +180,20 @@ Reading the output:
   ev=N           the hand's own odds of arriving, split between
                  the readings by their relative completion and
                  multiplied by what each pays. The readings of
-                 the hand as it stands therefore sum to the
-                 figure in the header. Every price is a floor:
-                 no --dora means no dora, ryanpeiko is not
-                 modelled at all, calls are not modelled so an
-                 open hand's odds are the closed ones, and pinfu
+                 the hand as it stands that the list shows
+                 therefore sum to the figure in the header.
+                 Prices are a non-dealer ron at 30 fu, and every
+                 one is a floor: no --dora means no dora; fu
+                 above 30 is not counted; menzen tsumo, ippatsu,
+                 ura dora, double riichi and the situational yaku
+                 (haitei, houtei, rinshan, chankan) are not
+                 counted; chiitoitsu, kokushi and every yakuman
+                 are not modelled, nor are sanankou, sankantsu,
+                 shousangen or honroutou, so a closed toitoi is
+                 understated by at least sanankou's 2 han;
+                 ryanpeiko is credited only as its two iipeiko
+                 (2 han, not 3); calls are not modelled so an
+                 open hand's odds are the closed ones; and pinfu
                  is credited on its blocks alone because the
                  two-sided wait is not modelled. 'ev=0*' is a
                  floor rather than a measurement: the completion
@@ -192,7 +202,8 @@ Reading the output:
                  hand at 4-shanten or worse) instead of guessing,
                  so those readings are unranked among themselves
                  and sort below every reading that was actually
-                 scored.
+                 scored. A reading that needs more draws than
+                 are left is an exact ev=0, with no star.
                  Off unless --value is passed: by default the
                  tool ranks on speed alone and shows the hand's
                  own plan tree, and a hand shorter than 13
@@ -616,6 +627,13 @@ impl ValueGoal {
     fn ev(&self) -> Option<f64> {
         Some(self.odds? * f64::from(self.points))
     }
+
+    /// Whether this goal's zero odds are a floor; see
+    /// [`unscored`].
+    fn floored(&self, horizon: u8) -> bool {
+        self.odds
+            .is_some_and(|odds| unscored(odds, self.distance, horizon))
+    }
 }
 
 /// The odds that a goal is reached within the horizon, as one
@@ -980,10 +998,10 @@ impl Row<'_> {
     /// Whether this reading's odds are a floor rather than a
     /// measurement. `completion_prob` returns an honest zero
     /// past [`MAX_EXACT_DISTANCE`] rather than an optimistic
-    /// estimate, so zero odds mean "not scored", not
-    /// "impossible".
+    /// estimate, so zero odds there mean "not scored", not
+    /// "impossible"; see [`unscored`].
     fn floored(&self) -> bool {
-        self.price().odds == 0.
+        self.price().floored
     }
 }
 
@@ -1046,6 +1064,7 @@ fn priced_arrangements<'a>(
                         .sum::<f64>(),
                 outcomes,
                 odds,
+                floored: unscored(odds, arrangement.cost, opts.horizon),
             };
             (arrangement, price)
         })
@@ -1581,10 +1600,12 @@ fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>, opts: RenderOpts) ->
 fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
     let mut odds = 0.;
     let mut ev = 0.;
+    let mut floored = false;
     let mut outcomes: Vec<Outcome> = Vec::new();
     for price in prices {
         odds += price.odds;
         ev += price.ev;
+        floored |= price.floored;
         for outcome in &price.outcomes {
             let weight = outcome.share * price.odds;
             match outcomes.iter_mut().find(|o| o.yaku == outcome.yaku) {
@@ -1620,7 +1641,12 @@ fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
             tiles: Vec::new(),
         });
     }
-    Price { outcomes, odds, ev }
+    Price {
+        outcomes,
+        odds,
+        ev,
+        floored: floored && odds == 0.,
+    }
 }
 
 /// What aiming at a goal is worth: its readings together.
@@ -1685,16 +1711,16 @@ fn suppressed(goals: &[ValueGoal], landed: &[Yaku], yaku: Yaku, distance: u8) ->
     shown || implied
 }
 
-/// The hand's own odds of arriving, spread over its readings:
-/// the figure every reading of it sums to.
-fn hand_ev(plain: Option<&GoalPlans>) -> f64 {
-    plain.map_or(0., |g| {
-        g.exact
-            .iter()
-            .filter_map(|e| e.price.as_ref())
-            .map(|p| p.ev)
-            .sum()
-    })
+/// What the readings of the hand as it stands that the list
+/// actually shows are worth together: the figure in the header.
+/// Summed over the rows that survive [`drop_undeclinable`], so
+/// a reading the list drops as unplayable does not count toward
+/// a total the listed ones are said to add up to.
+fn hand_ev(rows: &[Row]) -> f64 {
+    rows.iter()
+        .filter(|row| matches!(row, Row::Plan { goal, .. } if goal.yaku.is_none()))
+        .map(Row::ev)
+        .sum()
 }
 
 /// A yaku goal as the shape tree shows it.
@@ -1737,7 +1763,7 @@ impl ShapeGoal<'_> {
             .as_ref()
             .and_then(|root| root.goals.first().copied())
             .unwrap_or((0, 0));
-        let ev = if self.goal.odds == Some(0.) {
+        let ev = if self.goal.floored(opts.horizon) {
             format!("ev={:.0}*", self.ev)
         } else {
             format!("ev={:.0}", self.ev)
@@ -1788,7 +1814,12 @@ fn render_shape_goal(
 /// The one-line head of a goal under the shape tree: its name,
 /// what it throws away, how far off it is, and what aiming at
 /// it is worth.
-fn shape_goal_header(goal: &ValueGoal, ev: f64, top: Option<&Outcome>, opts: RenderOpts) -> String {
+///
+/// `price` is its readings together, so the heading names every
+/// way the goal can finish with the share landing there, as a
+/// goal's row does in the plan list. Its odds are the goal's
+/// own, one whole-hand number, which its readings divide.
+fn shape_goal_header(goal: &ValueGoal, ev: f64, price: Option<&Price>, opts: RenderOpts) -> String {
     let style = opts.color;
     let name = goal.yaku.map_or_else(|| "plain".to_owned(), Yaku::name);
     let mut lead = reading_lead(goal, opts);
@@ -1813,7 +1844,7 @@ fn shape_goal_header(goal: &ValueGoal, ev: f64, top: Option<&Outcome>, opts: Ren
     let odds = goal
         .odds
         .map_or_else(|| "p=-".to_owned(), |o| format!("p={:.1}%", o * 100.));
-    let ev = if goal.odds == Some(0.) {
+    let ev = if goal.floored(opts.horizon) {
         format!("ev={ev:.0}*")
     } else {
         format!("ev={ev:.0}")
@@ -1825,9 +1856,11 @@ fn shape_goal_header(goal: &ValueGoal, ev: f64, top: Option<&Outcome>, opts: Ren
         style.neutral(format_shanten(goal.distance.into())),
         style.neutral(odds),
         style.emphasis(ev),
-        style.neutral(top.map_or_else(
+        style.neutral(price.map_or_else(
             || "no reading to price".to_owned(),
-            |o| o.describe(goal.pricing.map_or_else(Context::default, |p| p.ctx)),
+            |price| {
+                describe_outcomes(price, goal.pricing.map_or_else(Context::default, |p| p.ctx))
+            },
         )),
     )
 }
@@ -1866,14 +1899,19 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
             .filter_map(|e| e.price.as_ref())
             .map(|p| p.ev)
             .sum();
-        let top = entry.exact.first().and_then(|e| e.price.as_ref());
+        let prices: Vec<&Price> = entry
+            .exact
+            .iter()
+            .filter_map(|e| e.price.as_ref())
+            .collect();
+        let price = (!prices.is_empty()).then(|| combined_price(prices.into_iter()));
         subs.push(ShapeGoal {
             tiles: goal
                 .root
                 .as_ref()
                 .map(|r| r.tiles.clone())
                 .unwrap_or_default(),
-            header: shape_goal_header(goal, ev, top.map(Price::best), opts),
+            header: shape_goal_header(goal, ev, price.as_ref(), opts),
             readings: Vec::new(),
             ev,
             goal,
@@ -1894,10 +1932,10 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
         if !goal.forced && ev < bar {
             continue;
         }
-        let top = priced.first().map(|r| r.price.best());
+        let price = (!priced.is_empty()).then(|| combined_price(priced.iter().map(|r| &r.price)));
         subs.push(ShapeGoal {
             tiles: Vec::new(),
-            header: shape_goal_header(goal, ev, top, opts),
+            header: shape_goal_header(goal, ev, price.as_ref(), opts),
             readings: priced,
             ev,
             goal,
@@ -1907,13 +1945,15 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
     // Best first, and a goal whose odds are a floor rather than
     // a measurement below every goal that was actually scored.
     subs.sort_by(|a, b| {
-        let floored = |s: &ShapeGoal| s.goal.odds == Some(0.);
+        let floored = |s: &ShapeGoal| s.goal.floored(opts.horizon);
         floored(a)
             .cmp(&floored(b))
             .then_with(|| b.ev.total_cmp(&a.ev))
     });
-    let hand_ev = hand_ev(plain);
-    let floored = subs.iter().any(|s| s.goal.odds == Some(0.));
+    // The figure the plan list's readings of the hand add up
+    // to, so the two modes quote one header.
+    let hand_ev = hand_ev(&reading_rows(&scored, goals, opts));
+    let floored = subs.iter().any(|s| s.goal.floored(opts.horizon));
     let _ = writeln!(
         out,
         "{}{}",
@@ -1948,19 +1988,23 @@ fn group_holds(tg: &TileGroup, tiles: &[u8]) -> bool {
     })
 }
 
-fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: RenderOpts) {
-    let scored = scored_goals(goals, opts);
-
+/// The rows of the reading list, before ordering: the readings
+/// of the hand as it stands, then every goal the bar admits, with
+/// the unplayable ones dropped.
+fn reading_rows<'a>(
+    scored: &'a [GoalPlans<'a>],
+    goals: &'a [ValueGoal],
+    opts: RenderOpts,
+) -> Vec<Row<'a>> {
     let plain = scored.iter().find(|g| g.goal.yaku.is_none());
     let bar = reading_bar(plain);
-    let hand_ev = hand_ev(plain);
     let landed = certain_yaku(plain);
 
     let mut rows: Vec<Row> = Vec::new();
     if let Some(entry) = plain {
         expand(entry, &mut rows);
     }
-    for entry in &scored {
+    for entry in scored {
         let goal = entry.goal;
         let Some(yaku) = goal.yaku else {
             continue;
@@ -2009,6 +2053,14 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
         }
     }
     drop_undeclinable(&mut rows, opts);
+    rows
+}
+
+fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: RenderOpts) {
+    let scored = scored_goals(goals, opts);
+    let plain = scored.iter().find(|g| g.goal.yaku.is_none());
+    let mut rows = reading_rows(&scored, goals, opts);
+    let hand_ev = hand_ev(&rows);
     // A reading past the distance the odds are scored to has an
     // ev of zero that is a floor rather than a measurement, so
     // it cannot be ranked against a reading that was actually
@@ -2428,6 +2480,9 @@ struct Price {
     /// times its share of them.
     odds: f64,
     ev: f64,
+    /// Whether zero odds are a floor rather than a measurement;
+    /// see [`unscored`].
+    floored: bool,
 }
 
 impl Price {
@@ -2441,14 +2496,26 @@ impl Price {
     /// measurement: past [`MAX_EXACT_DISTANCE`] the completion
     /// recursion returns an honest zero instead of an estimate,
     /// and a bare `ev=0` there reads as a verdict when it is
-    /// only a refusal to guess.
+    /// only a refusal to guess. A zero for a reading that cannot
+    /// finish in the draws left is a verdict, and is not
+    /// starred.
     fn format_ev(&self) -> String {
-        if self.odds == 0. {
+        if self.floored {
             format!("ev={:.0}*", self.ev)
         } else {
             format!("ev={:.0}", self.ev)
         }
     }
+}
+
+/// Whether zero odds for a reading `distance` tiles away are a
+/// floor rather than a measurement. The completion recursion
+/// answers zero in two cases: the reading needs more draws than
+/// are left, which is exact, and it is further out than
+/// [`MAX_EXACT_DISTANCE`], which is a refusal to guess. Only the
+/// second is unscored.
+fn unscored(odds: f64, distance: u8, horizon: u8) -> bool {
+    odds == 0. && distance > MAX_EXACT_DISTANCE && distance <= horizon
 }
 
 impl Outcome {
@@ -2833,8 +2900,14 @@ fn outcomes_of(
     let pay = |set: &[Yaku], share: f64| {
         let han: u8 = set.iter().map(|y| y.han(ctx)).sum::<u8>() + u8::from(ctx.closed) + dora;
         let scores = ctx.closed || !set.is_empty();
+        // One canonical order, so the same yaku reached in a
+        // different order are recognised as one outcome by
+        // [`merge_outcomes`] and [`combined_price`], and always
+        // read the same way.
+        let mut yaku = set.to_vec();
+        yaku.sort_unstable();
         Outcome {
-            yaku: set.to_vec(),
+            yaku,
             han,
             points: if scores { points(han) } else { 0 },
             dora,
@@ -3080,6 +3153,7 @@ fn scored_plans(
         let share = if total > 0. { entry.odds / total } else { 0. };
         let odds = pricing.hand_odds * share;
         let outcomes = outcomes_of(&cells, &yaku, pricing, opts, &kept, odds, &mut valuer);
+        let distance = plan_distance(plan).saturating_add(price.extra_draws());
         entry.price = Some(Price {
             ev: odds
                 * outcomes
@@ -3088,6 +3162,7 @@ fn scored_plans(
                     .sum::<f64>(),
             outcomes,
             odds,
+            floored: unscored(odds, distance, opts.horizon),
         });
     }
     exact.sort_by(|a, b| {
@@ -3204,6 +3279,19 @@ fn render_group(
         };
         let plan_upgrades = opts.slack > 0 && (committed.is_some() || opts.budget > 0);
         let plan_views = visible_views(tg, opts.all_views, committed, plan_upgrades);
+        // A group already complete in its share has nothing left
+        // to arrive: its plans are namings of the same finished
+        // tiles, so they are listed but not priced — dividing the
+        // row's odds between them would invent a choice, and
+        // each would only repeat the reading's distance.
+        let complete = committed.is_some_and(|(m, p)| {
+            let mut counts = [0_u8; 34];
+            for &t in &tg.tiles {
+                counts[t as usize] += 1;
+            }
+            shape_distance(&counts, m, p) == 0
+        });
+        let price = price.filter(|_| !complete);
         render_group_plans(out, &plan_views, &goals, indent_level + 1, opts, price);
         return;
     }
@@ -4995,6 +5083,7 @@ mod tests {
                 .collect(),
             odds: share,
             ev: 0.,
+            floored: share == 0.,
         };
         let measured = describe_outcomes(&price(0.2, OUTCOMES_SHOWN + 1), east);
         assert!(measured.ends_with(" · 1 cheaper way (20%)"), "{measured}");
@@ -5340,5 +5429,79 @@ mod tests {
         let out = render_slack("334455m2367p789s", 4, 1, false, Mode::Shape, 1);
         assert!(out.contains("  [789s]\n"), "output:\n{out}");
         assert!(out.contains("[345m] [345m]\n"), "output:\n{out}");
+    }
+
+    #[test]
+    fn an_outcome_names_its_yaku_in_one_order() {
+        let out = value_report(&["345m3456p678s5577z"]);
+        assert!(out.contains("riichi+tanyao+pinfu"), "{out}");
+        assert!(!out.contains("pinfu+tanyao"), "{out}");
+    }
+
+    #[test]
+    fn the_header_counts_only_the_readings_the_list_keeps() {
+        // Some plain readings are dropped as narrower than
+        // another holding the same tiles; the header must not
+        // count them.
+        let out = plain_report(&["113557m2468p11z22z"]);
+        let header: f64 = {
+            let at = out.find("stands: ev=").unwrap() + 11;
+            let rest = &out[at..];
+            rest[..rest.find(']').unwrap()].parse().unwrap()
+        };
+        let rows = readings(&out);
+        let total: f64 = rows.iter().map(|r| ev_of(r)).sum();
+        let rounding = 0.5 * rows.len() as f64 + 1.;
+        assert!(
+            (total - header).abs() <= rounding,
+            "rows sum to {total}, header says {header}: {out}",
+        );
+        // Both modes quote the same figure, even where a goal's
+        // row is what drops a plain reading from the list.
+        let header_of = |out: &str| {
+            let at = out.find("stands: ev=").unwrap();
+            out[at..at + out[at..].find(']').unwrap()].to_owned()
+        };
+        let plan = value_report(&["113557m2468p11z22z"]);
+        let shape = shape_value_report(&["113557m2468p11z22z"]);
+        assert_eq!(header_of(&plan), header_of(&shape), "{plan}\n{shape}");
+    }
+
+    #[test]
+    fn a_shape_goal_heading_splits_its_outcomes() {
+        let out = shape_value_report(&["2345678p11z227s3m"]);
+        let pinfu = out.lines().find(|l| l.starts_with("pinfu:")).unwrap();
+        assert!(pinfu.contains("%) · "), "{pinfu}\n{out}");
+        assert!(pinfu.contains("ittsu"), "{pinfu}\n{out}");
+    }
+
+    #[test]
+    fn a_complete_group_lists_its_namings_unpriced() {
+        let out = value_report(&["2345678p11z227s3m"]);
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.trim() == "Group: 2345678p  2m")
+            .unwrap_or_else(|| panic!("{out}"));
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let below: Vec<&&str> = lines[at + 1..]
+            .iter()
+            .take_while(|l| indent(l) > indent(lines[at]))
+            .collect();
+        assert!(below.len() >= 2, "{out}");
+        assert!(below.iter().all(|l| !l.contains("p=")), "{out}");
+    }
+
+    #[test]
+    fn a_zero_that_is_exact_carries_no_star() {
+        // Two draws from home with one draw left: it cannot
+        // finish, which is a verdict, not a refusal to guess.
+        let out = value_report(&["2345678p11z227s3m", "--turn", "17"]);
+        assert!(!out.contains("ev=0*"), "{out}");
+        assert!(out.contains("ev=0 "), "{out}");
+        // Further out than the odds are scored, with draws to
+        // spare, is still a floor.
+        let out = value_report(&["1234789m147p25s1z"]);
+        assert!(out.contains("ev=0*"), "{out}");
     }
 }
