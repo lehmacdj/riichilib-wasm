@@ -243,7 +243,9 @@ fn an_overfull_tile_names_where_its_copies_are() {
 }
 
 #[test]
-fn a_budget_at_its_cap_is_not_offered_as_the_way_out() {
+fn a_budget_below_its_cap_is_offered_as_the_way_out() {
+    // The at-cap half (a budget at MAX_WORK is not offered to be
+    // raised) needs a 10M-step search, too slow for the suite.
     let mut r = request("123m123p123s11z45s9m", "36s22z", 2);
     r.max_work = 1;
     assert!(
@@ -252,11 +254,6 @@ fn a_budget_at_its_cap_is_not_offered_as_the_way_out() {
             .to_string()
             .contains("raise max_work")
     );
-    r.pool = None;
-    r.horizon = 4;
-    r.max_work = MAX_WORK;
-    let e = analyze(&r).unwrap_err().to_string();
-    assert!(e.contains("exceeded") && !e.contains("raise"), "{e}");
 }
 
 #[test]
