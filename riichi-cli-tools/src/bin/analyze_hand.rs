@@ -148,26 +148,36 @@ Reading the output:
                  own after the plain one. The same goals are offered
                  either way; only the showing differs
   Readings (--value)
-                 every way the hand can be read, in one list,
-                 best expected value first. A Plan row is one
-                 reading: its cells, then its shanten, its
-                 own odds of arriving (p=), what it pays (ev=)
+                 every goal the hand can aim at — the hand as it
+                 stands is one ('as it stands:') — ranked by
+                 what aiming at it is worth, each a heading over
+                 its readings. A heading gives the goal's cut
+                 and held blocks, its shanten, its odds (p=), its
+                 ev and every way it can finish; its ev is the sum
+                 of its readings, so it is the figure the list is
+                 ranked on and the reader can check. A Plan row is
+                 one reading: its cells, then its shanten, its
+                 share of its goal's odds (p=), what it pays (ev=)
                  and the yaku, riichi and dora that make up its
-                 han. A reading that aims at a yaku is a reading
-                 that throws more tiles away, so it appears in
-                 the same list with its discards as cut cells —
-                 there is no separate goal analysis, and the
-                 yaku a reading lands are in its credits rather
-                 than in a heading. Only the best reading and
-                 the best that throws nothing away unfold their
-                 groups into subtrees.
-  which goals   every row is a reading; a goal with nothing
-                 worth showing is left out rather than summarised
-                 on a line of its own, since a summary is not a
-                 reading and cannot be compared with one. A goal
-                 is shown when its readings together are worth at
-                 least as much as the *weakest* reading of the
-                 hand as it stands at the best shanten — the line
+                 han. Readings are ranked only within their goal:
+                 they are the ways one line can resolve, taken
+                 together, so a goal split many ways is not worth
+                 less for it, and a heading is never compared with
+                 a reading. (That is why headings came back after
+                 the list was made one flat list of readings: a
+                 summary row among readings outranked the rows
+                 that beat it, but here every rank key is a goal
+                 total.) A goal with a tree (tanyao, the flushes,
+                 yakuhai, ittsu, sanshoku, iipeiko) names the rest
+                 of the hand as the one group it commits
+                 (~11z  3m2345678p227s→4m+1p:4) and lists its
+                 readings only when it leads the list; the first
+                 reading of the first goal and of the hand as it
+                 stands unfold their groups into subtrees.
+  which goals   a goal with nothing worth showing is left out.
+                 A goal is shown when its readings together are
+                 worth at least as much as the *weakest* reading
+                 of the hand as it stands at the best shanten — the line
                  to beat is the cheapest thing already on offer,
                  not the dearest, so an expensive goal several
                  draws further out can still earn its place. It
@@ -661,43 +671,54 @@ fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
     )
 }
 
-/// A goal that throws tiles away, on one line: its discards,
-/// the blocks it holds back, and the rest of the hand as a
-/// single group committed to the share the goal wants of it.
-fn reduced_row(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
+/// A goal's heading in the reading list: its name, what it
+/// throws away and holds back, how far off it is, and what aiming
+/// at it is worth — its readings together, so the heading is the
+/// figure the list is ranked on and its readings below sum to it.
+///
+/// A goal with a tree also names the rest of the hand as the one
+/// group cell it commits, with that group's acceptance, since a
+/// tree goal's readings are listed only when it leads the list.
+fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
     let style = opts.color;
     let (goal, price) = (ranked.goal, &ranked.price);
-    let root = goal.root.as_ref().expect("a reduced row has a tree");
-    let entry = ranked.plans.expect("a reduced row has a tree");
-    let share = root.goals.first().copied().unwrap_or((0, 0));
-    let cell = format!(
-        "{}→{}",
-        format_tiles(&root.tiles),
-        format_share(
-            share,
-            shape_distance(&counts_of(&root.tiles), share.0, share.1)
-        )
-    );
-    let (acc, count) = entry
-        .price
-        .acceptance(&root.stats.acceptance, root.stats.acceptance_count);
+    let name = goal
+        .yaku
+        .map_or_else(|| "as it stands".to_owned(), Yaku::name);
+    let mut lead = reading_lead(goal, opts);
+    if let (Some(_), Some(root), Some(entry)) = (goal.yaku, goal.root.as_ref(), ranked.plans) {
+        let share = root.goals.first().copied().unwrap_or((0, 0));
+        let (acc, count) = entry
+            .price
+            .acceptance(&root.stats.acceptance, root.stats.acceptance_count);
+        let _ = write!(
+            lead,
+            "{}→{}  {}  ",
+            format_tiles(&root.tiles),
+            format_share(
+                share,
+                shape_distance(&counts_of(&root.tiles), share.0, share.1)
+            ),
+            format_acceptance("uke", &acc, count, style),
+        );
+    }
+    let outcomes = if ranked.readings.is_empty() {
+        "every reading is another goal's, listed there".to_owned()
+    } else {
+        describe_outcomes(price, ctx)
+    };
     format!(
-        "{DETAIL_LINE_INDENT}{} {}{}  {}  {}  {}  {}",
-        style.neutral("Plan:"),
-        reading_lead(goal, opts),
-        cell,
-        format_acceptance("uke", &acc, count, style),
+        "{} {}{}  {}  {}{}",
+        style.emphasis(format!("{name}:")),
+        lead,
         style.neutral(format!(
             "{}  p={:.1}%",
             format_shanten(goal.distance.into()),
             price.odds * 100.
         )),
         style.emphasis(format_ev(price)),
-        style.neutral(format!(
-            "{}{}",
-            describe_outcomes(price, ctx),
-            asked_for(goal)
-        )),
+        style.neutral(outcomes),
+        style.neutral(asked_for(goal)),
     )
 }
 
@@ -705,7 +726,7 @@ fn reduced_row(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
 /// it pays.
 fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
     let style = opts.color;
-    let Reading::Blocks { goal, reading, .. } = row else {
+    let Reading::Blocks { reading, .. } = row else {
         unreachable!("a blocks row is a block-constrained reading")
     };
     let arrangement = reading.merged[0];
@@ -740,11 +761,7 @@ fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
             price.odds * 100.
         )),
         style.emphasis(format_ev(price)),
-        style.neutral(format!(
-            "{}{}",
-            describe_outcomes(price, ctx),
-            asked_for(goal)
-        )),
+        style.neutral(describe_outcomes(price, ctx)),
     )
 }
 
@@ -991,46 +1008,27 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
     }
 }
 
-/// One row of the reading list: a reading, or a goal with a
-/// tree as the one row that stands for its readings.
-enum ListRow<'r, 'a> {
-    Reading(&'r Reading<'a>),
-    Reduced(&'r RankedGoal<'a>),
-    /// A goal asked for whose every reading is listed under
-    /// another goal.
-    Restated(&'r RankedGoal<'a>),
-}
-
-impl ListRow<'_, '_> {
-    fn price(&self) -> &Price {
-        match self {
-            Self::Reading(r) => r.price(),
-            Self::Reduced(g) | Self::Restated(g) => &g.price,
-        }
-    }
-}
-
+/// The reading list: every goal it offers, best total first —
+/// the hand as it stands among them — each a heading over its
+/// readings.
+///
+/// Goals are what is ranked, because a goal's readings are not
+/// rival lines: they are the ways one line can resolve, pursued
+/// together, so the choice is between goals ("stay put for 659,
+/// or rebuild for tanyao at 416"), and a goal split many ways is
+/// not thereby worth less. Readings are ranked only within their
+/// goal, where every one is a share of the same odds.
+///
+/// Two goals unfold their trees: the first, and the hand as it
+/// stands. A goal with a tree is otherwise its heading alone,
+/// which names its cut and the group it commits; the readings of
+/// the hand as it stands and of the block-constrained yaku, which
+/// have no tree to fold, are always listed.
 fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpts) {
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
-    let mut rows: Vec<ListRow> = Vec::new();
-    for g in &ranked.goals {
-        if g.goal.yaku.is_some() && g.plans.is_some() && !g.readings.is_empty() {
-            rows.push(ListRow::Reduced(g));
-        } else if g.readings.is_empty() {
-            rows.push(ListRow::Restated(g));
-        } else {
-            rows.extend(g.readings.iter().map(ListRow::Reading));
-        }
-    }
-    rows.sort_by(|a, b| {
-        let (a, b) = (a.price(), b.price());
-        a.floored
-            .cmp(&b.floored)
-            .then_with(|| b.ev.total_cmp(&a.ev))
-    });
     // A floored reading wears a star saying why it sorts last.
-    let floored = rows.iter().any(|r| r.price().floored);
+    let floored = ranked.goals.iter().any(|g| g.price.floored);
     let _ = writeln!(
         out,
         "{}{}",
@@ -1040,27 +1038,25 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
             ranked.hand_ev
         )),
     );
-    // Two readings unfold their groups: the best one, and the
-    // best that throws nothing away. Every row still names its
-    // cells, but a dozen of them each unfolding every group
-    // buries the comparison the list exists to support — and
-    // the hand as it stands has to be one of the two, or the
-    // reader loses the line they are already on.
-    let mut unfolded_plain = false;
-    for (rank, row) in rows.iter().enumerate() {
-        match row {
-            ListRow::Reading(Reading::Plan {
-                goal,
-                entry,
-                nodes,
-                plan,
-                price,
-            }) => {
-                let opts = RenderOpts {
-                    tree: entry.tree,
-                    ..opts
-                };
-                render_plan_row(
+    for (rank, g) in ranked.goals.iter().enumerate() {
+        let opts = RenderOpts {
+            tree: g.plans.map_or(opts.tree, |entry| entry.tree),
+            ..opts
+        };
+        let _ = writeln!(out, "{}", goal_heading(g, goals.ctx, opts));
+        let unfolds = rank == 0 || g.goal.yaku.is_none();
+        if g.plans.is_some() && !unfolds {
+            continue;
+        }
+        for (at, reading) in g.readings.iter().enumerate() {
+            match reading {
+                Reading::Plan {
+                    goal,
+                    entry,
+                    nodes,
+                    plan,
+                    price,
+                } => render_plan_row(
                     out,
                     nodes,
                     plan,
@@ -1072,69 +1068,37 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                         price: Some(price),
                         lead: reading_lead(goal, opts),
                         ctx: Some(&entry.price),
-                        note: asked_for(goal),
-                        subtrees: {
-                            let plain_first = goal.yaku.is_none() && !unfolded_plain;
-                            unfolded_plain |= goal.yaku.is_none();
-                            rank == 0 || plain_first
-                        },
+                        note: "",
+                        subtrees: at == 0,
                         out_of_reach: false,
                     },
-                );
-            }
-            ListRow::Reading(reading) => {
-                let _ = writeln!(out, "{}", blocks_row(reading, goals.ctx, opts));
-            }
-            ListRow::Reduced(g) => {
-                let entry = g.plans.expect("a reduced row has a tree");
-                let opts = RenderOpts {
-                    tree: entry.tree,
-                    ..opts
-                };
-                let _ = writeln!(out, "{}", reduced_row(g, goals.ctx, opts));
-                // Only the leaders unfold, as with any other
-                // row: the cell names its tiles and its share,
-                // which is enough to compare goals by.
-                if rank == 0 {
-                    let root = g.goal.root.as_ref().expect("a reduced row has a tree");
-                    for &share in &root.goals {
-                        render_group(out, root, 1, opts, Some(share), Some(&entry.price), &[]);
-                    }
+                ),
+                Reading::Blocks { .. } => {
+                    let _ = writeln!(out, "{}", blocks_row(reading, goals.ctx, opts));
                 }
             }
-            ListRow::Restated(g) => {
-                let name = g.goal.yaku.map_or_else(|| "plain".to_owned(), Yaku::name);
-                let _ = writeln!(
+        }
+        if g.goal.yaku.is_some() {
+            continue;
+        }
+        // Upside last, and only for the hand as it stands. A
+        // slack plan is not a reading competing for the top of
+        // the list — it is a draw the readings above it all miss,
+        // and what it would turn the hand into. It carries no
+        // price for the same reason: it is not a hand you can
+        // have yet.
+        if let Some(entry) = g.plans {
+            for (vi, plan) in upside_plans(&entry.per_view) {
+                render_plan_row(
                     out,
-                    "{DETAIL_LINE_INDENT}{}",
-                    opts.color.neutral(format!(
-                        "{name}: every reading is another goal's, listed there{}",
-                        asked_for(g.goal)
-                    ))
+                    &entry.views[vi].nodes,
+                    plan,
+                    &[plan.goal],
+                    1,
+                    opts,
+                    RowExtras::none(),
                 );
             }
-        }
-    }
-    // Upside last, and only for the hand as it stands. A slack
-    // plan is not a reading competing for the top of the list —
-    // it is a draw the readings above it all miss, and what it
-    // would turn the hand into. It carries no price for the
-    // same reason: it is not a hand you can have yet.
-    if let Some(entry) = valued.plain() {
-        let opts = RenderOpts {
-            tree: entry.tree,
-            ..opts
-        };
-        for (vi, plan) in upside_plans(&entry.per_view) {
-            render_plan_row(
-                out,
-                &entry.views[vi].nodes,
-                plan,
-                &[plan.goal],
-                1,
-                opts,
-                RowExtras::none(),
-            );
         }
     }
 }
@@ -2470,7 +2434,8 @@ mod tests {
                 .chain(std::iter::once("--value")),
         );
         let tehai = hand(&args.hand).unwrap();
-        let opts = test_opts(&tehai, false, mode, 0, Score::default());
+        let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
+        opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
         let situation = situation(&args, ViewStyle::Refined);
         let root = hand_tree(
             &tehai,
@@ -2496,6 +2461,14 @@ mod tests {
     /// The expanded reading rows of a report, best first.
     fn readings(out: &str) -> Vec<&str> {
         out.lines().filter(|l| l.starts_with("  Plan:")).collect()
+    }
+
+    /// The goal headings of a report, best first.
+    fn headings(out: &str) -> Vec<&str> {
+        out.lines()
+            .skip(1)
+            .filter(|l| !l.starts_with(' ') && !l.is_empty())
+            .collect()
     }
 
     /// The plan rows nested inside an expanded reading.
@@ -2659,6 +2632,25 @@ mod tests {
     }
 
     #[test]
+    fn each_goal_heads_its_readings_and_is_ranked_on_their_sum() {
+        let out = value_report(&["345m3456p678s5577z"]);
+        let heads = headings(&out);
+        assert!(heads[0].starts_with("as it stands: tenpai"), "{out}");
+        assert!(heads[1].starts_with("tanyao:"), "{out}");
+        // The heading is the sum of the rows below it.
+        let lines: Vec<&str> = out.lines().collect();
+        let below: f64 = lines[2..]
+            .iter()
+            .take_while(|l| l.starts_with(' '))
+            .filter(|l| l.starts_with("  Plan:"))
+            .map(|l| ev_of(l))
+            .sum();
+        assert!((ev_of(heads[0]) - below).abs() <= 1., "{out}");
+        // Every row keeps its own distance.
+        assert!(readings(&out).iter().all(|r| r.contains("tenpai")), "{out}");
+    }
+
+    #[test]
     fn a_goal_is_one_row_over_a_group_of_its_own() {
         // chinitsu resolves fifteen ways, and listing all
         // fifteen at the top puts the ways of resolving one
@@ -2666,9 +2658,9 @@ mod tests {
         // cut and the rest of the hand as one group; the
         // fifteen are that group's plans.
         let out = value_report(&["12345678m99m11p5s"]);
-        let rows: Vec<&str> = readings(&out)
+        let rows: Vec<&str> = headings(&out)
             .into_iter()
-            .filter(|r| r.contains("chinitsu"))
+            .filter(|r| r.starts_with("chinitsu"))
             .collect();
         assert_eq!(rows.len(), 1, "{out}");
         assert!(rows[0].contains("~11p5s"), "{out}");
@@ -2732,13 +2724,13 @@ mod tests {
         // it is worth is in the readings that take it when it
         // comes — including which tile brings it.
         let out = value_report(&["1113999m1117999s"]);
-        for line in out.lines().skip(1).filter(|l| !l.trim().is_empty()) {
-            let head = line.trim_start();
-            assert!(
-                head.starts_with("Plan:") || head.starts_with("Group:"),
-                "every row is a reading, not a summary: {out}"
-            );
-        }
+        assert_eq!(
+            headings(&out),
+            out.lines()
+                .filter(|l| l.starts_with("as it stands:"))
+                .collect::<Vec<_>>(),
+            "junchan is no goal of its own: {out}"
+        );
         let row = readings(&out)
             .into_iter()
             .find(|r| r.contains("1113m"))
@@ -2806,9 +2798,9 @@ mod tests {
         // tree. Reading the acceptance off the tree alone would
         // say the hand accepts nothing.
         let out = value_report(&["123m456m78m234p55s", "--yaku", "ittsu(m)"]);
-        let row = readings(&out)
+        let row = headings(&out)
             .into_iter()
-            .find(|r| r.contains("789m"))
+            .find(|r| r.starts_with("ittsu(m)"))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(
             row.contains("uke=9m\u{d7}4"),
@@ -3002,9 +2994,9 @@ mod tests {
         // reading covers the same thirteen tiles as the rows it
         // is being compared against.
         let out = value_report(&["3m5s123456789p11z", "--yaku", "honitsu(p)"]);
-        let honitsu = readings(&out)
+        let honitsu = headings(&out)
             .into_iter()
-            .find(|l| l.contains("honitsu"))
+            .find(|l| l.starts_with("honitsu"))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(honitsu.contains("~3m5s"), "{out}");
     }
@@ -3161,9 +3153,9 @@ mod tests {
             "chinitsu is far too distant to volunteer"
         );
         let forced = value_report(&[hand_str, "--yaku", "chinitsu(p)"]);
-        let rows: Vec<&str> = readings(&forced)
+        let rows: Vec<&str> = headings(&forced)
             .into_iter()
-            .filter(|r| r.contains("chinitsu(p)"))
+            .filter(|r| r.starts_with("chinitsu(p)"))
             .collect();
         assert!(!rows.is_empty(), "{forced}");
         // Eight draws out its odds are a floor rather than a
@@ -3830,7 +3822,7 @@ mod tests {
 
     #[test]
     fn a_complete_group_lists_its_namings_unpriced() {
-        let out = value_report(&["2345678p11z227s3m"]);
+        let out = value_report(&["2345678p11z22s79s"]);
         let lines: Vec<&str> = out.lines().collect();
         let at = lines
             .iter()

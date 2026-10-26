@@ -474,3 +474,38 @@ fn both_views_of_the_list_offer_the_goals_one_selection_admits() {
     let total: f64 = iipeiko.readings.iter().map(Reading::ev).sum();
     assert!((iipeiko.ev() - total).abs() < 1e-9);
 }
+
+#[test]
+fn goals_are_ranked_on_their_totals_and_a_total_is_its_readings() {
+    // The hand is one discard from a shanpon worth 659 in all; a
+    // 3-shanten tanyao rebuild is worth 416. Ranked on single
+    // readings the rebuild led, since each shanpon reading is
+    // half the hand's worth.
+    let goals = goals("345m3456p678s5577z", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert_eq!(ranked.goals[0].goal.yaku, None);
+    assert_eq!(ranked.goals[1].goal.yaku, Some(Yaku::Tanyao));
+    let best_single = ranked.plain().unwrap().readings[0].ev();
+    assert!(ranked.goals[1].ev() > best_single);
+    for pair in ranked.goals.windows(2) {
+        assert!(pair[0].price.floored || pair[0].ev() >= pair[1].ev());
+    }
+    for g in &ranked.goals {
+        let total: f64 = g.readings.iter().map(Reading::ev).sum();
+        assert!((g.ev() - total).abs() < 1e-9, "{:?}", g.goal.yaku);
+    }
+    // And the other way: pinfu split fifteen ways is worth more
+    // than tanyao in one piece.
+    let goals = self::goals("2345678p11z227s3m", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let at = |yaku| {
+        ranked
+            .goals
+            .iter()
+            .position(|g| g.goal.yaku == Some(yaku))
+            .unwrap()
+    };
+    assert!(at(Yaku::Pinfu) < at(Yaku::Tanyao));
+}
