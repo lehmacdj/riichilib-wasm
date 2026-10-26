@@ -1,8 +1,7 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::plan_view::{
-    TreeOpts, committed_needs_expansion, committed_single_block, fold_interchangeable, group_holds,
-    holds_complete, plain_role, plan_cells, row_cells, upside_plans,
+    TreeOpts, committed_single_block, fold_interchangeable, group_holds, plain_role, upside_plans,
 };
 use riichi::algo::shanten;
 use riichi::algo::structure::{
@@ -11,7 +10,7 @@ use riichi::algo::structure::{
     node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, ScoredPlan,
+    Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row, ScoredPlan,
     SharePrices, Situation, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
@@ -1822,7 +1821,6 @@ fn render_group(
             None => tg.goals.clone(),
         };
         let plan_views = opts.tree.plan_views(tg, committed);
-        let price = price.filter(|_| !committed.is_some_and(|share| holds_complete(tg, share)));
         render_group_plans(out, &plan_views, &goals, indent_level + 1, opts, price);
         return;
     }
@@ -2008,8 +2006,9 @@ fn render_plan_row(
     // whole hand, so this row's odds multiply into everything
     // below it. A slack plan carries no ratio of its own and so
     // passes the factor through unchanged.
+    let row = Row::new(nodes, plan, opts.tree);
     let child_opts = RenderOpts {
-        tree: opts.tree.below(plan),
+        tree: row.below,
         inherited: if opts.score.cumulative {
             opts.inherited * extras.ratio.unwrap_or(1.)
         } else {
@@ -2027,7 +2026,7 @@ fn render_plan_row(
     } else {
         String::new()
     };
-    let cells = row_cells(nodes, plan, child_opts.tree);
+    let cells = &row.cells;
     let (label, stat) = if plan.slack > 0 {
         (
             "Plan+:",
@@ -2098,77 +2097,25 @@ fn render_plan_row(
     if !extras.subtrees {
         return;
     }
-    // What the subtree of any one cell is read against: this
-    // row minus that cell, on top of whatever the row itself
-    // was read against. A slack row is priced at nothing and
-    // passes nothing down — it is not a reading of the hand
-    // yet, so neither is anything below it.
-    let nested = |at: usize| Some(price?.nested_at(&cells, at, extras.price?.odds));
-    if opts.tree.all_views {
-        render_nodes_committed(
-            out,
-            nodes,
-            plan,
-            indent_level + 1,
-            child_opts,
-            price,
-            extras.price,
-        );
-        return;
-    }
-    for (at, cell) in cells.iter().enumerate() {
-        if let Node::Group(sub) = cell.node
-            && committed_needs_expansion(sub, cell.share, child_opts.tree)
-        {
-            let sub_price = nested(at);
-            render_group(
-                out,
-                sub,
-                indent_level + 1,
-                child_opts,
-                Some(cell.share),
-                sub_price.as_ref(),
-                &Attached::NONE,
-            );
-        }
-    }
-}
-
-/// Expands every group sibling of a plan row under it, each
-/// committed to its plan share (--all-views). Nothing that
-/// would be a bare token prints — a block sibling, a cut group,
-/// or a group collapsing to a block with no stats to add: the
-/// row's own cells already show each of those in the brackets
-/// of its share, and a line of them below the row would only
-/// repeat it.
-fn render_nodes_committed(
-    out: &mut String,
-    nodes: &[Node],
-    plan: &Plan,
-    indent_level: usize,
-    opts: RenderOpts,
-    price: Option<&PriceCtx>,
-    row: Option<&Price>,
-) {
-    let cells = plan_cells(nodes, plan);
-    for (at, cell) in cells.iter().enumerate() {
-        let (Node::Group(sub), share) = (cell.node, cell.share) else {
-            continue;
-        };
-        let sub_price = price
-            .zip(row)
-            .map(|(ctx, p)| ctx.nested_at(&cells, at, p.odds));
+    for sub in row.subtrees(price.zip(extras.price)) {
         let mut lines = String::new();
         render_group(
             &mut lines,
-            sub,
-            indent_level,
-            opts,
-            Some(share),
-            sub_price.as_ref(),
+            sub.group,
+            indent_level + 1,
+            child_opts,
+            Some(sub.share),
+            sub.price.as_ref(),
             &Attached::NONE,
         );
-        let token_only = lines.lines().count() == 1 && !lines.trim().contains(' ');
+        // Under --all-views every group cell unfolds, but nothing
+        // that would be a bare token prints — a cut group, or one
+        // collapsing to a block with no stats to add: the row's
+        // own cells already show each of those in the brackets
+        // of its share, and a line of them below the row would
+        // only repeat it.
+        let token_only =
+            opts.tree.all_views && lines.lines().count() == 1 && !lines.trim().contains(' ');
         if !token_only {
             out.push_str(&lines);
         }

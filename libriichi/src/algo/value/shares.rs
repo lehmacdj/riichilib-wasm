@@ -1,10 +1,10 @@
 //! What each share of each group of the hand's own tree is
 //! worth: the shape tree's counterpart to the reading list.
 
-use super::plans::{PriceCtx, scored_plans};
+use super::plans::{PriceCtx, Row, scored_plans};
 use super::price::Price;
 use super::readings::{RankedGoal, Reading};
-use crate::algo::plan_view::{TreeOpts, holds_complete, row_cells};
+use crate::algo::plan_view::{TreeOpts, holds_complete};
 use crate::algo::structure::{Node, Plan, TileGroup};
 use std::collections::HashMap;
 
@@ -59,7 +59,7 @@ impl SharePrices {
 /// (its cells as the list shows them, sole plans spliced in) is
 /// credited with that reading's ev. Below it, the group's own
 /// plans for that share are priced against the rest of the row
-/// ([`PriceCtx::nested_at`]) and credit the groups in their rows
+/// (as [`Row::subtrees`] prices them) and credit the groups in their rows
 /// the same way, all the way down. The tree's root is credited
 /// with every reading of the goal, so its share is the goal's ev.
 ///
@@ -103,8 +103,7 @@ fn walk(
     ctx: &PriceCtx,
     price: &Price,
 ) {
-    let below = t.below(plan);
-    let cells = row_cells(nodes, plan, below);
+    let Row { cells, below } = Row::new(nodes, plan, t);
     for (at, cell) in cells.iter().enumerate() {
         let Node::Group(group) = cell.node else {
             continue;

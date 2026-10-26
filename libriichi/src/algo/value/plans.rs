@@ -1,8 +1,10 @@
 //! Scoring and pricing the plans of one group of a plan tree.
 
 use super::price::{Price, Pricing, Valuers, outcomes_of, unscored};
-use crate::algo::plan_view::{FlatCell, TreeOpts, plan_cells};
-use crate::algo::structure::{Plan, PlanScorer, View};
+use crate::algo::plan_view::{
+    FlatCell, TreeOpts, committed_needs_expansion, holds_complete, plan_cells, row_cells,
+};
+use crate::algo::structure::{Node, Plan, PlanScorer, TileGroup, View};
 use crate::algo::yaku::{Cell, Context, PlannedBlock};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -88,7 +90,7 @@ impl PriceCtx {
     /// whose own odds are `odds`: every other cell of the row
     /// joins the fixed remainder, and the row's odds become the
     /// odds its subtree divides.
-    pub fn nested_at(&self, row: &[FlatCell<'_>], at: usize, odds: f64) -> Self {
+    pub(super) fn nested_at(&self, row: &[FlatCell<'_>], at: usize, odds: f64) -> Self {
         let siblings: Vec<Cell> = row
             .iter()
             .enumerate()
@@ -153,6 +155,75 @@ pub struct ScoredPlan {
     /// plans of the group, not a probability.
     pub odds: f64,
     pub price: Option<Price>,
+}
+
+/// A plan row as it reads: its cells, and the options everything
+/// below it is read with.
+#[derive(Debug, Clone)]
+pub struct Row<'a> {
+    /// The plan's cells as the row shows them; see [`row_cells`].
+    pub cells: Vec<FlatCell<'a>>,
+    /// The options below the row; see [`TreeOpts::below`].
+    pub below: TreeOpts,
+}
+
+/// A group cell of a row that unfolds into a subtree of its own.
+#[derive(Debug, Clone)]
+pub struct Subtree<'a> {
+    pub group: &'a TileGroup,
+    /// The share the row commits the group to.
+    pub share: (u8, u8),
+    /// What the group's plans are priced against, if anything;
+    /// see [`Row::subtrees`].
+    pub price: Option<PriceCtx>,
+}
+
+impl<'a> Row<'a> {
+    /// `plan` over `nodes`, a row of a tree read with `tree`.
+    pub fn new(nodes: &'a [Node], plan: &Plan, tree: TreeOpts) -> Self {
+        let below = tree.below(plan);
+        Self {
+            cells: row_cells(nodes, plan, below),
+            below,
+        }
+    }
+
+    /// The row's group cells that unfold, in row order: every one
+    /// under `all_views`, and otherwise those that hide a choice
+    /// (see [`committed_needs_expansion`]).
+    ///
+    /// `priced` is the row's own context and price, for a row
+    /// that is priced. Each subtree is then read against the rest
+    /// of the row, its cells joining what the subtree cannot
+    /// see, with the row's odds to divide — unless its group already holds
+    /// its share complete, whose plans only name the same
+    /// finished tiles (see [`holds_complete`]). A slack row is
+    /// priced at nothing and passes nothing down: it is not a
+    /// reading of the hand yet, so neither is anything below it.
+    pub fn subtrees(&self, priced: Option<(&PriceCtx, &Price)>) -> Vec<Subtree<'a>> {
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(at, cell)| {
+                let Node::Group(group) = cell.node else {
+                    return None;
+                };
+                if !self.below.all_views
+                    && !committed_needs_expansion(group, cell.share, self.below)
+                {
+                    return None;
+                }
+                let price = priced
+                    .filter(|_| !holds_complete(group, cell.share))
+                    .map(|(ctx, row)| ctx.nested_at(&self.cells, at, row.odds));
+                Some(Subtree {
+                    group,
+                    share: cell.share,
+                    price,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Draws a plan still owes across all of its cells. It counts
