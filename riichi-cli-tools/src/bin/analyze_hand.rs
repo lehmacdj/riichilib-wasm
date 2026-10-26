@@ -42,6 +42,20 @@ Reading the output:
     5m             lone tile claiming no target (uncommitted
                    contexts only)
     ~46m ~5m       cut: tiles contributing nothing
+    (3m+24m)       under --value, a block a yaku reading has
+                   pinned to one completion: the tiles held, then
+                   + and the tiles still to draw. Written only
+                   where the held tiles don't already name the
+                   block — (13m) can only be 123m and {5m} only
+                   55m. (+555z) and (+123s) are blocks from
+                   nothing that the yaku names; (+run) (+set)
+                   {+pair} are blocks from nothing where any
+                   legal one will do, and their uke counts every
+                   tile the readings they stand for would take.
+                   This + is not the + that joins yaku in a
+                   credit (riichi+pinfu) or shares in a goal
+                   (2m+1p), and no block cell carries an arrow:
+                   arrows are only a group's committed share
   shanten        a whole hand's distance — on the Tiles: line and
                  a --value reading's row — is given in standard
                  riichi terms: complete, tenpai (one tile away),
@@ -835,15 +849,19 @@ fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
     let mut cells: Vec<String> = arrangement
         .blocks
         .iter()
-        .enumerate()
-        .map(|(at, block)| {
-            // A cell the merged readings disagree about is a
-            // cell with no single completion to name.
-            let pinned = reading
+        .map(|block| {
+            // The merged readings agree on what each cell holds
+            // and what it is for, though not on where a cell
+            // holding nothing sorts, so a cell is found in each
+            // by those rather than by position.
+            let wants: Vec<[u8; 34]> = reading
                 .merged
                 .iter()
-                .all(|a| a.blocks[at].want == block.want);
-            block_cell(block, pinned)
+                .flat_map(|a| &a.blocks)
+                .filter(|b| b.held == block.held && b.share == block.share)
+                .map(|b| b.want)
+                .collect();
+            block_cell(block, &wants)
         })
         .collect();
     let cut = tiles_of(&arrangement.cut);
@@ -868,12 +886,23 @@ fn asked_for(goal: &Goal) -> &'static str {
     if goal.forced { "  (asked for)" } else { "" }
 }
 
-/// One block of an arrangement, as a plan cell.
+/// One block of an arrangement, or one a goal holds back, as a
+/// plan cell: its held tiles, then `+` and the tiles it still has
+/// to draw.
 ///
-/// A block the hand has not started shows the tiles it wants
-/// rather than the ones it holds, since it holds none: `(EEE)`
-/// is a triplet of east from nothing, three draws out.
-fn block_cell(block: &PlannedBlock, pinned: bool) -> String {
+/// `wants` is the block every reading this cell stands for
+/// completes it to. Where they agree the block is pinned, and the
+/// tiles to draw are written out — unless the held tiles already
+/// imply them, as `(13m)` can only be 123m and `{5m}` only 55m,
+/// in which case the cell reads as the same block does in any
+/// other row. Where they disagree there is no one completion to
+/// name: a cell holding tiles reads as those tiles, and one
+/// holding none reads as the kind of block any of them would be —
+/// `(+run)`, `(+set)`, `{+pair}`. So `(3m+24m)` holds a 3m and
+/// wants 2m and 4m, `(+555z)` is a triplet of haku from nothing,
+/// and no block cell carries an arrow: arrows are for a group's
+/// committed share.
+fn block_cell(block: &PlannedBlock, wants: &[[u8; 34]]) -> String {
     let held = block.held_tiles();
     if block.need() == 0 {
         return Block::from_tiles(&held).map_or_else(
@@ -881,19 +910,35 @@ fn block_cell(block: &PlannedBlock, pinned: bool) -> String {
             |b| format_block_token(&b, Some(block.share)),
         );
     }
-    // An unfinished block of an arrangement may be committed to
-    // one completion, and which one is the whole difference
-    // between such a row and the ordinary reading of the same
-    // tiles: `(23m)` takes a 1m or a 4m, `(23m→123m)` only the
-    // 1m. A cell whose row stands for every completion the yaku
-    // allows drops the arrow, having no one completion to name.
-    // A block the hand has not started shows the tiles it wants
-    // and nothing else, since it holds none.
-    let want = format_tiles(&block.want_tiles());
-    let body = if held.is_empty() {
-        want
-    } else if pinned {
-        format!("{}→{want}", format_tiles(&held))
+    let pinned = wants.iter().all(|w| *w == block.want);
+    let body = if pinned && (held.is_empty() || !implied(&held, block.share)) {
+        let mut draw = block.want;
+        for (d, h) in draw.iter_mut().zip(block.held.iter()) {
+            *d -= h;
+        }
+        let held = if held.is_empty() {
+            String::new()
+        } else {
+            format_tiles(&held)
+        };
+        format!("{held}+{}", format_tiles(&tiles_of(&draw)))
+    } else if held.is_empty() {
+        let kind = |w: &[u8; 34]| {
+            if block.share == (0, 1) {
+                "pair"
+            } else if w.contains(&3) {
+                "set"
+            } else {
+                "run"
+            }
+        };
+        let first = kind(&block.want);
+        let word = if wants.iter().all(|w| kind(w) == first) {
+            first
+        } else {
+            "mentsu"
+        };
+        format!("+{word}")
     } else {
         format_tiles(&held)
     };
@@ -902,6 +947,38 @@ fn block_cell(block: &PlannedBlock, pinned: bool) -> String {
     } else {
         format!("({body})")
     }
+}
+
+/// Whether held tiles name the block they are growing into by
+/// themselves: exactly one block of the role `share` gives them
+/// contains them. `13m` toward a mentsu can only be 123m, and
+/// `5m` toward a pair only 55m; `23m` might be 123m or 234m, and
+/// a lone `3p` toward a mentsu a triplet or any of three runs.
+fn implied(held: &[u8], share: (u8, u8)) -> bool {
+    let counts = counts_of(held);
+    let mut blocks: Vec<[u8; 34]> = Vec::new();
+    for tile in 0..34_usize {
+        let mut block = [0_u8; 34];
+        if share == (0, 1) {
+            block[tile] = 2;
+            blocks.push(block);
+            continue;
+        }
+        block[tile] = 3;
+        blocks.push(block);
+        if tile < 27 && tile % 9 <= 6 {
+            let mut run = [0_u8; 34];
+            for t in &mut run[tile..tile + 3] {
+                *t = 1;
+            }
+            blocks.push(run);
+        }
+    }
+    blocks
+        .iter()
+        .filter(|b| b.iter().zip(counts.iter()).all(|(want, have)| want >= have))
+        .count()
+        == 1
 }
 
 /// What the shape tree hangs on its groups under `--value`: the
@@ -1241,24 +1318,9 @@ fn reading_lead(goal: &Goal, opts: RenderOpts) -> String {
     // way an arrangement says one: what it holds, what it wants,
     // and what it still owes.
     for block in &goal.committed {
-        let _ = write!(
-            lead,
-            "{}{}  ",
-            block_cell(block, true),
-            format_dist_suffix(block.need()),
-        );
+        let _ = write!(lead, "{}  ", block_cell(block, &[block.want]));
     }
     lead
-}
-
-/// `:n` for a cell still n draws from its share, and nothing
-/// for one that has arrived.
-fn format_dist_suffix(dist: u8) -> String {
-    if dist > 0 {
-        format!("→1m:{dist}")
-    } else {
-        String::new()
-    }
 }
 
 /// The flags among `ids` typed on the command line, as typed.
@@ -2974,10 +3036,38 @@ mod tests {
     }
 
     #[test]
+    fn a_block_cell_says_what_it_holds_and_what_it_still_draws() {
+        // Sanshoku pins the 3m to 234m and the 2s to 234s: held,
+        // then the tiles still to draw. The arrow is gone from
+        // block cells; the one left is the group's share.
+        let out = value_report(&["2345678p11z227s3m"]);
+        let head = headings(&out)
+            .into_iter()
+            .find(|l| l.starts_with("sanshoku(234):"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            head.contains("(3m+24m)  [234p]  (2s+34s)  5678p27s11z\u{2192}1m+1p "),
+            "{out}"
+        );
+        assert_eq!(head.matches('\u{2192}').count(), 1, "{out}");
+        // A pair from nothing that any legal pair would do is a
+        // wildcard, not the lowest tile that happens to qualify;
+        // a lone tile the yaku pins says what it draws, and one
+        // whose target its tiles already name stays bare.
+        let out = value_report(&["345m3456p678s5577z", "--yaku", "pinfu"]);
+        assert!(out.contains("{+pair}  [345m]  (3p+12p)  [456p]"), "{out}");
+        assert!(!out.contains("{11m}"), "{out}");
+        assert!(out.contains("(34m+2m)  (5m)  {3p}"), "{out}");
+        // A yakuhai triplet from nothing.
+        let out = value_report(&["1234789m147p25s1z", "--yaku", "yakuhai(P)"]);
+        assert!(out.contains("yakuhai(P): (+555z)  "), "{out}");
+    }
+
+    #[test]
     fn one_reading_is_not_listed_twice_at_two_prices() {
         // 123m 789m 123p 99p 3s 5s reads as junchan the same
         // way twice: the sanshoku goal holds 123m, 123p and a
-        // 3s bound for 123s out of its tree, and the junchan
+        // 3s bound for 123s (3s+12s) out of its tree, and the junchan
         // goal arranges the identical five blocks. Same tiles,
         // same wait, two rows — and two prices, because an
         // arrangement takes its share of its own goal's odds
@@ -2986,7 +3076,7 @@ mod tests {
         let rows = readings(&out);
         let same = rows
             .iter()
-            .filter(|r| r.contains("uke=12s") && r.contains("(3s\u{2192}123s)"))
+            .filter(|r| r.contains("uke=12s") && r.contains("(3s+12s)"))
             .count();
         assert_eq!(same, 1, "{out}");
     }
