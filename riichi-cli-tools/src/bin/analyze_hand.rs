@@ -99,7 +99,9 @@ Reading the output:
                  its acceptance still counts the one thrown),
                  and it never unfolds. So an arrow always marks
                  the committed share of a cell of several tiles:
-                 a group's, or such a class's. The
+                 a group's, whose readings unfold below the row
+                 (under --value, below the leading rows only),
+                 or such a class's. The
                  shares
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
@@ -116,15 +118,15 @@ Reading the output:
                  sub-plans
                  and stats filtered to that choice; a committed
                  group left with one single-block reading renders
-                 as that block's token. Shapes resolving
-                 into more than one block, or two or more tiles from
-                 their share, expand into subtrees; complete, cut
-                 and one-away single-block shapes are summarized by
-                 the plan line alone, and a shape whose subtree
-                 would hold a single plan is pre-expanded: that
-                 plan's cells replace the shape's cell in the
-                 parent row (pass --all-views to expand
-                 everything). --mode=shape omits plans and follows
+                 as that block's token. Every other group cell
+                 unfolds into a subtree showing which reading it
+                 takes and which tiles go (779s→1m:1 is (79s) ~7s
+                 or (77s) ~9s) — a group cell is a block token or
+                 it unfolds — and one whose subtree would hold a
+                 single plan is pre-expanded: that plan's cells
+                 replace the group's cell in the parent row (pass
+                 --all-views to expand everything). Cut cells
+                 and classes never unfold. --mode=shape omits plans and follows
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
                  complement to the plan tree. Under --value it is
@@ -1800,7 +1802,7 @@ fn render_plan_row(
     }
     for (at, cell) in cells.iter().enumerate() {
         if let Node::Group(sub) = cell.node
-            && committed_needs_expansion(cell.share, cell.dist)
+            && committed_needs_expansion(sub, cell.share, child_opts.tree)
         {
             let sub_price = nested(at);
             render_group(
@@ -3068,10 +3070,27 @@ mod tests {
     fn split_scoring_divides_a_group_instead_of_quoting_its_leader() {
         // Two uneven exact plans, so summing and maxing differ.
         let kinds = |k: &[ScoreKind]| Score::from_kinds(k);
-        let leader = plan_percentages(&render_scored("44578m", 2, 0, kinds(&[ScoreKind::Plans])));
+        // The root's rows only: their subtrees divide their own.
+        let root_rows = |out: String| -> String {
+            out.lines()
+                .filter(|l| l.starts_with("  Plan"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let leader = plan_percentages(&root_rows(render_scored(
+            "44578m",
+            2,
+            0,
+            kinds(&[ScoreKind::Plans]),
+        )));
         assert_eq!(leader.len(), 2, "{leader:?}");
         assert_eq!(leader.iter().copied().max(), Some(100), "{leader:?}");
-        let split = plan_percentages(&render_scored("44578m", 2, 0, kinds(&[ScoreKind::Split])));
+        let split = plan_percentages(&root_rows(render_scored(
+            "44578m",
+            2,
+            0,
+            kinds(&[ScoreKind::Split]),
+        )));
         assert_eq!(split.len(), 2, "{split:?}");
         let total: u32 = split.iter().sum();
         assert!((99..=101).contains(&total), "{split:?} sums to {total}");
@@ -3364,10 +3383,20 @@ mod tests {
             collapsed.contains("Plan: 235s→1m:1 (57s) (79s) uke=1468s×16"),
             "output:\n{out}"
         );
-        assert!(!out.contains("Group: 5779s"), "output:\n{out}");
+        assert!(!out.contains("Group: 5779s  2m"), "output:\n{out}");
         // ...while a group with several committed plans still
         // gets its subtree.
         assert!(out.contains("Group: 55779s"), "output:\n{out}");
+    }
+
+    #[test]
+    fn a_one_away_group_with_a_choice_unfolds() {
+        // 779s toward one mentsu is (79s) ~7s or (77s) ~9s: which
+        // tile goes is the decision, so the cell shows it.
+        let out = render_slack("2355779s123m456p1z", 4, 1, false, Mode::Plan, 0);
+        assert!(out.contains("    Group: 779s  1m:1"), "{out}");
+        assert!(out.contains("      Plan: (79s)  ~7s  uke=8s×4"), "{out}");
+        assert!(out.contains("      Plan: (77s)  ~9s  uke=7s×2"), "{out}");
     }
 
     #[test]

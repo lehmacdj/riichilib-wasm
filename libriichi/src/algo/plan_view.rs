@@ -534,20 +534,16 @@ fn sole_committed_plan(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<(
     found.filter(|(_, plan)| plan.slack == 0)
 }
 
-/// Whether a shape committed to `share` deserves its own
-/// structure (a subtree, or splicing when it resolves to a sole
-/// plan). A share resolving into more than one block must show
-/// how the tiles split, and anything two or more tiles away has
-/// development worth showing. Cut shapes and single-target
-/// shapes at most one tile away (34m→1m) are understandable
-/// from their plan cell alone — including their upside, which
-/// their improvement tiles already summarize.
-pub fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
-    let (m, p) = share;
-    if (m, p) == (0, 0) {
-        return false;
-    }
-    dist >= 2 || m + p >= 2
+/// Whether a group cell committed to `share` unfolds into a
+/// subtree (or, when it resolves to a sole plan, is spliced into
+/// its row). A group cell is either a block token or it unfolds:
+/// one whose share admits a single reading of one block reads as
+/// that block (see [`committed_single_block`]), and any other
+/// hides a choice — which reading, and which tiles go — that is
+/// the decision a player makes about the shape. A cut cell
+/// contributes nothing and has nothing to show.
+pub fn committed_needs_expansion(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> bool {
+    share != (0, 0) && committed_single_block(tg, share, t).is_none()
 }
 
 /// The single block a committed group is left with, when its
@@ -896,6 +892,36 @@ mod tests {
                 .any(|(n, share)| *share == (0, 1) && is_taatsu(n))
                 && row.iter().any(|(_, share)| *share == (0, 0))
         }));
+    }
+
+    #[test]
+    fn a_group_cell_is_a_block_token_or_it_unfolds() {
+        let group = |root: &TileGroup, tiles: &[u8]| -> TileGroup {
+            let mut search = vec![root.clone()];
+            while let Some(tg) = search.pop() {
+                if tg.tiles == tiles {
+                    return tg;
+                }
+                for v in &tg.views {
+                    for n in &v.nodes {
+                        if let Node::Group(sub) = n {
+                            search.push((**sub).clone());
+                        }
+                    }
+                }
+            }
+            panic!("no group of {tiles:?}");
+        };
+        // 779s one tile from a mentsu hides which tile goes.
+        let (root, t) = tree("2355779s123m456p1z");
+        let g = group(&root, &tu8![7s, 7s, 9s]);
+        assert!(committed_needs_expansion(&g, (1, 0), t));
+        assert!(!committed_needs_expansion(&g, (0, 0), t));
+        // 23p toward a mentsu is just the taatsu.
+        let (root, t) = tree("334455m2367p789s");
+        let g = group(&root, &tu8![2p, 3p]);
+        assert!(!committed_needs_expansion(&g, (1, 0), t));
+        assert!(committed_single_block(&g, (1, 0), t).is_some());
     }
 
     #[test]
