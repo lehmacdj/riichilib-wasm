@@ -2,8 +2,8 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::shanten;
 use riichi::algo::structure::{
-    Block, GoalShape, MAX_EXACT_DISTANCE, Node, PlainShape, Plan, PlanScorer, TileGroup, View,
-    ViewStyle, analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent,
+    Block, GoalShape, MAX_EXACT_DISTANCE, Node, PlainShape, Plan, PlanScorer, ShapeStats,
+    TileGroup, View, ViewStyle, analyze_hand_slack, analyze_hand_with_live, cell_wait_equivalent,
     enumerate_plans_multi, node_wait_equivalent, shape_completion, shape_distance,
     shape_stats_with_live, unseen_of,
 };
@@ -54,9 +54,12 @@ Reading the output:
                  optimal are hidden; pass --all-views to show them.
                  A group whose only visible reading is one block
                  renders as that block's token with the group's
-                 goals and stats — nested in a view, only when it
-                 has more than one share; otherwise it reads as a
-                 plain block.
+                 goals and stats — nested in a view, the goals
+                 only when it has more than one share; otherwise
+                 it reads as a plain block. In shape mode every
+                 unfinished block (a taatsu, or a group's lone
+                 tile with a share) shows its uke/imp; finished
+                 blocks show nothing extra.
   goals cut|2m|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
                  to its parent; several can be optimal simultaneously.
@@ -3810,25 +3813,10 @@ fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String 
     for &t in &tg.tiles {
         counts[t as usize] += 1;
     }
-    let stats = shape_stats_with_live(&counts, &[share], &opts.live);
-    let mut parts = Vec::new();
-    if !stats.acceptance.is_empty() {
-        parts.push(format_acceptance(
-            "uke",
-            &stats.acceptance,
-            stats.acceptance_count,
-            opts.color,
-        ));
-    }
-    if !stats.improvements.is_empty() {
-        parts.push(format_acceptance(
-            "imp",
-            &stats.improvements,
-            stats.improvement_count,
-            opts.color,
-        ));
-    }
-    parts.join("  ")
+    format_stats(
+        &shape_stats_with_live(&counts, &[share], &opts.live),
+        opts.color,
+    )
 }
 
 /// Renders a view's nodes: consecutive blocks are coalesced
@@ -3849,12 +3837,25 @@ fn render_nodes(
         }
     };
 
+    // A block with stats takes a line of its own; finished
+    // blocks, which have none, share one.
+    let block = |out: &mut String, pending: &mut Vec<String>, token: String, stats: String| {
+        if stats.is_empty() {
+            pending.push(token);
+        } else {
+            flush(out, pending);
+            let _ = writeln!(out, "{indent}{token}  {stats}");
+        }
+    };
     for node in nodes {
         match node {
-            Node::Block(b) => pending.push(format_block_token(b, None)),
+            Node::Block(b) => {
+                let stats = block_stats(b, opts);
+                block(out, &mut pending, format_block_token(b, None), stats);
+            }
             Node::Group(sub) => {
-                if let Some(token) = plain_block_token(sub, opts, attach) {
-                    pending.push(token);
+                if let Some((token, stats)) = plain_block_token(sub, opts, attach) {
+                    block(out, &mut pending, token, stats);
                     continue;
                 }
                 flush(out, &mut pending);
@@ -3865,16 +3866,64 @@ fn render_nodes(
     flush(out, &mut pending);
 }
 
-/// The token of a nested group that is one block with nothing a
-/// plain block would not also say: a single share, so its goals
-/// and stats would only restate the token. Such a group renders
-/// exactly like a block sibling, so whether a block is annotated
-/// never depends on how the analysis happened to represent it.
-/// Upgrade shares count toward "more than one" only for an
-/// unfinished block — on a finished run, triplet or pair they
-/// are noise. A group some value goal hangs on always keeps its
-/// line, since that goal is named there.
-fn plain_block_token(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Option<String> {
+/// The acceptance of an unfinished block sitting in a view, toward
+/// the mentsu its brackets say it is forming; nothing for a
+/// finished block, and nothing for a lone tile, which in an
+/// uncommitted view has no target to measure against.
+fn block_stats(block: &Block, opts: RenderOpts) -> String {
+    if !matches!(
+        block,
+        Block::Ryanmen(..) | Block::Kanchan(..) | Block::Penchan(..)
+    ) {
+        return String::new();
+    }
+    let mut counts = [0_u8; 34];
+    for t in block.tiles() {
+        counts[t as usize] += 1;
+    }
+    format_stats(
+        &shape_stats_with_live(&counts, &[(1, 0)], &opts.live),
+        opts.color,
+    )
+}
+
+/// `uke=… imp=…` for a shape's stats, each part omitted when empty.
+fn format_stats(stats: &ShapeStats, style: ColorStyle) -> String {
+    let mut parts = Vec::new();
+    if !stats.acceptance.is_empty() {
+        parts.push(format_acceptance(
+            "uke",
+            &stats.acceptance,
+            stats.acceptance_count,
+            style,
+        ));
+    }
+    if !stats.improvements.is_empty() {
+        parts.push(format_acceptance(
+            "imp",
+            &stats.improvements,
+            stats.improvement_count,
+            style,
+        ));
+    }
+    parts.join("  ")
+}
+
+/// The token, and stats if unfinished, of a nested group that is
+/// one block with a single share, so its goal list would only
+/// restate the token. Such a group renders exactly like a block
+/// sibling — an unfinished one with its acceptance, a finished
+/// one bare — so whether a block is annotated never depends on
+/// how the analysis happened to represent it. Upgrade shares
+/// count toward "more than one" only for an unfinished block —
+/// on a finished run, triplet or pair they are noise. A group
+/// some value goal hangs on always keeps its line, since that
+/// goal is named there.
+fn plain_block_token(
+    tg: &TileGroup,
+    opts: RenderOpts,
+    attach: &[ShapeGoal],
+) -> Option<(String, String)> {
     let [view] = visible_views(tg, opts.all_views, None, false)[..] else {
         return None;
     };
@@ -3884,7 +3933,7 @@ fn plain_block_token(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> 
     let [goal] = tg.goals[..] else {
         return None;
     };
-    if attach.iter().any(|sub| sub.tiles == tg.tiles) {
+    if goal == (0, 0) || attach.iter().any(|sub| sub.tiles == tg.tiles) {
         return None;
     }
     let mut counts = [0_u8; 34];
@@ -3895,7 +3944,12 @@ fn plain_block_token(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> 
     if opts.slack > 0 && !finished && !tg.upgrade_goals.is_empty() {
         return None;
     }
-    Some(format_block_token(b, None))
+    let stats = if finished {
+        String::new()
+    } else {
+        format_stats(&tg.stats, opts.color)
+    };
+    Some((format_block_token(b, None), stats))
 }
 
 fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> String {
@@ -5423,8 +5477,13 @@ mod tests {
         let out = render("13579m2468p11z", 3, 1);
         // Two shares (cut or a mentsu): annotated.
         assert!(out.contains("(68p)  goals cut|1m:1"), "output:\n{out}");
-        // One share: a block like any other.
-        assert!(out.contains("      (24p)\n"), "output:\n{out}");
+        // One share: a block like any other, with no goal list —
+        // but unfinished, so it shows its acceptance, as a plain
+        // block in the same tree does.
+        assert!(out.contains("      (24p)  uke=3p×4"), "output:\n{out}");
+        assert!(out.contains("      (35m)  uke=4m×4"), "output:\n{out}");
+        // Finished blocks show nothing extra.
+        assert!(out.contains("  <11z>\n"), "output:\n{out}");
         // A finished run's upgrade shares are noise.
         let out = render_slack("334455m2367p789s", 4, 1, false, Mode::Shape, 1);
         assert!(out.contains("  [789s]\n"), "output:\n{out}");
