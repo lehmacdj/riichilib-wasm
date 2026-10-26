@@ -227,11 +227,24 @@ Reading the output:
                  constraint, and the outcome carries a bare
                  percentage. A row with one outcome is one whose
                  yaku is not in doubt
-  ev=N           the hand's own odds of arriving, split between
-                 the readings by their relative completion and
-                 multiplied by what each pays. The readings of
-                 the hand as it stands that the list shows
-                 therefore sum to the figure in the header.
+  ev=N           a reading's p= times what it pays. p= is a
+                 share of its goal, not the odds of the line: the
+                 goal's own odds of arriving (one whole-hand
+                 figure, the heading's p=) divided between every
+                 reading of the goal that was found, by their
+                 relative completion. So readings compare within
+                 a goal, and a goal's readings sum to its heading
+                 — those listed plus '… and N more readings', the
+                 line that closes a goal listing fewer than it
+                 kept (a block-constrained yaku lists its eight
+                 widest). That line is not a reading and is not
+                 ranked. 'readings incomplete' marks a goal whose
+                 search stopped short of every reading it has, so
+                 its shares divide what was found. --all-views and
+                 --slack change which plans the hand as it stands
+                 has, and with them its shares. The readings of
+                 the hand as it stands sum to the figure in the
+                 header.
                  Prices are a non-dealer ron at 30 fu, and all
                  but one kind are floors: no --dora means no
                  dora; fu above 30 is not counted, which
@@ -702,13 +715,13 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
             format_acceptance("uke", &acc, count, style),
         );
     }
-    let outcomes = if ranked.readings.is_empty() {
+    let outcomes = if ranked.readings.is_empty() && ranked.truncated.is_none() {
         "every reading is another goal's, listed there".to_owned()
     } else {
         describe_outcomes(price, ctx)
     };
     format!(
-        "{} {}{}  {}  {}{}",
+        "{} {}{}  {}  {}{}{}",
         style.emphasis(format!("{name}:")),
         lead,
         style.neutral(format!(
@@ -719,7 +732,40 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
         style.emphasis(format_ev(price)),
         style.neutral(outcomes),
         style.neutral(asked_for(goal)),
+        style.neutral(incomplete_note(ranked)),
     )
+}
+
+/// The note a goal wears when the search for its readings
+/// stopped short: its readings divide the odds of the ones found.
+fn incomplete_note(ranked: &RankedGoal) -> &'static str {
+    if ranked.incomplete {
+        "  (readings incomplete: p= is a share of those found)"
+    } else {
+        ""
+    }
+}
+
+/// The line that closes a goal's readings when it lists fewer
+/// than it kept: how many, and their odds and ev together, so the
+/// heading is still the sum of what is on screen. It is not a
+/// reading — no cells, no outcomes — and is never ranked.
+fn truncation_row(ranked: &RankedGoal, opts: RenderOpts) -> Option<String> {
+    let cut = ranked.truncated.as_ref()?;
+    let noun = if cut.readings == 1 {
+        "reading"
+    } else {
+        "readings"
+    };
+    Some(format!(
+        "{DETAIL_LINE_INDENT}{}",
+        opts.color.neutral(format!(
+            "… and {} more {noun}  p={:.1}%  {}",
+            cut.readings,
+            cut.price.odds * 100.,
+            format_ev(&cut.price)
+        ))
+    ))
 }
 
 /// One reading's row: its blocks, what it still wants, and what
@@ -827,6 +873,9 @@ struct ShapeGoal<'a> {
     /// Its readings, where its constraint is on block shape and
     /// there is no tree to show instead.
     readings: &'a [Reading<'a>],
+    /// The line closing those readings, if it lists fewer than it
+    /// kept.
+    truncation: Option<String>,
     header: String,
     /// What its readings are credited against.
     ctx: Context,
@@ -896,6 +945,9 @@ fn render_shape_goal(
         let row = blocks_row(reading, sub.ctx, opts);
         let _ = writeln!(out, "{body}{}", row.trim_start());
     }
+    if let Some(row) = &sub.truncation {
+        let _ = writeln!(out, "{body}{}", row.trim_start());
+    }
 }
 
 /// The one-line head of a goal under the shape tree: its name,
@@ -906,13 +958,8 @@ fn render_shape_goal(
 /// way the goal can finish with the share landing there, as a
 /// goal's row does in the plan list. Its odds are the goal's
 /// own, one whole-hand number, which its readings divide.
-fn shape_goal_header(
-    goal: &Goal,
-    ev: f64,
-    price: Option<&Price>,
-    ctx: Context,
-    opts: RenderOpts,
-) -> String {
+fn shape_goal_header(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
+    let (goal, price) = (ranked.goal, &ranked.price);
     let style = opts.color;
     let name = goal.yaku.map_or_else(|| "plain".to_owned(), Yaku::name);
     let mut lead = reading_lead(goal, opts);
@@ -931,25 +978,15 @@ fn shape_goal_header(
             let _ = write!(lead, "{}  ", style.neutral(format!("goals {shares}")));
         }
     }
-    let odds = goal
-        .odds
-        .map_or_else(|| "p=-".to_owned(), |o| format!("p={:.1}%", o * 100.));
-    let ev = if goal.floored(opts.tree.draws.horizon) {
-        format!("ev={ev:.0}*")
-    } else {
-        format!("ev={ev:.0}")
-    };
     format!(
-        "{} {}{}  {}  {}  {}",
+        "{} {}{}  {}  {}  {}{}",
         style.emphasis(format!("{name}:")),
         lead,
         style.neutral(format_shanten(goal.distance.into())),
-        style.neutral(odds),
-        style.emphasis(ev),
-        style.neutral(price.map_or_else(
-            || "no reading to price".to_owned(),
-            |price| { describe_outcomes(price, ctx) },
-        )),
+        style.neutral(format!("p={:.1}%", price.odds * 100.)),
+        style.emphasis(format_ev(price)),
+        style.neutral(describe_outcomes(price, ctx)),
+        style.neutral(incomplete_note(ranked)),
     )
 }
 
@@ -977,7 +1014,8 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
                 .map(|root| root.tiles.clone())
                 .unwrap_or_default(),
             readings: if r.plans.is_some() { &[] } else { &r.readings },
-            header: shape_goal_header(r.goal, r.ev(), Some(&r.price), goals.ctx, opts),
+            truncation: r.plans.is_none().then(|| truncation_row(r, opts)).flatten(),
+            header: shape_goal_header(r, goals.ctx, opts),
             ctx: goals.ctx,
             ev: r.ev(),
         })
@@ -1077,6 +1115,9 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                     let _ = writeln!(out, "{}", blocks_row(reading, goals.ctx, opts));
                 }
             }
+        }
+        if let Some(row) = truncation_row(g, opts) {
+            let _ = writeln!(out, "{row}");
         }
         if g.goal.yaku.is_some() {
             continue;
@@ -2648,6 +2689,31 @@ mod tests {
         assert!((ev_of(heads[0]) - below).abs() <= 1., "{out}");
         // Every row keeps its own distance.
         assert!(readings(&out).iter().all(|r| r.contains("tenpai")), "{out}");
+    }
+
+    #[test]
+    fn a_goal_listing_fewer_readings_than_it_kept_sums_the_rest() {
+        let out = value_report(&["2345678p11z227s3m"]);
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("pinfu:"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let section: Vec<&str> = lines[at + 1..]
+            .iter()
+            .copied()
+            .take_while(|l| l.starts_with(' '))
+            .collect();
+        let last = section.last().unwrap();
+        assert!(last.trim_start().starts_with("… and "), "{out}");
+        assert!(!last.contains("Plan:") && !last.contains("han"), "{out}");
+        let sum: f64 = section
+            .iter()
+            .filter(|l| l.starts_with("  Plan:") || l.starts_with("  …"))
+            .map(|l| ev_of(l))
+            .sum();
+        assert!((ev_of(lines[at]) - sum).abs() <= 6., "{out}");
+        assert!(lines[at].contains("readings incomplete"), "{out}");
     }
 
     #[test]

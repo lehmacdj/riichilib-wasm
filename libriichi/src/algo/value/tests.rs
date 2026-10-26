@@ -269,7 +269,8 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
         ..Policy::default()
     });
     assert!(capped.truncated);
-    assert!(!ranked.truncated);
+    assert!(ranked.plain().unwrap().truncated.is_none());
+    assert!(capped.plain().unwrap().truncated.is_some());
     let plain_kept = capped
         .readings()
         .filter(|r| r.goal().yaku.is_none())
@@ -374,19 +375,16 @@ fn a_narrower_wait_folds_into_the_wider_one_within_its_goal() {
     assert!(!wide.is_empty());
     assert!(wide.iter().all(|r| lands(r, Yaku::Tanyao)));
     assert!(wide.iter().all(|r| r.price().outcomes.len() > 1));
+    // Each now carries the narrow line's share on top of its own.
+    for r in &wide {
+        let Reading::Blocks { reading, price, .. } = r else {
+            panic!("{r:?}");
+        };
+        assert!(price.odds > reading.price.odds);
+        assert!(price.ev > reading.price.ev);
+    }
     let narrow = tiles("245m568s");
     assert!(pinfu.readings.iter().all(|r| r.acceptance().0 != narrow));
-    let all: f64 = valued
-        .ranked(&Policy {
-            furiten: false,
-            ..Policy::default()
-        })
-        .goals
-        .iter()
-        .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
-        .unwrap()
-        .ev();
-    assert!((pinfu.ev() - all).abs() < 1e-9);
     // The hand as it stands keeps all of its own worth.
     let entry = valued.plain().unwrap();
     assert!((ranked.hand_ev - entry.ev()).abs() < 1e-9);
@@ -508,4 +506,44 @@ fn goals_are_ranked_on_their_totals_and_a_total_is_its_readings() {
             .unwrap()
     };
     assert!(at(Yaku::Pinfu) < at(Yaku::Tanyao));
+}
+
+#[test]
+fn a_cap_decides_what_is_listed_not_what_a_reading_is_worth() {
+    // Pinfu has more readings than it lists. What it does not
+    // list is summed rather than lost, so its heading is still
+    // the sum of what is on screen.
+    let goals = goals("2345678p11z227s3m", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let pinfu = ranked
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
+        .unwrap();
+    let cut = pinfu.truncated.as_ref().unwrap();
+    assert!(cut.readings > 0);
+    let listed: f64 = pinfu.readings.iter().map(Reading::ev).sum();
+    assert!((listed + cut.price.ev - pinfu.ev()).abs() < 1e-9);
+    // Its shares divide everything found, and found is short of
+    // everything there is: a group had more tied block sets than
+    // the search keeps.
+    assert!(pinfu.incomplete);
+    let found = &pinfu.goal.arrangements;
+    assert!(found.arrangements.len() > found.shown);
+    // Capping the list harder moves no listed reading's price.
+    let capped = valued.ranked(&Policy {
+        per_goal_cap: Some(2),
+        ..Policy::default()
+    });
+    let fewer = capped
+        .goals
+        .iter()
+        .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
+        .unwrap();
+    assert_eq!(fewer.readings.len(), 2);
+    for (a, b) in fewer.readings.iter().zip(&pinfu.readings) {
+        assert!((a.ev() - b.ev()).abs() < 1e-9);
+    }
+    assert!((fewer.ev() - pinfu.ev()).abs() < 1e-9);
 }

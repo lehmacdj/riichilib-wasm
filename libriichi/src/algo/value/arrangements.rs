@@ -9,29 +9,34 @@
 
 use super::price::{Price, Pricing, Split, Valuers, outcomes_of, unscored};
 use crate::algo::structure::Draws;
-use crate::algo::yaku::{Arrangement, Cell, Yaku};
+use crate::algo::yaku::{Arrangement, Cell, Found, Yaku};
 
 /// The readings a block-constrained yaku offers, priced.
 ///
 /// Its arrangements divide its odds the way a tree's plans
 /// divide a goal's: each is scored on the blocks it still owes,
-/// and takes its share of the whole.
+/// and takes its share of the whole — the whole being every
+/// arrangement the search found, not only those worth showing,
+/// so that what a reading is worth does not depend on how many
+/// of its siblings fit under the display cap.
 pub(super) fn priced_arrangements<'a>(
-    arrangements: &'a [Arrangement],
+    found: &'a Found,
     pricing: Pricing,
     draws: Draws,
     valuers: &mut Valuers,
 ) -> Vec<BlockReading<'a>> {
+    let arrangements = &found.arrangements;
     let valuer = valuers.get(pricing, &draws.live);
     let odds: Vec<f64> = arrangements
         .iter()
         .map(|a| a.odds(&draws.live, draws.unseen, draws.horizon))
         .collect();
     let total: f64 = odds.iter().sum();
-    let priced: Vec<(&Arrangement, Price)> = arrangements
+    let priced: Vec<(&Arrangement, Price, bool)> = arrangements
         .iter()
         .zip(&odds)
-        .map(|(arrangement, &own)| {
+        .enumerate()
+        .map(|(at, (arrangement, &own))| {
             let cells = arrangement_cells(arrangement);
             let yaku = valuer.pricer.yaku_of(&cells);
             let mut kept = [0_u8; 34];
@@ -57,7 +62,7 @@ pub(super) fn priced_arrangements<'a>(
                 floored: unscored(odds, arrangement.cost, draws.horizon),
                 split,
             };
-            (arrangement, price)
+            (arrangement, price, at < found.shown)
         })
         .collect();
     merge_readings(priced)
@@ -73,9 +78,9 @@ pub(super) fn priced_arrangements<'a>(
 // Not `mul_add`: fusing the share average would round
 // differently and move printed shares.
 #[allow(clippy::suboptimal_flops)]
-fn merge_readings(priced: Vec<(&Arrangement, Price)>) -> Vec<BlockReading<'_>> {
+fn merge_readings(priced: Vec<(&Arrangement, Price, bool)>) -> Vec<BlockReading<'_>> {
     let mut out: Vec<BlockReading<'_>> = Vec::new();
-    for (arrangement, price) in priced {
+    for (arrangement, price, shown) in priced {
         let shape = arrangement.reading_key();
         let credits: Vec<&[Yaku]> = price.outcomes.iter().map(|o| o.yaku.as_slice()).collect();
         let same = out.iter_mut().find(|have| {
@@ -113,6 +118,7 @@ fn merge_readings(priced: Vec<(&Arrangement, Price)>) -> Vec<BlockReading<'_>> {
             None => out.push(BlockReading {
                 merged: vec![arrangement],
                 price,
+                shown,
             }),
         }
     }
@@ -162,6 +168,11 @@ pub struct BlockReading<'a> {
     /// supplies the cells every one of them agrees on.
     pub merged: Vec<&'a Arrangement>,
     pub price: Price,
+    /// Whether it is among the readings worth showing; the rest
+    /// are found and priced, and summed rather than listed. The
+    /// cap falls on whole readings, so every arrangement merged
+    /// here agrees.
+    pub shown: bool,
 }
 
 impl BlockReading<'_> {

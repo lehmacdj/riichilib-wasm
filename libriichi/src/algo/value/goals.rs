@@ -7,9 +7,7 @@ use crate::algo::structure::{
     Draws, GoalShape, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live,
     shape_completion, tiles_of,
 };
-use crate::algo::yaku::{
-    Arrangement, ConstrainedShape, Context, PlannedBlock, Yaku, count_dora, points,
-};
+use crate::algo::yaku::{ConstrainedShape, Context, Found, PlannedBlock, Yaku, count_dora, points};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -38,8 +36,10 @@ pub struct Goal {
     /// The ways a block-constrained yaku can read this hand. Its
     /// legal blocks are a fixed list, so the readings can simply
     /// be enumerated, and each one is already a plan with
-    /// nothing left to interpret below it.
-    pub arrangements: Vec<Arrangement>,
+    /// nothing left to interpret below it. Everything the search
+    /// found, widest reading first; only the first
+    /// `found.shown` are worth showing.
+    pub arrangements: Found,
     /// Tiles of the hand this goal's tree does not contain,
     /// because aiming at it means discarding them. They are part
     /// of every reading of it, so a restricted reading still
@@ -307,7 +307,7 @@ fn value_goals(
         points: if closed { points(base_han) } else { 0 },
         root: Some(plain),
         forced: false,
-        arrangements: Vec::new(),
+        arrangements: Found::default(),
         cut: Vec::new(),
     }];
 
@@ -382,7 +382,7 @@ fn value_goals(
                 .map(|shape| goal_odds(shape, tehai, (mg, pg), t.draws));
             let arrangements = shape
                 .as_mut()
-                .map(|shape| shape.arrangements(tehai, mg, pg))
+                .map(|shape| shape.found_arrangements(tehai, mg, pg))
                 .unwrap_or_default();
             goals.push(Goal {
                 yaku: Some(yaku),
@@ -437,7 +437,7 @@ fn value_goals(
             points: points(han),
             root: Some(root),
             forced,
-            arrangements: Vec::new(),
+            arrangements: Found::default(),
             cut: cut_tiles(tehai, &red.tiles, &red.committed),
             committed: red.committed,
         });

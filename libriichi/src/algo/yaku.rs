@@ -1839,7 +1839,9 @@ fn expand(counts: &[u8; 34]) -> Vec<u8> {
 
 /// One group's cheapest answer: the cost, and the block
 /// multisets that achieve it.
-type GroupWays = (u8, Vec<Vec<BlockShape>>);
+/// A group's cheapest cost, the block sets that reach it, and
+/// whether more reached it than [`GROUP_ALTERNATIVES`] kept.
+type GroupWays = (u8, Vec<Vec<BlockShape>>, bool);
 
 /// What every arrangement of one reading agrees on; see
 /// [`Arrangement::reading_key`].
@@ -1863,13 +1865,43 @@ const HAND_ARRANGEMENTS: usize = 8;
 /// a spelling of a reading already found.
 const RAW_ARRANGEMENTS: usize = HAND_ARRANGEMENTS * 32;
 
+/// Every cheapest arrangement a search found, widest reading
+/// first; see [`ConstrainedShape::found_arrangements`].
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub arrangements: Vec<Arrangement>,
+    /// How many of `arrangements`, from the front, belong to the
+    /// [`HAND_ARRANGEMENTS`] widest readings: the ones worth
+    /// showing. The rest are found and counted, not shown.
+    pub shown: usize,
+    /// Whether the search itself stopped short — a group with
+    /// more tied block sets than [`GROUP_ALTERNATIVES`], or more
+    /// combinations than [`RAW_ARRANGEMENTS`] — so that there are
+    /// cheapest arrangements it never found.
+    pub incomplete: bool,
+}
+
 impl ConstrainedShape {
     /// Every cheapest way to reach `mg` mentsu and `pg` pairs
-    /// from legal blocks, up to [`HAND_ARRANGEMENTS`] of them.
+    /// from legal blocks, up to [`HAND_ARRANGEMENTS`] readings of
+    /// them; see [`Self::found_arrangements`].
+    pub fn arrangements(&mut self, counts: &[u8; 34], mg: u8, pg: u8) -> Vec<Arrangement> {
+        let mut found = self.found_arrangements(counts, mg, pg);
+        found.arrangements.truncate(found.shown);
+        found.arrangements
+    }
+
+    /// Every cheapest way to reach `mg` mentsu and `pg` pairs
+    /// from legal blocks that the search finds, widest reading
+    /// first, with how many of them are worth showing.
     ///
     /// The same search [`Self::constrained_distance`] runs,
-    /// keeping the blocks instead of only their cost.
-    pub fn arrangements(&mut self, counts: &[u8; 34], mg: u8, pg: u8) -> Vec<Arrangement> {
+    /// keeping the blocks instead of only their cost. What is cut
+    /// for display is still returned: a reading's share of its
+    /// goal is divided among everything found, so what it is
+    /// worth cannot depend on how many of its siblings fit under
+    /// a cap.
+    pub fn found_arrangements(&mut self, counts: &[u8; 34], mg: u8, pg: u8) -> Found {
         // group_best[g][k][p]: cheapest ways for group g to
         // supply k mentsu and p pairs.
         let mut best: [[[Option<GroupWays>; 2]; 5]; 4] = Default::default();
@@ -1891,9 +1923,10 @@ impl ConstrainedShape {
         }
 
         let Some(target) = self.constrained_distance(counts, mg, pg) else {
-            return Vec::new();
+            return Found::default();
         };
         let mut chosen: Vec<Vec<BlockShape>> = Vec::new();
+        let mut incomplete = false;
         for m0 in 0..=mg {
             for m1 in 0..=(mg - m0) {
                 for m2 in 0..=(mg - m0 - m1) {
@@ -1909,12 +1942,13 @@ impl ConstrainedShape {
                             })
                             .collect();
                         let Some(picks) = picks else { continue };
-                        if picks.iter().map(|(c, _)| u16::from(*c)).sum::<u16>()
+                        if picks.iter().map(|(c, ..)| u16::from(*c)).sum::<u16>()
                             != u16::from(target)
                         {
                             continue;
                         }
-                        combine(&picks, &mut chosen);
+                        incomplete |= picks.iter().any(|(.., cut)| *cut);
+                        incomplete |= combine(&picks, &mut chosen);
                     }
                 }
             }
@@ -1926,12 +1960,17 @@ impl ConstrainedShape {
             .collect();
         res.sort_by_key(Arrangement::key);
         res.dedup_by_key(|a| a.key());
-        self.widest_readings(res)
+        let (arrangements, shown) = self.widest_readings(res);
+        Found {
+            arrangements,
+            shown,
+            incomplete,
+        }
     }
 
-    /// The arrangements worth offering, capped at
-    /// [`HAND_ARRANGEMENTS`] *readings* rather than names for
-    /// them.
+    /// The arrangements, widest reading first, and how many of
+    /// them are worth offering: [`HAND_ARRANGEMENTS`] *readings*
+    /// rather than names for them.
     ///
     /// A reading is kept whole or not at all, so a caller
     /// gathering the namings of one cell back together is never
@@ -1944,7 +1983,7 @@ impl ConstrainedShape {
     /// number of draws, so what separates them is how many
     /// tiles bring each one home, and the cap should fall on
     /// the readings a player is least likely to be waiting on.
-    fn widest_readings(&self, res: Vec<Arrangement>) -> Vec<Arrangement> {
+    fn widest_readings(&self, res: Vec<Arrangement>) -> (Vec<Arrangement>, usize) {
         let mut readings: Vec<(ReadingKey, u8, Vec<Arrangement>)> = Vec::new();
         for arrangement in res {
             let key = arrangement.reading_key();
@@ -1965,18 +2004,25 @@ impl ConstrainedShape {
             *width = tiles.iter().map(|&t| self.live[t as usize]).sum::<u8>();
         }
         readings.sort_by(|a, b| b.1.cmp(&a.1));
-        readings.truncate(HAND_ARRANGEMENTS);
-        readings
+        let shown = readings
+            .iter()
+            .take(HAND_ARRANGEMENTS)
+            .map(|(.., group)| group.len())
+            .sum();
+        let all = readings
             .into_iter()
             .flat_map(|(_, _, group)| group)
-            .collect()
+            .collect();
+        (all, shown)
     }
 }
 
-/// Every combination of one block set per group, capped.
-fn combine(picks: &[&GroupWays], out: &mut Vec<Vec<BlockShape>>) {
+/// Every combination of one block set per group, capped;
+/// whether the cap cut any.
+fn combine(picks: &[&GroupWays], out: &mut Vec<Vec<BlockShape>>) -> bool {
+    let mut cut = false;
     let mut acc: Vec<Vec<BlockShape>> = vec![Vec::new()];
-    for (_, options) in picks {
+    for (_, options, _) in picks {
         let mut next = Vec::new();
         for base in &acc {
             for option in options {
@@ -1985,14 +2031,18 @@ fn combine(picks: &[&GroupWays], out: &mut Vec<Vec<BlockShape>>) {
                 next.push(blocks);
             }
         }
+        cut |= next.len() > RAW_ARRANGEMENTS;
         next.truncate(RAW_ARRANGEMENTS);
         acc = next;
     }
     for blocks in acc {
         if out.len() < RAW_ARRANGEMENTS {
             out.push(blocks);
+        } else {
+            cut = true;
         }
     }
+    cut
 }
 
 /// Hand the tiles out to the blocks that want them.
@@ -2072,13 +2122,15 @@ fn group_best(
             }
             let cost = cost.min(u32::from(u8::MAX)) as u8;
             match &mut acc.best {
-                Some((b, ways)) if *b == cost => {
+                Some((b, ways, cut)) if *b == cost => {
                     if ways.len() < GROUP_ALTERNATIVES {
                         ways.push(acc.chosen.clone());
+                    } else {
+                        *cut = true;
                     }
                 }
-                Some((b, _)) if *b < cost => {}
-                _ => acc.best = Some((cost, vec![acc.chosen.clone()])),
+                Some((b, ..)) if *b < cost => {}
+                _ => acc.best = Some((cost, vec![acc.chosen.clone()], false)),
             }
             return;
         }

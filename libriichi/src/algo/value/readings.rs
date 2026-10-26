@@ -88,6 +88,14 @@ impl Reading<'_> {
         }
     }
 
+    /// Whether it is worth listing; see [`BlockReading::shown`].
+    pub const fn shown(&self) -> bool {
+        match self {
+            Self::Plan { .. } => true,
+            Self::Blocks { reading, .. } => reading.shown,
+        }
+    }
+
     const fn price_mut(&mut self) -> &mut Price {
         match self {
             Self::Plan { price, .. } | Self::Blocks { price, .. } => price,
@@ -176,7 +184,8 @@ pub struct Ranked<'a> {
     /// What the readings of the hand as it stands are worth
     /// together: its goal's [`RankedGoal::ev`].
     pub hand_ev: f64,
-    /// Whether [`Policy::per_goal_cap`] dropped any reading.
+    /// Whether any goal shows fewer readings than it kept; see
+    /// [`RankedGoal::truncated`].
     pub truncated: bool,
 }
 
@@ -206,6 +215,25 @@ pub struct RankedGoal<'a> {
     /// Whether some of its readings were the same line as another
     /// goal's, and are listed there instead.
     pub restated: bool,
+    /// The readings it kept but does not list, together: those
+    /// past [`Policy::per_goal_cap`], and a block-constrained
+    /// yaku's past the readings worth showing. They are part of
+    /// its worth, so `price` is `readings` and these together.
+    pub truncated: Option<Truncated>,
+    /// Whether the search for its readings stopped short, so that
+    /// its readings divide the odds of those found rather than of
+    /// every reading it has; see [`Found::incomplete`].
+    ///
+    /// [`Found::incomplete`]: crate::algo::yaku::Found::incomplete
+    pub incomplete: bool,
+}
+
+/// Readings a goal kept but does not list.
+#[derive(Debug, Clone)]
+pub struct Truncated {
+    pub readings: usize,
+    /// Their prices combined.
+    pub price: Price,
 }
 
 impl RankedGoal<'_> {
@@ -398,18 +426,27 @@ impl<'a> Valued<'a> {
             } = selected;
             sort_best_first(&mut readings);
             let price = combined_price(readings.iter().map(Reading::price));
+            // The cap decides only what is listed: what it cuts
+            // is still the goal's, and is summed on one line.
+            let (mut shown, mut hidden): (Vec<Reading<'_>>, Vec<Reading<'_>>) =
+                readings.into_iter().partition(Reading::shown);
             if let Some(cap) = policy.per_goal_cap
-                && readings.len() > cap
+                && shown.len() > cap
             {
-                truncated = true;
-                readings.truncate(cap);
+                hidden.splice(0..0, shown.drain(cap..));
             }
+            truncated |= !hidden.is_empty();
             goals.push(RankedGoal {
                 goal: candidate.goal,
                 plans: candidate.plans,
-                readings,
+                truncated: (!hidden.is_empty()).then(|| Truncated {
+                    readings: hidden.len(),
+                    price: combined_price(hidden.iter().map(Reading::price)),
+                }),
+                readings: shown,
                 price,
                 restated,
+                incomplete: candidate.goal.arrangements.incomplete,
             });
         }
         // A goal past the distance the odds are scored to has an
