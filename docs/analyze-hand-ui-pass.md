@@ -38,6 +38,8 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
 - **`--max-work` default raised from 2M to 5M**, so 95% of 2-shanten hands get the spare draw (24% at 2M). A failed attempt costs about 0.37s.
 - **`--fractal --branches[=K]`** lists the first draws after the top K discards (default 3): each draw, the cut it leads to, the resulting `tenpai`/`N-shanten` and `uke=`, and that draw's absolute share of the row's win% and EV. Draws are merged only when their outcome is identical, so red-five upgrades stay on their own line. Branch nodes in the JSON gain `shanten`, `ukeire` and `improving_tiles`.
 
+- **Analysis moved out of the binary into libriichi** (output byte-identical across a 529-case parity corpus, colour included). `libriichi::algo::plan_view` holds the tree's visibility, commitment and splicing rules. `libriichi::algo::value` holds goal enumeration (`Goals::new`, `Situation`, `YakuArgError` for `--yaku`), pricing (`Price`, `Outcome`, `PriceCtx`, `scored_plans`), and the ranked reading list with its policy (`Valued::ranked(&Policy)`, `ranked_goals`, the furiten rule). The library now owns the price cache, keyed by context, dora and live counts, which made `--value` about 1.8× faster. Unscored odds and how outcomes were split are now data. `analyze_hand.rs` went from 5,566 to 3,534 lines and keeps clap, colour, the token grammar and tree layout. WASM bindings for the value layer are not done yet: `Valued` borrows `Goals`, so a WASM handle needs an owned design.
+
 ## Bug fixes that change behaviour
 
 - **Bad input is refused up front in every mode.**
@@ -101,4 +103,3 @@ Each spec was reviewed independently by Opus 5.5 (xhigh) and Fable 5.1. Approved
 - **Left over from moving the value layer into libriichi** (that move is byte-identical, so these would change output and wait for a decision):
   - Two floored tests. A reading is starred when its own odds are an unscored zero (`Price::floored`); a goal in shape mode when the goal's whole-hand odds are (`Goal::floored`). They can disagree for a goal whose readings are floored while the goal's odds are not, or the reverse. Unify on one?
   - A default per-goal cap. `Policy::per_goal_cap` exists and reports truncation, but the CLI leaves it off, so `19m19p19s1234567z --value` still prints about 3,600 readings. Cap it by default, and how should the CLI show the truncation?
-  - A stricter `--seat`/`--round`/`--dora` parse. `discard_ev` refuses invalid winds and dora; the value path accepts anything `hand()` parses. Make `Situation` validate?
