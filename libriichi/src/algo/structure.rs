@@ -27,19 +27,21 @@ pub struct BlockUpgrade {
 }
 
 impl Block {
-    /// The block a sorted run of one to three tiles forms, if
-    /// any: a triplet or run, a pair, a two-tile wait, or a lone
-    /// tile. Three tiles that are not a triplet are read as a
-    /// run starting at the first.
+    /// The block sorted tiles form, if they form one: a triplet
+    /// or run, a pair, a two-tile wait, or a lone tile.
     pub fn from_tiles(tiles: &[u8]) -> Option<Self> {
-        match tiles {
-            [a, b, c] if a == b && b == c => Some(Self::Kotsu(*a)),
-            [a, _, _] => Some(Self::Shuntsu(*a)),
-            [a, b] if a == b => Some(Self::Pair(*a)),
-            [a, b] if *b == a + 2 => Some(Self::Kanchan(*a, *b)),
-            [a, b] if a % 9 == 0 || b % 9 == 8 => Some(Self::Penchan(*a, *b)),
-            [a, b] => Some(Self::Ryanmen(*a, *b)),
-            [a] => Some(Self::Isolated(*a)),
+        // `a` and the `n` tiles above it are of one suit.
+        let run = |a: u8, n: u8| a < 27 && a % 9 + n <= 8;
+        match *tiles {
+            [a, b, c] if a == b && b == c => Some(Self::Kotsu(a)),
+            [a, b, c] if run(a, 2) && b == a + 1 && c == a + 2 => Some(Self::Shuntsu(a)),
+            [a, b] if a == b => Some(Self::Pair(a)),
+            [a, b] if run(a, 2) && b == a + 2 => Some(Self::Kanchan(a, b)),
+            [a, b] if run(a, 1) && b == a + 1 && (a % 9 == 0 || b % 9 == 8) => {
+                Some(Self::Penchan(a, b))
+            }
+            [a, b] if run(a, 1) && b == a + 1 => Some(Self::Ryanmen(a, b)),
+            [a] => Some(Self::Isolated(a)),
             _ => None,
         }
     }
@@ -2378,6 +2380,12 @@ mod tests {
         assert_eq!(block("45m"), Some(Block::Ryanmen(3, 4)));
         assert_eq!(block("5m"), Some(Block::Isolated(4)));
         assert_eq!(block("4567m"), None);
+        assert_eq!(block("334m"), None);
+        assert_eq!(block("16m"), None);
+        assert_eq!(block("12z"), None);
+        assert_eq!(block("9m1p"), None);
+        assert_eq!(block("8m1p"), None);
+        assert_eq!(block("123z"), None);
     }
 
     #[test]
