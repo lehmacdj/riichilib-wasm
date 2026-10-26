@@ -130,7 +130,9 @@ Reading the output:
                  and classes never unfold. --mode=shape omits plans and follows
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
-                 complement to the plan tree. Under --value it is
+                 complement to the plan tree — and each View
+                 header names the shares that view serves,
+                 written as in the goals list (View 2 (1p|1m:1)). Under --value it is
                  that same tree with every goal the list would
                  offer hung on the tiles that reach it: a yaku
                  restricting which tiles may be held reduces the
@@ -847,7 +849,7 @@ fn render_shape_goal(
             render_group(out, root, indent_level + 1, opts, None, None, &[]);
         } else {
             let views = opts.tree.goal_views(root);
-            render_views(out, &views, indent_level, opts, &[]);
+            render_views(out, root, &views, indent_level, opts, &[]);
         }
         return;
     }
@@ -1600,13 +1602,16 @@ fn render_group(
             }
         }
     }
-    render_views(out, &views, indent_level, opts, attach);
+    render_views(out, tg, &views, indent_level, opts, attach);
 }
 
 /// A group's visible views, uncommitted: the structural
-/// complement to its plans.
+/// complement to its plans. Each view's header names the shares
+/// it serves, as the group's goals list writes them, since that
+/// is what tells one reading of the tiles from another.
 fn render_views(
     out: &mut String,
+    tg: &TileGroup,
     views: &[&View],
     indent_level: usize,
     opts: RenderOpts,
@@ -1617,14 +1622,29 @@ fn render_views(
         render_nodes(out, &view.nodes, indent_level + 1, opts, attach);
         return;
     }
+    let counts = counts_of(&tg.tiles);
     for (i, view) in views.iter().enumerate() {
+        let serves: Vec<String> = view
+            .goals
+            .iter()
+            .map(|&(m, p)| format_share((m, p), shape_distance(&counts, m, p)))
+            .chain(
+                view.upgrade_goals
+                    .iter()
+                    .filter(|_| opts.tree.slack > 0)
+                    .map(|&(m, p)| {
+                        format!("«{}:{}»", format_goal(m, p), shape_distance(&counts, m, p))
+                    }),
+            )
+            .collect();
         let _ = writeln!(
             out,
-            "{}{}{} {}  {}",
+            "{}{}{} {} ({})  {}",
             indent,
             DETAIL_LINE_INDENT,
             opts.color.neutral("View"),
             i + 1,
+            serves.join("|"),
             format_acceptance("uke", &view.acceptance, view.acceptance_count, opts.color),
         );
         render_nodes(out, &view.nodes, indent_level + 2, opts, attach);
@@ -3499,6 +3519,13 @@ mod tests {
         assert_eq!(format_wait(0.), "");
         assert_eq!(format_wait(0.01), "≈<0.1");
         assert_eq!(format_wait(0.3), "≈0.3");
+    }
+
+    #[test]
+    fn shape_mode_views_name_the_shares_they_serve() {
+        let out = render_slack("2355779s123m456p1z", 4, 1, false, Mode::Shape, 0);
+        assert!(out.contains("View 1 (1m:1)  uke=8s×4"), "{out}");
+        assert!(out.contains("View 2 (1p|1m:1)  uke=7s×2"), "{out}");
     }
 
     #[test]
