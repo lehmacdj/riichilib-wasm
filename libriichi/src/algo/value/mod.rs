@@ -8,9 +8,11 @@
 //! and its expected value.
 
 mod arrangements;
+mod goals;
 mod plans;
 mod price;
 
 pub use arrangements::{BlockReading, priced_arrangements};
+pub use goals::{Goal, Goals, Situation, YakuArgError};
 pub use plans::{PriceCtx, ScoredPlan, plan_distance, scored_plans};
 pub use price::{Outcome, Price, Pricing, combined_price, unscored};
