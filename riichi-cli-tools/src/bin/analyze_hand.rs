@@ -9,7 +9,7 @@ use riichi::algo::structure::{
 use riichi::algo::yaku::{
     Arrangement, Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
 };
-use riichi::hand::hand;
+use riichi::hand::{hand, hand_with_aka};
 use riichi_cli_tools::format_shanten;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -163,9 +163,10 @@ Reading the output:
                  and its ev is the average. One draw from home
                  those shares are exact — the winning tiles,
                  weighted by their copies — so the outcome names
-                 them: 'riichi+junchan 4 han 7700 (2m, 57%)' says
-                 the 2m is the takame and whatever the row's
-                 acceptance also lists is not. Further out no
+                 them: 'riichi+junchan+iipeiko(123m) 5 han 8000
+                 (1m, 43%) · riichi 1 han 1000 (4m, 57%)' says
+                 the 1m is the takame and the 4m is not.
+                 Further out no
                  tile is decided yet, the shares come from the
                  odds of completing under each yaku's own
                  constraint, and the outcome carries a bare
@@ -677,7 +678,12 @@ fn forced_yaku(
     let mut forced: Vec<Yaku> = Vec::new();
     for name in &args.yaku {
         let Some(members) = Yaku::parse(name) else {
-            return Err(format!("unknown yaku: {name}"));
+            return Err(format!(
+                "unknown yaku: {name}. Known: tanyao, pinfu, chanta, junchan, \
+                 toitoi, honitsu, chinitsu and ittsu (optionally with a suit, as \
+                 honitsu(s)), yakuhai (or yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), \
+                 doukou(1-9) and iipeiko (or iipeiko(123m))"
+            ));
         };
         let scoring: Vec<Yaku> = members.iter().copied().filter(|y| y.han(ctx) > 0).collect();
         if scoring.is_empty() {
@@ -2302,6 +2308,9 @@ fn main() {
         return;
     }
 
+    if hand_with_aka(&args.hand).is_ok_and(|t| t[34..].iter().any(|&n| n > 0)) {
+        eprintln!("Note: red fives count as plain fives under --value: aka dora are not priced");
+    }
     let goals = match value_goals(&tehai, root, mg, pg, style, &args, opts) {
         Ok(goals) => goals,
         Err(e) => fail(&e),
@@ -2446,9 +2455,18 @@ impl Outcome {
         // not worth listing as though they added up to
         // something.
         if self.points == 0 {
-            return "no yaku: an open hand cannot win on dora alone".to_owned();
+            return "no yaku: an open hand needs one".to_owned();
         }
-        let mut parts: Vec<String> = self.yaku.iter().map(|y| y.name()).collect();
+        // A wind that is both seat and round is two yakuhai,
+        // and says so, so the credits add up to the han.
+        let mut parts: Vec<String> = self
+            .yaku
+            .iter()
+            .map(|y| match y.han(ctx) {
+                n @ 2.. if matches!(y, Yaku::Yakuhai(_)) => format!("{}×{n}", y.name()),
+                _ => y.name(),
+            })
+            .collect();
         if ctx.closed {
             parts.insert(0, "riichi".to_owned());
         }
@@ -2489,6 +2507,9 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
     if price.outcomes.len() == 1 {
         return price.best().describe(ctx);
     }
+    // A reading whose odds were not measured has no shares to
+    // give either: every one would read 0%, so none is shown.
+    let measured = price.outcomes.iter().any(|o| o.share > 0.);
     // A row standing for a whole goal can have a dozen ways to
     // finish, most of them a percent apiece. The likeliest few
     // are the answer; the rest are counted rather than named,
@@ -2506,6 +2527,9 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
     let mut out = shown
         .iter()
         .map(|o| {
+            if !measured {
+                return o.describe(ctx);
+            }
             let tiles = if o.tiles.is_empty() {
                 String::new()
             } else {
@@ -2516,7 +2540,11 @@ fn describe_outcomes(price: &Price, ctx: Context) -> String {
         .collect::<Vec<_>>()
         .join(" · ");
     if hidden > 0 {
-        let _ = write!(out, " · {hidden} cheaper ways ({:.0}%)", rest * 100.);
+        let ways = if hidden == 1 { "way" } else { "ways" };
+        let _ = write!(out, " · {hidden} cheaper {ways}");
+        if measured {
+            let _ = write!(out, " ({:.0}%)", rest * 100.);
+        }
     }
     out
 }
@@ -3750,6 +3778,11 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
             return String::new();
         }
         let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.unseen, opts.horizon);
+        // A goal out of reach in the draws left would read
+        // ≈0.0, a number that says less than its distance does.
+        if wait < 0.05 {
+            return String::new();
+        }
         format!("≈{wait:.1}")
     };
     let goals = tg
@@ -4875,6 +4908,44 @@ mod tests {
             assert!(Args::try_parse_from(full).is_err(), "{argv:?}");
         }
         assert!(Args::try_parse_from(["analyze_hand", "123m", "--turn", "18"]).is_ok());
+    }
+
+    #[test]
+    fn outcome_lines_add_up_and_count_in_words() {
+        let outcome = |yaku: Vec<Yaku>, han: u8, points: i32, share: f64| Outcome {
+            yaku,
+            han,
+            points,
+            dora: 0,
+            share,
+            tiles: Vec::new(),
+        };
+        let east = Context {
+            closed: true,
+            seat: Some(27),
+            round: Some(27),
+        };
+        let double = outcome(vec![Yaku::Yakuhai(27)], 3, 3900, 1.);
+        assert_eq!(double.describe(east), "riichi+yakuhai(E)×2 3 han 3900");
+        let open = Context {
+            closed: false,
+            seat: None,
+            round: None,
+        };
+        let nothing = outcome(vec![], 0, 0, 1.);
+        assert_eq!(nothing.describe(open), "no yaku: an open hand needs one");
+        let price = |share: f64, n: usize| Price {
+            outcomes: (0..n)
+                .map(|i| outcome(vec![], 1, 1000 - i as i32, share))
+                .collect(),
+            odds: share,
+            ev: 0.,
+        };
+        let measured = describe_outcomes(&price(0.2, OUTCOMES_SHOWN + 1), east);
+        assert!(measured.ends_with(" · 1 cheaper way (20%)"), "{measured}");
+        let unmeasured = describe_outcomes(&price(0., OUTCOMES_SHOWN + 2), east);
+        assert!(!unmeasured.contains('%'), "{unmeasured}");
+        assert!(unmeasured.ends_with(" · 2 cheaper ways"), "{unmeasured}");
     }
 
     #[test]
