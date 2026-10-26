@@ -282,9 +282,14 @@ Reading the output:
                  header.
                  Prices are a non-dealer ron at 30 fu, and all
                  but one kind are floors: no --dora means no
-                 dora; fu above 30 is not counted, which
-                 understates triplet hands most, since concealed
-                 triplets carry fu; menzen tsumo, ippatsu, ura
+                 indicated dora; a red five (0m 0p 0s) is a han
+                 where a reading keeps it ('1 aka'), and never
+                 where it is still to be drawn — a reading that
+                 cuts a five cuts a plain one first, and tokens
+                 show the red in the cells that keep it; fu above
+                 30 is not counted, which understates triplet
+                 hands most, since concealed triplets carry fu;
+                 menzen tsumo, ippatsu, ura
                  dora, double riichi and the situational yaku
                  (haitei, houtei, rinshan, chankan) are not
                  counted; chiitoitsu, kokushi and every yakuman
@@ -491,8 +496,9 @@ struct Args {
     /// hand, priced by the yaku it lands. Off by default, which
     /// ranks on speed and shows the hand's own plan tree; never
     /// available for a hand shorter than 13 tiles, which has no
-    /// value to speak of. Red fives (0m/0p/0s) count as plain
-    /// fives here: aka dora are not priced
+    /// value to speak of. A red five (0m/0p/0s) held is a han on
+    /// every reading that keeps it; one still to be drawn is not
+    /// counted
     #[arg(long)]
     value: bool,
 
@@ -703,10 +709,12 @@ fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
     .join(", ");
     format!(
         "Readings ({context}), best expected value first{}{}",
-        if args.dora.is_none() {
-            style.neutral("  [no dora given: every reading priced without dora]")
-        } else {
-            String::new()
+        match (args.dora.is_none(), red_fives(&args.hand) == [0; 3]) {
+            (true, true) => style.neutral("  [no dora given: every reading priced without dora]"),
+            (true, false) => {
+                style.neutral("  [no dora indicators given: priced with held red fives only]")
+            }
+            (false, _) => String::new(),
         },
         if floored {
             style.neutral(
@@ -748,6 +756,7 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
     let name = goal
         .yaku
         .map_or_else(|| "as it stands".to_owned(), Yaku::name);
+    aka::begin_line_cutting(&counts_of(&goal.cut));
     let mut lead = reading_lead(goal, opts);
     if let (Some(_), Some(root), Some(entry)) = (goal.yaku, goal.root.as_ref(), ranked.plans) {
         let share = root.goals.first().copied().unwrap_or((0, 0));
@@ -757,7 +766,7 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
         let _ = write!(
             lead,
             "{}→{}  {}  ",
-            format_tiles(&root.tiles),
+            token_tiles(&root.tiles, false),
             format_share(
                 share,
                 shape_distance(&counts_of(&root.tiles), share.0, share.1)
@@ -846,6 +855,13 @@ fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
     };
     let arrangement = reading.merged[0];
     let price = row.price();
+    let mut kept = [0_u8; 34];
+    for block in &arrangement.blocks {
+        for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+            *k += h;
+        }
+    }
+    aka::begin_line(aka::fives(&kept));
     let mut cells: Vec<String> = arrangement
         .blocks
         .iter()
@@ -866,7 +882,7 @@ fn blocks_row(row: &Reading, ctx: Context, opts: RenderOpts) -> String {
         .collect();
     let cut = tiles_of(&arrangement.cut);
     if !cut.is_empty() {
-        cells.push(style.neutral(format!("~{}", format_tiles(&cut))));
+        cells.push(style.neutral(format!("~{}", token_tiles(&cut, true))));
     }
     let (tiles, count) = row.acceptance();
     format!(
@@ -906,11 +922,13 @@ fn block_cell(block: &PlannedBlock, wants: &[[u8; 34]]) -> String {
     let held = block.held_tiles();
     if block.need() == 0 {
         return Block::from_tiles(&held).map_or_else(
-            || format_tiles(&held),
+            || token_tiles(&held, false),
             |b| format_block_token(&b, Some(block.share)),
         );
     }
     let pinned = wants.iter().all(|w| *w == block.want);
+    // The tiles still to draw are plain whatever they turn out to
+    // be; only what is held can be red.
     let body = if pinned && (held.is_empty() || !implied(&held, block.share)) {
         let mut draw = block.want;
         for (d, h) in draw.iter_mut().zip(block.held.iter()) {
@@ -919,7 +937,7 @@ fn block_cell(block: &PlannedBlock, wants: &[[u8; 34]]) -> String {
         let held = if held.is_empty() {
             String::new()
         } else {
-            format_tiles(&held)
+            token_tiles(&held, false)
         };
         format!("{held}+{}", format_tiles(&tiles_of(&draw)))
     } else if held.is_empty() {
@@ -940,7 +958,7 @@ fn block_cell(block: &PlannedBlock, wants: &[[u8; 34]]) -> String {
         };
         format!("+{word}")
     } else {
-        format_tiles(&held)
+        token_tiles(&held, false)
     };
     if block.share == (0, 1) {
         format!("{{{body}}}")
@@ -1114,6 +1132,7 @@ fn shape_goal_header(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> Str
     let (goal, price) = (ranked.goal, &ranked.price);
     let style = opts.color;
     let name = goal.yaku.map_or_else(|| "plain".to_owned(), Yaku::name);
+    aka::begin_line_cutting(&counts_of(&goal.cut));
     let mut lead = reading_lead(goal, opts);
     // The share it asks these tiles for. A goal hanging under a
     // group is exactly another way to read that group, and the
@@ -1262,7 +1281,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                     RowExtras {
                         ratio: None,
                         price: Some(price),
-                        lead: reading_lead(goal, opts),
+                        lead: Some(goal),
                         ctx: Some(&entry.price),
                         forced: goal.forced,
                         subtrees: at == 0,
@@ -1311,7 +1330,8 @@ fn reading_lead(goal: &Goal, opts: RenderOpts) -> String {
         let _ = write!(
             lead,
             "{}  ",
-            opts.color.neutral(format!("~{}", format_tiles(&goal.cut)))
+            opts.color
+                .neutral(format!("~{}", token_tiles(&goal.cut, true)))
         );
     }
     // The blocks the goal holds out of its tree, each said the
@@ -1386,6 +1406,7 @@ fn main() {
 
     let tehai =
         hand(&args.hand).unwrap_or_else(|e| fail(&format!("invalid hand {:?}: {e}", args.hand)));
+    aka::hold(red_fives(&args.hand), aka::fives(&tehai));
     let count: u8 = tehai.iter().sum();
     if count == 0 {
         fail("the hand is empty");
@@ -1484,9 +1505,6 @@ fn main() {
         return;
     }
 
-    if hand_with_aka(&args.hand).is_ok_and(|t| t[34..].iter().any(|&n| n > 0)) {
-        eprintln!("Note: red fives count as plain fives under --value: aka dora are not priced");
-    }
     let goals = match Goals::new(&tehai, root, mg, pg, &situation(&args, style), opts.tree) {
         Ok(goals) => goals,
         Err(e) => fail(&e.to_string()),
@@ -1534,10 +1552,18 @@ fn situation(args: &Args, view_style: ViewStyle) -> Situation {
             .as_ref()
             .map(|d| d.tiles.clone())
             .unwrap_or_default(),
+        red_fives: red_fives(&args.hand),
         yaku: args.yaku.clone(),
         yaku_slack: args.yaku_slack,
         view_style,
     }
+}
+
+/// The red fives a hand string holds, per suit. The hand has
+/// already parsed by the time this is asked, so a failure here is
+/// impossible and reads as none.
+fn red_fives(text: &str) -> [u8; 3] {
+    hand_with_aka(text).map_or([0; 3], |t| [t[34], t[35], t[36]])
 }
 
 /// Every refusal ends the same way, as clap's own do: `error:`
@@ -1585,6 +1611,9 @@ fn credits(outcome: &Outcome, ctx: Context) -> String {
     }
     if outcome.dora > 0 {
         parts.push(format!("{} dora", outcome.dora));
+    }
+    if outcome.aka > 0 {
+        parts.push(format!("{} aka", outcome.aka));
     }
     parts.join("+")
 }
@@ -1698,7 +1727,9 @@ struct RowExtras<'a> {
     /// the plans shown — when scores are being shown.
     ratio: Option<f64>,
     price: Option<&'a Price>,
-    lead: String,
+    /// The goal whose cut and held blocks lead the row, for a
+    /// reading of the list.
+    lead: Option<&'a Goal>,
     /// Whether this row's committed group cells expand into
     /// subtrees. The reading list turns it off below the
     /// leaders: a dozen readings each unfolding their groups
@@ -1727,7 +1758,7 @@ impl RowExtras<'_> {
             forced: false,
             ratio: None,
             price: None,
-            lead: String::new(),
+            lead: None,
             ctx: None,
             subtrees: true,
             out_of_reach: false,
@@ -1748,11 +1779,13 @@ fn render_group(
     // A group committed to cut contributes nothing; its
     // interior is irrelevant to the plan being rendered.
     if committed == Some((0, 0)) {
+        aka::begin_line([0; 3]);
         let _ = writeln!(
             out,
             "{}{}",
             indent,
-            opts.color.neutral(format!("~{}", format_tiles(&tg.tiles)))
+            opts.color
+                .neutral(format!("~{}", token_tiles(&tg.tiles, true)))
         );
         return;
     }
@@ -1773,6 +1806,7 @@ fn render_group(
             (None, &[goal]) if opts.mode == Mode::Plan => Some(goal),
             _ => committed,
         };
+        aka::begin_plain_line();
         let token = format_block_token(b, role);
         let summary = match committed {
             Some(share) => committed_stats(tg, share, opts),
@@ -1790,12 +1824,13 @@ fn render_group(
         Some(share) => committed_summary(tg, share, opts),
         None => group_summary(tg, opts, attach),
     };
+    aka::begin_plain_line();
     let _ = writeln!(
         out,
         "{}{}: {}  {}",
         indent,
         opts.color.emphasis("Group"),
-        format_tiles(&tg.tiles),
+        token_tiles(&tg.tiles, false),
         summary,
     );
 
@@ -1948,7 +1983,7 @@ fn render_group_plans(
             RowExtras {
                 ratio,
                 price: entry.price.as_ref(),
-                lead: String::new(),
+                lead: None,
                 ctx: price,
                 subtrees: true,
                 forced: false,
@@ -2045,18 +2080,36 @@ fn render_plan_row(
         ),
         _ => String::new(),
     };
+    // The row's red fives go to what it keeps: its committed
+    // cells and the blocks its goal holds back.
+    let mut kept = [0_u8; 34];
+    for cell in cells.iter().filter(|c| c.share != (0, 0)) {
+        for (k, c) in kept.iter_mut().zip(cell.node.counts().iter()) {
+            *k += c;
+        }
+    }
+    for block in extras.lead.iter().flat_map(|g| &g.committed) {
+        for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+            *k += h;
+        }
+    }
+    aka::begin_line(aka::fives(&kept));
+    let lead = extras
+        .lead
+        .map_or_else(String::new, |goal| reading_lead(goal, opts));
+    let tokens = cells
+        .iter()
+        .map(|c| format_plan_cell(c.node, c.share, c.dist, child_opts))
+        .collect::<Vec<_>>()
+        .join("  ");
     let _ = writeln!(
         out,
         "{}{} {}{}{}  {}{}{}",
         indent,
         opts.color.neutral(label),
         opts.color.neutral(goal_prefix),
-        extras.lead,
-        cells
-            .iter()
-            .map(|c| format_plan_cell(c.node, c.share, c.dist, child_opts))
-            .collect::<Vec<_>>()
-            .join("  "),
+        lead,
+        tokens,
         stat,
         odds,
         value,
@@ -2150,7 +2203,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
             if let Some(b) = committed_single_block(tg, share, opts.tree) {
                 format_block_token(b, Some(share))
             } else {
-                let tiles = format_tiles(&tg.tiles);
+                let tiles = token_tiles(&tg.tiles, share == (0, 0));
                 if share == (0, 0) {
                     format!("~{tiles}")
                 } else {
@@ -2244,14 +2297,23 @@ fn render_nodes(
         }
     };
     for node in nodes {
+        // A token is formatted knowing whether it starts a line,
+        // which a finished block shares with its neighbours and
+        // a block with stats has to itself.
         match node {
             Node::Block(b) => {
                 let stats = block_stats(b, opts);
+                if pending.is_empty() || !stats.is_empty() {
+                    aka::begin_plain_line();
+                }
                 block(out, &mut pending, format_block_token(b, None), stats);
             }
             // Uncommitted, a class is just its lone tiles.
             Node::Class(tiles) => pending.extend(tiles.iter().map(|&t| format_tiles(&[t]))),
             Node::Group(sub) => {
+                if pending.is_empty() {
+                    aka::begin_plain_line();
+                }
                 if let Some((token, stats)) = plain_block_token(sub, opts, attach) {
                     block(out, &mut pending, token, stats);
                     continue;
@@ -2504,6 +2566,101 @@ fn irregular_note(tehai: &[u8; 34], count: u8, goal: (u8, u8), tiles_away: u8) -
     })
 }
 
+/// Which of the hand's fives print as red (`0m` `0p` `0s`).
+///
+/// The analysis reads a red five as a plain one — it is a five
+/// for every purpose but its han — so a token only knows it holds
+/// a five, not which. The rule that decides is per line: each
+/// line that shows tiles says how many fives its kept cells hold
+/// ([`aka::begin_line`]), and the hand's red fives go to those
+/// first, in the order the line writes them, and only then to its
+/// cut cells. So a reading that keeps one five of two shows it
+/// red, as it is priced, and `uke=` and takame tiles, which name
+/// tile types, never do.
+mod aka {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Red fives the hand holds, per suit.
+        static HELD: Cell<[u8; 3]> = const { Cell::new([0; 3]) };
+        /// Fives of each suit the hand holds, red or not.
+        static HAND: Cell<[u8; 3]> = const { Cell::new([0; 3]) };
+        /// Red fives this line has left to show, in kept cells
+        /// and in cut ones.
+        static LINE: Cell<([u8; 3], [u8; 3])> = const { Cell::new(([0; 3], [0; 3])) };
+    }
+
+    /// The red fives the hand holds, and all its fives, per suit.
+    pub fn hold(red: [u8; 3], fives: [u8; 3]) {
+        HELD.set(red);
+        HAND.set(fives);
+    }
+
+    /// Starts a line reading the whole hand less `cut`.
+    pub fn begin_line_cutting(cut: &[u8; 34]) {
+        let (hand, cut) = (HAND.get(), self::fives(cut));
+        begin_line(std::array::from_fn(|s| hand[s].saturating_sub(cut[s])));
+    }
+
+    /// Starts a line whose kept cells hold `kept` fives per suit.
+    pub fn begin_line(kept: [u8; 3]) {
+        let held = HELD.get();
+        let mut keep = [0; 3];
+        let mut cut = [0; 3];
+        for suit in 0..3 {
+            keep[suit] = held[suit].min(kept[suit]);
+            cut[suit] = held[suit] - keep[suit];
+        }
+        LINE.set((keep, cut));
+    }
+
+    /// Starts a line that cuts nothing.
+    pub fn begin_plain_line() {
+        begin_line([u8::MAX; 3]);
+    }
+
+    /// Whether the next five of `suit` in a kept (or cut) cell of
+    /// this line prints red.
+    pub fn take(suit: usize, cut: bool) -> bool {
+        let (mut keep, mut gone) = LINE.get();
+        let left = if cut { &mut gone } else { &mut keep };
+        let red = left[suit] > 0;
+        if red {
+            left[suit] -= 1;
+            LINE.set((keep, gone));
+        }
+        red
+    }
+
+    /// Fives per suit among `counts`.
+    pub fn fives(counts: &[u8; 34]) -> [u8; 3] {
+        [counts[4], counts[13], counts[22]]
+    }
+}
+
+/// Held tiles as a token prints them: as [`format_tiles`], with
+/// the line's red fives shown as `0` ([`aka`]). `cut` says whether
+/// the token is a cut cell's.
+fn token_tiles(tiles: &[u8], cut: bool) -> String {
+    let plain = format_tiles(tiles);
+    if !tiles.iter().any(|&t| t < 27 && t % 9 == 4) {
+        return plain;
+    }
+    let mut out = String::new();
+    let mut last_suffix = "";
+    for &t in tiles {
+        let (num, suffix) = tile_to_info(t);
+        if suffix != last_suffix && !out.is_empty() {
+            out.push_str(last_suffix);
+        }
+        let red = t < 27 && t % 9 == 4 && aka::take(usize::from(t / 9), cut);
+        out.push_str(&if red { 0 } else { num }.to_string());
+        last_suffix = suffix;
+    }
+    out.push_str(last_suffix);
+    out
+}
+
 fn format_tiles(tiles: &[u8]) -> String {
     if tiles.is_empty() {
         return "-".to_owned();
@@ -2542,7 +2699,7 @@ fn tile_to_info(tile: u8) -> (u8, &'static str) {
 /// behind '~'; an uncommitted lone tile is bare, having no
 /// target to claim.
 fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
-    let tiles = format_tiles(&block.tiles());
+    let tiles = token_tiles(&block.tiles(), role == Some((0, 0)));
     if role == Some((0, 0)) {
         return format!("~{tiles}");
     }
@@ -2622,6 +2779,7 @@ mod tests {
                 .chain(std::iter::once("--value")),
         );
         let tehai = hand(&args.hand).unwrap();
+        aka::hold(red_fives(&args.hand), aka::fives(&tehai));
         let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
         opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
         let situation = situation(&args, ViewStyle::Refined);
@@ -3061,6 +3219,44 @@ mod tests {
         // A yakuhai triplet from nothing.
         let out = value_report(&["1234789m147p25s1z", "--yaku", "yakuhai(P)"]);
         assert!(out.contains("yakuhai(P): (+555z)  "), "{out}");
+    }
+
+    #[test]
+    fn a_held_red_five_is_priced_and_shown_where_it_is_kept() {
+        let out = value_report(&["234m406p678s22p45s1z"]);
+        assert!(
+            out.lines()
+                .next()
+                .unwrap()
+                .contains("[no dora indicators given: priced with held red fives only]"),
+            "{out}"
+        );
+        let row = readings(&out)[0];
+        assert!(row.contains("[406p]"), "{out}");
+        assert!(
+            row.contains("riichi+tanyao+pinfu+1 aka 4 han 7700"),
+            "{out}"
+        );
+        // Kept before cut: the reading that keeps the lone five
+        // shows it red and is paid for it; the one that cuts it
+        // shows the red cut and is not.
+        let out = value_report(&["11m0p123456789s11z"]);
+        let rows = readings(&out);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("(0p)") && r.contains("+1 aka")),
+            "{out}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("~0p") && !r.contains("aka")),
+            "{out}"
+        );
+        // uke= names tile types, never the red.
+        assert!(
+            rows.iter()
+                .all(|r| !r.contains("uke=0") && !r.contains("0p×")),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3582,6 +3778,7 @@ mod tests {
             han,
             points,
             dora: 0,
+            aka: 0,
             share,
             tiles: Vec::new(),
         };

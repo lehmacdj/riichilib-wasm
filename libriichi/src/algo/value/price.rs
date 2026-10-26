@@ -22,6 +22,8 @@ pub struct Pricing {
     pub ctx: Context,
     /// Dora indicators, as copies of each tile type.
     pub dora: [u8; 34],
+    /// Red fives the hand holds, per suit; see [`count_aka`].
+    pub red: [u8; 3],
     /// The hand's own odds of reaching its goal within the
     /// horizon, computed as one whole-hand recursion. A plan's odds
     /// are its share of this rather than a number in their own
@@ -119,6 +121,9 @@ pub struct Outcome {
     pub han: u8,
     pub points: i32,
     pub dora: u8,
+    /// Red fives among them: each a han, like a dora with no
+    /// indicator; see [`count_aka`].
+    pub aka: u8,
     /// Share of the reading's completions that land exactly
     /// this — no more and no less.
     pub share: f64,
@@ -127,6 +132,16 @@ pub struct Outcome {
     /// is the whole difference between a takame and a yasume —
     /// and further out it does not, so this is empty there.
     pub tiles: Vec<u8>,
+}
+
+impl Outcome {
+    /// Whether two outcomes are credited the same — the same
+    /// yaku, dora and red fives — and so pay the same. Readings
+    /// of one goal can keep different dora, so the yaku alone do
+    /// not say it.
+    fn same_credits(&self, other: &Self) -> bool {
+        self.yaku == other.yaku && self.dora == other.dora && self.aka == other.aka
+    }
 }
 
 /// Shapes for the questions an outcome split asks one cell:
@@ -302,6 +317,7 @@ pub(super) fn outcomes_of(
 ) -> (Vec<Outcome>, Split) {
     let ctx = pricing.ctx;
     let dora = count_dora(kept, &valuer.indicators);
+    let aka = count_aka(kept, pricing.red);
     let concealed = concealed_triplets(cells);
     let pay = |set: &[Yaku], share: f64| {
         // In one canonical order, so the same yaku reached in a
@@ -312,12 +328,12 @@ pub(super) fn outcomes_of(
         // A yakuman pays the limit by itself: riichi and dora
         // are not added to it.
         let yakuman = yaku.iter().any(|y| y.yakuman());
-        let dora = if yakuman { 0 } else { dora };
+        let (dora, aka) = if yakuman { (0, 0) } else { (dora, aka) };
         let han: u8 = yaku.iter().map(|y| y.han(ctx)).sum::<u8>()
             + if yakuman {
                 0
             } else {
-                u8::from(ctx.closed) + dora
+                u8::from(ctx.closed) + dora + aka
             };
         let scores = ctx.closed || !yaku.is_empty();
         Outcome {
@@ -325,6 +341,7 @@ pub(super) fn outcomes_of(
             han,
             points: if scores { points(han) } else { 0 },
             dora,
+            aka,
             share,
             tiles: Vec::new(),
         }
@@ -392,12 +409,22 @@ pub(super) fn outcomes_of(
     (res, Split::Odds)
 }
 
+/// Red fives a reading keeps, given those the hand holds: per
+/// suit, as many as it holds or as fives of that suit it keeps,
+/// whichever is fewer. A reading that cuts a five cuts a plain
+/// one while it has one, so cutting the red is never a reading
+/// of its own; and a five still to be drawn is never counted
+/// red, which keeps the price a floor.
+pub fn count_aka(kept: &[u8; 34], red: [u8; 3]) -> u8 {
+    (0..3).map(|suit| red[suit].min(kept[suit * 9 + 4])).sum()
+}
+
 /// Outcomes that pay the same are one outcome, however
 /// differently they got there.
 fn merge_outcomes(outcomes: Vec<Outcome>) -> Vec<Outcome> {
     let mut res: Vec<Outcome> = Vec::new();
     for outcome in outcomes {
-        match res.iter_mut().find(|o| o.yaku == outcome.yaku) {
+        match res.iter_mut().find(|o| o.same_credits(&outcome)) {
             Some(have) => {
                 have.share += outcome.share;
                 have.tiles.extend_from_slice(&outcome.tiles);
@@ -474,7 +501,7 @@ pub(super) fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Pri
         by_tile = Some(by_tile.unwrap_or(true) && price.split == Split::Tiles);
         for outcome in &price.outcomes {
             let weight = outcome.share * price.odds;
-            match outcomes.iter_mut().find(|o| o.yaku == outcome.yaku) {
+            match outcomes.iter_mut().find(|o| o.same_credits(outcome)) {
                 Some(have) => {
                     have.share += weight;
                     have.tiles.extend_from_slice(&outcome.tiles);
@@ -503,6 +530,7 @@ pub(super) fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Pri
             han: 0,
             points: 0,
             dora: 0,
+            aka: 0,
             share: 1.,
             tiles: Vec::new(),
         });

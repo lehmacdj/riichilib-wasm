@@ -40,6 +40,10 @@ fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8
         } else {
             tiles(dora)
         },
+        red_fives: {
+            let aka = crate::hand::hand_with_aka(hand_str).unwrap();
+            [aka[34], aka[35], aka[36]]
+        },
         yaku: yaku.iter().map(|&y| y.to_owned()).collect(),
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
@@ -647,4 +651,42 @@ fn a_reading_that_cannot_finish_in_the_draws_left_is_not_offered() {
     assert!(!plain.goal.finishes(1));
     assert!(!plain.readings.is_empty());
     assert!(ranked.readings().all(|r| r.ev() == 0. && !r.floored()));
+}
+
+#[test]
+fn a_held_red_five_is_a_han_on_every_reading_that_keeps_it() {
+    // One red five among the pinzu. Every reading keeps it, so
+    // every outcome gains a han: 234m 406p 678s 22p with 45s
+    // pays 7700 for riichi+tanyao+pinfu+aka where 456p pays 3900.
+    let red = goals("234m406p678s22p45s1z", &[]);
+    let plain = goals("234m456p678s22p45s1z", &[]);
+    let best = |g: &Goals| {
+        let valued = g.value();
+        let ranked = valued.ranked(&Policy::default());
+        ranked.plain().unwrap().readings[0].price().clone()
+    };
+    let (with, without) = (best(&red), best(&plain));
+    assert!((with.odds - without.odds).abs() < 1e-12);
+    for (a, b) in with.outcomes.iter().zip(&without.outcomes) {
+        assert_eq!(a.yaku, b.yaku);
+        assert_eq!((a.aka, b.aka), (1, 0));
+        assert_eq!(a.han, b.han + 1);
+    }
+    assert!(with.ev > without.ev * 1.5);
+}
+
+#[test]
+fn a_reading_that_cuts_a_five_cuts_the_plain_one_first() {
+    // Two pinzu fives, one red. A reading that keeps one of them
+    // keeps the red; one that keeps none keeps no aka.
+    let kept = |fives: u8| {
+        let mut counts = [0_u8; 34];
+        counts[13] = fives;
+        count_aka(&counts, [0, 1, 0])
+    };
+    assert_eq!((kept(0), kept(1), kept(2)), (0, 1, 1));
+    let mut both = [0_u8; 34];
+    both[4] = 2;
+    both[22] = 1;
+    assert_eq!(count_aka(&both, [2, 0, 1]), 3);
 }

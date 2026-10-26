@@ -1,7 +1,7 @@
 //! The goals a hand can aim at: the plain shape goal, and each
 //! yaku goal worth pricing, with its tree, odds and price.
 
-use super::price::Pricing;
+use super::price::{Pricing, count_aka};
 use crate::algo::plan_view::TreeOpts;
 use crate::algo::structure::{
     Draws, GoalShape, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live,
@@ -209,6 +209,10 @@ pub struct Situation {
     pub ctx: Context,
     /// Dora indicators, as tile ids.
     pub dora_indicators: Vec<u8>,
+    /// Red fives the hand holds, per suit (m, p, s). The tiles
+    /// themselves are counted as plain fives: a red five is a
+    /// five for every purpose but its han.
+    pub red_fives: [u8; 3],
     /// Yaku to analyse whatever they cost, by the names
     /// [`Yaku::parse`] reads. One name can stand for several
     /// yaku (bare `iipeiko` is every run); it is refused only
@@ -231,6 +235,8 @@ pub struct Goals {
     pub ctx: Context,
     /// Dora indicators, as copies of each tile type.
     pub dora: [u8; 34],
+    /// Red fives the hand holds, per suit.
+    pub red: [u8; 3],
     /// The tree options the goals were built under, with the
     /// hand's own live counts.
     pub tree: TreeOpts,
@@ -262,6 +268,7 @@ impl Goals {
             goals,
             ctx: situation.ctx,
             dora,
+            red: situation.red_fives,
             tree,
         })
     }
@@ -271,6 +278,7 @@ impl Goals {
         Pricing {
             ctx: self.ctx,
             dora: self.dora,
+            red: self.red,
             hand_odds: goal.odds.unwrap_or(0.),
         }
     }
@@ -294,7 +302,8 @@ fn value_goals(
     // never worth nothing. An open one cannot: with no yaku
     // there is no legal win, however fast the shape. Dora do
     // not rescue it — they are not a yaku.
-    let base_han = u8::from(closed) + count_dora(tehai, dora_indicators);
+    let red = situation.red_fives;
+    let base_han = u8::from(closed) + count_dora(tehai, dora_indicators) + count_aka(tehai, red);
     let plain_odds = goal_odds(&mut PlainShape, tehai, (mg, pg), t.draws);
     let mut goals = vec![Goal {
         odds: Some(plain_odds),
@@ -372,8 +381,11 @@ fn value_goals(
         // odds, but no tree: the ordinary decomposition would
         // plan blocks it forbids, so it is priced and ranked
         // with nothing shown below the table.
-        let Some(red) = yaku.reduce(ctx, tehai, &t.draws.live, mg, pg) else {
-            let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, dora_indicators);
+        let Some(reduction) = yaku.reduce(ctx, tehai, &t.draws.live, mg, pg) else {
+            let han = yaku.han(ctx)
+                + u8::from(closed)
+                + count_dora(tehai, dora_indicators)
+                + count_aka(tehai, red);
             let mut shape = ConstrainedShape::new(yaku, ctx, &t.draws.live);
             let odds = shape
                 .as_mut()
@@ -397,26 +409,38 @@ fn value_goals(
             continue;
         };
         let root = analyze_hand_with_live(
-            &red.tiles,
-            red.mg,
-            red.pg,
+            &reduction.tiles,
+            reduction.mg,
+            reduction.pg,
             situation.view_style,
             t.slack,
-            &red.live,
+            &reduction.live,
         );
         // Dora among the tiles this goal can actually use, plus
         // any sitting in the blocks it holds back.
-        let held: u8 = red
+        let held: u8 = reduction
             .committed
             .iter()
             .map(|block| count_dora(&block.want, dora_indicators))
             .sum();
-        let han = yaku.han(ctx) + u8::from(closed) + count_dora(&red.tiles, dora_indicators) + held;
+        // Red fives only where held: a five still to be drawn is
+        // a plain one as far as a floor is concerned.
+        let mut red_kept = reduction.tiles;
+        for block in &reduction.committed {
+            for (k, h) in red_kept.iter_mut().zip(block.held.iter()) {
+                *k += h;
+            }
+        }
+        let han = yaku.han(ctx)
+            + u8::from(closed)
+            + count_dora(&reduction.tiles, dora_indicators)
+            + held
+            + count_aka(&red_kept, red);
         // The blocks held back still have to arrive, and they
         // draw from the unrestricted wall, so their odds
         // multiply the odds of the tree that answers for the
         // rest of the hand.
-        let held_odds: f64 = red
+        let held_odds: f64 = reduction
             .committed
             .iter()
             .map(|block| block.odds(&t.draws.live, t.draws.unseen, t.draws.horizon))
@@ -431,22 +455,22 @@ fn value_goals(
         } else {
             goal_odds(
                 &mut PlainShape,
-                &red.tiles,
-                (red.mg, red.pg),
-                t.draws.with_live(red.live),
+                &reduction.tiles,
+                (reduction.mg, reduction.pg),
+                t.draws.with_live(reduction.live),
             ) * held_odds
         };
         goals.push(Goal {
             odds: Some(odds),
             yaku: Some(yaku),
-            live: red.live,
+            live: reduction.live,
             distance,
             points: points(han),
             root: Some(root),
             forced,
             arrangements: Found::default(),
-            cut: cut_tiles(tehai, &red.tiles, &red.committed),
-            committed: red.committed,
+            cut: cut_tiles(tehai, &reduction.tiles, &reduction.committed),
+            committed: reduction.committed,
         });
     }
     goals.sort_by(|a, b| match (a.ev(), b.ev()) {
