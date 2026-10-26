@@ -522,7 +522,7 @@ fn a_cap_decides_what_is_listed_not_what_a_reading_is_worth() {
         .find(|g| g.goal.yaku == Some(Yaku::Pinfu))
         .unwrap();
     let cut = pinfu.truncated.as_ref().unwrap();
-    assert!(cut.readings > 0);
+    assert!(!cut.hidden.is_empty());
     let listed: f64 = pinfu.readings.iter().map(Reading::ev).sum();
     assert!((listed + cut.price.ev - pinfu.ev()).abs() < 1e-9);
     // Its shares divide everything found, and found is short of
@@ -546,4 +546,38 @@ fn a_cap_decides_what_is_listed_not_what_a_reading_is_worth() {
         assert!((a.ev() - b.ev()).abs() < 1e-9);
     }
     assert!((fewer.ev() - pinfu.ev()).abs() < 1e-9);
+}
+
+#[test]
+fn the_shares_of_the_hand_are_priced_on_the_scale_of_the_header() {
+    // Which commitment of 2345678p carries the value: the ittsu
+    // share 3m:2 against 2m and 2m+1p:1. Every reading commits
+    // that group to one of them, so its shares add up to the
+    // root's, which is the header's figure.
+    let goals = goals("2345678p11z227s3m", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let plain = ranked.plain().unwrap();
+    let prices = share_prices(plain);
+    let root = plain.goal.root.as_ref().unwrap();
+    let whole = prices.get(root, (4, 1)).unwrap();
+    assert!((whole.ev - ranked.hand_ev).abs() < 1e-9);
+    let group = root
+        .views
+        .iter()
+        .flat_map(|v| &v.nodes)
+        .find_map(|n| match n {
+            crate::algo::structure::Node::Group(g) if g.tiles == tiles("2345678p") => Some(g),
+            _ => None,
+        })
+        .unwrap();
+    let shares: Vec<f64> = group
+        .goals
+        .iter()
+        .map(|&share| prices.get(group, share).map_or(0., |p| p.ev))
+        .collect();
+    assert_eq!(shares.len(), 3);
+    assert!((shares.iter().sum::<f64>() - whole.ev).abs() < 1e-9);
+    let ittsu = prices.get(group, (3, 0)).unwrap().ev;
+    assert!(shares.iter().all(|&ev| ev <= ittsu));
 }

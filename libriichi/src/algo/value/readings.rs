@@ -219,7 +219,7 @@ pub struct RankedGoal<'a> {
     /// past [`Policy::per_goal_cap`], and a block-constrained
     /// yaku's past the readings worth showing. They are part of
     /// its worth, so `price` is `readings` and these together.
-    pub truncated: Option<Truncated>,
+    pub truncated: Option<Truncated<'a>>,
     /// Whether the search for its readings stopped short, so that
     /// its readings divide the odds of those found rather than of
     /// every reading it has; see [`Found::incomplete`].
@@ -230,8 +230,9 @@ pub struct RankedGoal<'a> {
 
 /// Readings a goal kept but does not list.
 #[derive(Debug, Clone)]
-pub struct Truncated {
-    pub readings: usize,
+pub struct Truncated<'a> {
+    /// The readings themselves, best first.
+    pub hidden: Vec<Reading<'a>>,
     /// Their prices combined.
     pub price: Price,
 }
@@ -434,14 +435,15 @@ impl<'a> Valued<'a> {
                 && shown.len() > cap
             {
                 hidden.splice(0..0, shown.drain(cap..));
+                sort_best_first(&mut hidden);
             }
             truncated |= !hidden.is_empty();
             goals.push(RankedGoal {
                 goal: candidate.goal,
                 plans: candidate.plans,
                 truncated: (!hidden.is_empty()).then(|| Truncated {
-                    readings: hidden.len(),
                     price: combined_price(hidden.iter().map(Reading::price)),
+                    hidden,
                 }),
                 readings: shown,
                 price,

@@ -11,8 +11,8 @@ use riichi::algo::structure::{
     horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    Goal, Goals, Outcome, Policy, Price, PriceCtx, RankedGoal, Reading, ScoredPlan, Situation,
-    scored_plans,
+    Goal, Goals, Outcome, Policy, Price, PriceCtx, RankedGoal, Reading, ScoredPlan, SharePrices,
+    Situation, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -139,14 +139,27 @@ Reading the output:
                  hand to a smaller one, and where that smaller
                  hand is already a group it hangs there as
                  another share those tiles can be read for
-                 (goals 3m|4m:2|4m+1p+chinitsu(m):4 ev=777, with
+                 (goals 3m|4m:2|4m+1p+chinitsu(m):4=777, with
                  its own readings among the group's views), the
                  cut being what unlocks it. Where the reduction cuts
                  across a group instead — tanyao strikes
                  terminals from inside one — there is no group to
                  belong under and the goal heads a tree of its
                  own after the plain one. The same goals are offered
-                 either way; only the showing differs
+                 either way; only the showing differs. Every share
+                 of the hand's own tree is priced the same way,
+                 =N after the share (goals 2m=69|2m+1p:1=7|3m:2=87):
+                 the ev of the readings the plan list commits that
+                 group to that share with, each priced where that
+                 list prices it, nested rows against the rest of
+                 their row. The root's share is the header's
+                 figure. A nested group's shares sum to the
+                 readings through its view, whichever of its
+                 parent's shares they serve, and only roughly in
+                 ev, since a nested row's outcomes are its own; a
+                 share no reading uses, or one below a group that
+                 already holds its share complete, has no =N. Views
+                 are never priced: a view is an uncommitted reading
   Readings (--value)
                  every goal the hand can aim at — the hand as it
                  stands is one ('as it stands:') — ranked by
@@ -752,7 +765,7 @@ fn incomplete_note(ranked: &RankedGoal) -> &'static str {
 /// reading — no cells, no outcomes — and is never ranked.
 fn truncation_row(ranked: &RankedGoal, opts: RenderOpts) -> Option<String> {
     let cut = ranked.truncated.as_ref()?;
-    let noun = if cut.readings == 1 {
+    let noun = if cut.hidden.len() == 1 {
         "reading"
     } else {
         "readings"
@@ -761,7 +774,7 @@ fn truncation_row(ranked: &RankedGoal, opts: RenderOpts) -> Option<String> {
         "{DETAIL_LINE_INDENT}{}",
         opts.color.neutral(format!(
             "… and {} more {noun}  p={:.1}%  {}",
-            cut.readings,
+            cut.hidden.len(),
             cut.price.odds * 100.,
             format_ev(&cut.price)
         ))
@@ -854,6 +867,21 @@ fn block_cell(block: &PlannedBlock, pinned: bool) -> String {
     }
 }
 
+/// What the shape tree hangs on its groups under `--value`: the
+/// yaku goals that read a group's tiles, and what each of its own
+/// shares is worth.
+struct Attached<'a> {
+    goals: &'a [ShapeGoal<'a>],
+    shares: Option<&'a SharePrices>,
+}
+
+impl Attached<'_> {
+    const NONE: Attached<'static> = Attached {
+        goals: &[],
+        shares: None,
+    };
+}
+
 /// A yaku goal as the shape tree shows it.
 ///
 /// A yaku that restricts which tiles may be held reduces the
@@ -882,6 +910,8 @@ struct ShapeGoal<'a> {
     /// What aiming at it is worth: its readings together, which
     /// is the figure to compare one goal with another on.
     ev: f64,
+    /// Whether that is a floor rather than a measurement.
+    floored: bool,
 }
 
 impl ShapeGoal<'_> {
@@ -899,13 +929,13 @@ impl ShapeGoal<'_> {
             .as_ref()
             .and_then(|root| root.goals.first().copied())
             .unwrap_or((0, 0));
-        let ev = if self.goal.floored(opts.tree.draws.horizon) {
-            format!("ev={:.0}*", self.ev)
+        let ev = if self.floored {
+            format!("={:.0}*", self.ev)
         } else {
-            format!("ev={:.0}", self.ev)
+            format!("={:.0}", self.ev)
         };
         opts.color.emphasis(format!(
-            "{}+{name}:{} {ev}",
+            "{}+{name}:{}{ev}",
             format_share(share, 0).trim_end_matches(":0"),
             self.goal.distance,
         ))
@@ -930,10 +960,18 @@ fn render_shape_goal(
     let _ = writeln!(out, "{indent}{}", sub.header);
     if let Some(root) = sub.goal.root.as_ref() {
         if standalone {
-            render_group(out, root, indent_level + 1, opts, None, None, &[]);
+            render_group(
+                out,
+                root,
+                indent_level + 1,
+                opts,
+                None,
+                None,
+                &Attached::NONE,
+            );
         } else {
             let views = opts.tree.goal_views(root);
-            render_views(out, root, &views, indent_level, opts, &[]);
+            render_views(out, root, &views, indent_level, opts, &Attached::NONE);
         }
         return;
     }
@@ -1018,6 +1056,7 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
             header: shape_goal_header(r, goals.ctx, opts),
             ctx: goals.ctx,
             ev: r.ev(),
+            floored: r.price.floored,
         })
         .collect();
     // The header quotes the figure the plan list's readings of
@@ -1040,7 +1079,19 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
     let (attached, free): (Vec<ShapeGoal>, Vec<ShapeGoal>) = subs
         .into_iter()
         .partition(|sub| !sub.tiles.is_empty() && group_holds(root, &sub.tiles));
-    render_group(out, root, 0, opts, None, None, &attached);
+    let shares = ranked.plain().map(share_prices).unwrap_or_default();
+    render_group(
+        out,
+        root,
+        0,
+        opts,
+        None,
+        None,
+        &Attached {
+            goals: &attached,
+            shares: Some(&shares),
+        },
+    );
     for sub in &free {
         render_shape_goal(out, sub, 0, opts, true);
     }
@@ -1336,7 +1387,7 @@ fn main() {
         }
     }
     if !priced {
-        render_group(&mut out, &root, 0, opts, None, None, &[]);
+        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
         print!("{out}");
         return;
     }
@@ -1600,7 +1651,7 @@ fn render_group(
     opts: RenderOpts,
     committed: Option<(u8, u8)>,
     price: Option<&PriceCtx>,
-    attach: &[ShapeGoal],
+    attach: &Attached,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     // A group committed to cut contributes nothing; its
@@ -1673,7 +1724,7 @@ fn render_group(
     // interpret these tiles that only make sense once the rest
     // of the hand is thrown away, so they belong beside the
     // group's own views rather than under a heading.
-    for sub in attach.iter().filter(|sg| sg.tiles == tg.tiles) {
+    for sub in attach.goals.iter().filter(|sg| sg.tiles == tg.tiles) {
         let Some(root) = sub.goal.root.as_ref() else {
             continue;
         };
@@ -1696,7 +1747,7 @@ fn render_views(
     views: &[&View],
     indent_level: usize,
     opts: RenderOpts,
-    attach: &[ShapeGoal],
+    attach: &Attached,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     if let [view] = views {
@@ -1761,7 +1812,7 @@ fn render_group_plans(
     let (per_view, exact) = scored_plans(views, goals, opts.tree, price);
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
-            render_nodes(out, &v.nodes, indent_level, opts, &[]);
+            render_nodes(out, &v.nodes, indent_level, opts, &Attached::NONE);
         }
         return;
     }
@@ -1960,7 +2011,7 @@ fn render_plan_row(
                 child_opts,
                 Some(cell.share),
                 sub_price.as_ref(),
-                &[],
+                &Attached::NONE,
             );
         }
     }
@@ -1998,7 +2049,7 @@ fn render_nodes_committed(
             opts,
             Some(share),
             sub_price.as_ref(),
-            &[],
+            &Attached::NONE,
         );
         let token_only = lines.lines().count() == 1 && !lines.trim().contains(' ');
         if !token_only {
@@ -2088,7 +2139,7 @@ fn render_nodes(
     nodes: &[Node],
     indent_level: usize,
     opts: RenderOpts,
-    attach: &[ShapeGoal],
+    attach: &Attached,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     let mut pending: Vec<String> = Vec::new();
@@ -2183,7 +2234,7 @@ fn format_stats(stats: &ShapeStats, style: ColorStyle) -> String {
 fn plain_block_token(
     tg: &TileGroup,
     opts: RenderOpts,
-    attach: &[ShapeGoal],
+    attach: &Attached,
 ) -> Option<(String, String)> {
     let [view] = opts.tree.shown_views(tg, None)[..] else {
         return None;
@@ -2194,7 +2245,7 @@ fn plain_block_token(
     let [goal] = tg.goals[..] else {
         return None;
     };
-    if goal == (0, 0) || attach.iter().any(|sub| sub.tiles == tg.tiles) {
+    if goal == (0, 0) || attach.goals.iter().any(|sub| sub.tiles == tg.tiles) {
         return None;
     }
     let counts = counts_of(&tg.tiles);
@@ -2210,7 +2261,7 @@ fn plain_block_token(
     Some((format_block_token(b, None), stats))
 }
 
-fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> String {
+fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &Attached) -> String {
     let style = opts.color;
     let counts = counts_of(&tg.tiles);
     // Every share carries its own distance as ':N' (omitted at
@@ -2234,14 +2285,26 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
         );
         format_wait(wait)
     };
+    // Under --value each share the hand's readings commit
+    // these tiles to says what those readings are worth, on the
+    // scale of the header; a share none of them uses says nothing.
+    let worth = |m: u8, p: u8| {
+        attach
+            .shares
+            .and_then(|shares| shares.get(tg, (m, p)))
+            .map_or_else(String::new, |share| {
+                format!("={:.0}{}", share.ev, if share.floored { "*" } else { "" })
+            })
+    };
     let goals = tg
         .goals
         .iter()
         .map(|&(m, p)| {
             format!(
-                "{}{}",
+                "{}{}{}",
                 format_share((m, p), shape_distance(&counts, m, p)),
-                odds(m, p)
+                odds(m, p),
+                worth(m, p)
             )
         })
         .chain(
@@ -2269,6 +2332,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
             // joins the goal list rather than heading a section
             // of its own, named and priced in place.
             attach
+                .goals
                 .iter()
                 .filter(|sub| sub.tiles == tg.tiles)
                 .map(|sub| sub.goal_token(opts)),
@@ -2738,6 +2802,23 @@ mod tests {
     }
 
     #[test]
+    fn shape_mode_prices_the_shares_of_the_hand() {
+        let out = shape_value_report(&["2345678p11z227s3m"]);
+        let header = out.lines().next().unwrap();
+        assert!(header.contains("ev=163]"), "{out}");
+        assert!(
+            out.lines()
+                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=163 ")),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.contains("Group: 2345678p  goals 2m=") && l.contains("|3m:2=")),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn shape_mode_hangs_a_goal_on_the_tiles_that_reach_it() {
         // chinitsu here reads exactly the tiles of a group of
         // the plain tree — throwing 11p and 5s away is what
@@ -2751,10 +2832,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{out}"));
         // In the goal list of the group whose tiles it reads,
         // not heading a section of its own.
-        assert!(
-            owner.contains("goals 3m|3m+1p:1|4m:2|4m+1p+chinitsu(m):4 ev="),
-            "{out}"
-        );
+        assert!(owner.contains("+chinitsu(m):4="), "{out}");
         assert!(
             !out.lines()
                 .any(|l| l.trim_start().starts_with("chinitsu(m):")),
@@ -3250,7 +3328,7 @@ mod tests {
             opts.tree.draws,
             None,
         );
-        render_group(&mut out, &root, 0, opts, None, None, &[]);
+        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
         out
     }
 
@@ -3266,7 +3344,7 @@ mod tests {
             opts.tree.draws,
             None,
         );
-        render_group(&mut out, &root, 0, opts, None, None, &[]);
+        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
         out
     }
 
@@ -3626,7 +3704,7 @@ mod tests {
             opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(turn));
             let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws, None);
             let mut out = String::new();
-            render_group(&mut out, &root, 0, opts, None, None, &[]);
+            render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
             out
         };
         // Two draws left: every plan needs two tiles, and can.
