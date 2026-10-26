@@ -496,8 +496,9 @@ struct Args {
     /// hand, priced by the yaku it lands. Off by default, which
     /// ranks on speed and shows the hand's own plan tree; never
     /// available for a hand shorter than 13 tiles, which has no
-    /// value to speak of. A red five (0m/0p/0s) held is a han on
-    /// every reading that keeps it; one still to be drawn is not
+    /// value to speak of, nor on turn 18, with no draws left to
+    /// price. A red five (0m/0p/0s) held is a han on every
+    /// reading that keeps it; one still to be drawn is not
     /// counted
     #[arg(long)]
     value: bool,
@@ -630,9 +631,10 @@ impl Score {
     /// What is shown on turn `turn`, and the header's note in
     /// place of it: with no draws left there are no odds to
     /// compare — every reading's are zero — and one note says
-    /// so rather than a column of them.
-    fn for_turn(self, turn: u8) -> (Self, &'static str) {
-        if draws_left(turn) == 0 && self != Self::default() {
+    /// so rather than a column of them, or than the prices
+    /// `value` asked for.
+    fn for_turn(self, turn: u8, value: bool) -> (Self, &'static str) {
+        if draws_left(turn) == 0 && (value || self != Self::default()) {
             (Self::default(), "  — no draws left: no odds to show")
         } else {
             (self, "")
@@ -1437,8 +1439,10 @@ fn main() {
     // Value only means anything for a hand that could win.
     // A fragment has no yaku to reach and no points to name, so
     // it is ranked on speed alone whatever the value flags say.
+    // Nor with no draws left: there are no odds to price, and
+    // the hand's tree says so.
     let partial = count < FULL_HAND;
-    let priced = args.value && !partial;
+    let priced = args.value && !partial && draws_left(args.turn) > 0;
     let root = hand_tree(
         &tehai,
         (mg, pg),
@@ -1454,6 +1458,7 @@ fn main() {
             Score::from_kinds(&args.score)
         },
         args.turn,
+        args.value,
     );
     let opts = RenderOpts {
         tree: TreeOpts {
@@ -1493,6 +1498,8 @@ fn main() {
         if !ignored.is_empty() {
             let why = if partial {
                 format!("{count} tiles is short of a full hand, which is what --value prices")
+            } else if args.value {
+                "with no draws left there is nothing for --value to price".to_owned()
             } else {
                 "pass --value to rank the hand's readings by what they are worth".to_owned()
             };
@@ -4027,11 +4034,16 @@ mod tests {
         assert!(!out.contains('%'), "{out}");
         // None left: one note instead of every score.
         let plans = Score::from_kinds(&[ScoreKind::Plans]);
-        assert_eq!(plans.for_turn(17), (plans, ""));
-        let (shown, note) = plans.for_turn(18);
+        assert_eq!(plans.for_turn(17, false), (plans, ""));
+        let (shown, note) = plans.for_turn(18, false);
         assert_eq!(shown, Score::default());
         assert!(note.contains("no draws left"));
-        assert_eq!(Score::default().for_turn(18), (Score::default(), ""));
+        assert_eq!(Score::default().for_turn(18, false), (Score::default(), ""));
+        // Nor any prices: --value says so too, rather than
+        // pricing a draw that is not there.
+        assert_eq!(Score::default().for_turn(17, true), (Score::default(), ""));
+        let (_, note) = Score::default().for_turn(18, true);
+        assert!(note.contains("no draws left"));
     }
 
     #[test]
