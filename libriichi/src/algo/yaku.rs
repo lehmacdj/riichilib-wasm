@@ -51,7 +51,7 @@ use std::collections::HashMap;
 /// no seat or round wind the wind yaku simply are not candidates,
 /// which understates the hand instead of inventing a yaku it may
 /// not have.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Context {
     /// Whether the hand will stay closed. Open hands give up the
     /// riichi han and score the flushes one lower.

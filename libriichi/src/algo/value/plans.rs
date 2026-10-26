@@ -1,9 +1,11 @@
 //! Scoring and pricing the plans of one group of a plan tree.
 
-use super::price::{Price, Pricing, Valuer, outcomes_of, unscored};
+use super::price::{Price, Pricing, Valuers, outcomes_of, unscored};
 use crate::algo::plan_view::{FlatCell, TreeOpts, plan_cells};
 use crate::algo::structure::{Node, Plan, PlanScorer, View, enumerate_plans_multi};
 use crate::algo::yaku::{Cell, PlannedBlock};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// What it takes to price the rows of one subtree: the
 /// situation, and the rest of the reading those rows are read
@@ -30,6 +32,9 @@ pub struct PriceCtx {
     /// still want against what is left over for the tree
     /// undercounts them.
     wall: [u8; 34],
+    /// The pricing caches, shared with every context derived
+    /// from the same root.
+    valuers: Rc<RefCell<Valuers>>,
 }
 
 impl PriceCtx {
@@ -39,7 +44,12 @@ impl PriceCtx {
     /// them, so they join the cells being priced; without them
     /// the pricer would look at a yakuhai goal's tree and not
     /// find the yakuhai.
-    pub(super) fn root(pricing: Pricing, held: &[PlannedBlock], wall: &[u8; 34]) -> Self {
+    pub(super) fn root(
+        pricing: Pricing,
+        held: &[PlannedBlock],
+        wall: &[u8; 34],
+        valuers: Rc<RefCell<Valuers>>,
+    ) -> Self {
         let outside = held
             .iter()
             .map(|block| Cell {
@@ -53,6 +63,7 @@ impl PriceCtx {
             pricing,
             outside,
             wall: *wall,
+            valuers,
         }
     }
 
@@ -69,12 +80,14 @@ impl PriceCtx {
             },
             outside,
             wall: self.wall,
+            valuers: Rc::clone(&self.valuers),
         }
     }
 
     /// What the subtree of `row[at]` is read against, for a row
-    /// whose own odds are `odds`: [`PriceCtx::nested`] with the
-    /// row's other cells.
+    /// whose own odds are `odds`: every other cell of the row
+    /// joins the fixed remainder, and the row's odds become the
+    /// odds its subtree divides.
     pub fn nested_at(&self, row: &[FlatCell<'_>], at: usize, odds: f64) -> Self {
         let siblings: Vec<Cell> = row
             .iter()
@@ -210,7 +223,8 @@ pub fn scored_plans(
     let pricing = price.pricing;
 
     let total: f64 = exact.iter().map(|e| e.odds).sum();
-    let mut valuer = Valuer::new(pricing, &t.draws.live);
+    let mut valuers = price.valuers.borrow_mut();
+    let valuer = valuers.get(pricing, &t.draws.live);
     for entry in &mut exact {
         let plan = &per_view[entry.view][entry.plan];
         let mut cells: Vec<Cell> = plan_cells(&views[entry.view].nodes, plan)
@@ -231,7 +245,7 @@ pub fn scored_plans(
         }
         let share = if total > 0. { entry.odds / total } else { 0. };
         let odds = pricing.hand_odds * share;
-        let outcomes = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, &mut valuer);
+        let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, valuer);
         let distance = plan_distance(plan).saturating_add(price.extra_draws());
         entry.price = Some(Price {
             ev: odds
@@ -242,6 +256,7 @@ pub fn scored_plans(
             outcomes,
             odds,
             floored: unscored(odds, distance, t.draws.horizon),
+            split,
         });
     }
     exact.sort_by(|a, b| {

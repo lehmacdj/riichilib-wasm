@@ -65,8 +65,10 @@ impl Goal {
         Some(self.odds? * f64::from(self.points))
     }
 
-    /// Whether this goal's zero odds are a floor; see
-    /// [`unscored`].
+    /// Whether this goal's odds are zero because it is further
+    /// out than completion odds are scored to, rather than
+    /// because it cannot finish in `horizon` draws; see
+    /// [`Price::floored`](super::Price::floored).
     pub fn floored(&self, horizon: u8) -> bool {
         self.odds
             .is_some_and(|odds| unscored(odds, self.distance, horizon))

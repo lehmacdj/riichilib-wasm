@@ -2224,6 +2224,7 @@ fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
 mod tests {
     use super::*;
     use riichi::algo::structure::DEFAULT_PLAN_HORIZON;
+    use riichi::algo::value::Split;
 
     /// The reading list a hand renders, as a string.
     /// The same hand under `--mode=shape`: one tree, with every
@@ -3133,6 +3134,7 @@ mod tests {
             odds: share,
             ev: 0.,
             floored: share == 0.,
+            split: Split::Odds,
         };
         let measured = describe_outcomes(&price(0.2, OUTCOMES_SHOWN + 1), east);
         assert!(measured.ends_with(" · 1 cheaper way (20%)"), "{measured}");

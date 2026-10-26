@@ -8,12 +8,13 @@ use crate::algo::yaku::{
     Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
 };
 use std::collections::HashMap;
+use std::fmt;
 
 /// What a plan row needs to be priced: the situation, the dora
 /// indicators, and the odds the hand completes at all.
 ///
 /// A nested plan reads only part of the hand, so the yaku it
-/// lands depends on cells it cannot see; [`PriceCtx`] is what
+/// lands depends on cells it cannot see; [`PriceCtx`](super::PriceCtx) is what
 /// carries those cells down to it.
 #[derive(Debug, Clone, Copy)]
 pub struct Pricing {
@@ -35,20 +36,23 @@ impl Pricing {
 
 /// What one reading of the hand is worth.
 ///
-/// `ev` is why the tree carries prices at all, and it is built
-/// to be read against the other readings rather than only
-/// against its siblings: the hand's own completion odds — one exact
-/// whole-hand number — split between the plans by their
-/// relative completion, then multiplied by what each plan pays.
-/// The plan EVs of the root group therefore sum to the hand's
-/// expected value.
+/// It is built to be read against the other readings rather
+/// than only against its siblings: its goal's completion odds —
+/// one whole-hand number, [`Goal::odds`](super::Goal::odds) —
+/// split between the goal's readings by their relative
+/// completion, then multiplied by what each pays. The readings
+/// of a goal therefore sum to the goal's odds and expected
+/// value, and the readings below a nested row sum to that row.
 ///
-/// The split is the approximate part. It reads a plan's share
-/// of the group's completion as the chance the hand finishes
-/// *as that plan*, which is exactly what the per-plan
-/// percentage already claims, so the two columns agree; see
-/// [`plan_completion`](crate::algo::structure::plan_completion) for why that
-/// product is a ratio and not a probability.
+/// The split is the approximate part. A reading's relative
+/// completion multiplies its cells' odds as if each cell had the
+/// draws to itself — sound for dividing one goal between its own
+/// readings, where the error is common to all of them, and not
+/// for comparing a reading of one goal with a reading of
+/// another. `odds` is a share of its goal, divided among the
+/// readings that were enumerated; the goal-level figure is the
+/// one to compare goals by. See
+/// [`plan_completion`](crate::algo::structure::plan_completion).
 #[derive(Debug, Clone)]
 pub struct Price {
     /// How this reading's completions divide between the yaku
@@ -57,13 +61,35 @@ pub struct Price {
     /// arrives as something cheaper, and `ev` is the average
     /// over them.
     pub outcomes: Vec<Outcome>,
-    /// This reading's own odds of arriving: the hand's odds
-    /// times its share of them.
+    /// This reading's share of its goal's odds of arriving.
     pub odds: f64,
+    /// `odds` times the average of what its outcomes pay.
     pub ev: f64,
-    /// Whether zero odds are a floor rather than a measurement;
-    /// see [`unscored`].
+    /// Whether `odds` is zero because the reading is further out
+    /// than the completion odds are scored to
+    /// ([`MAX_EXACT_DISTANCE`]) rather than because it cannot
+    /// finish in the draws left. Such a reading is unranked
+    /// rather than worthless.
     pub floored: bool,
+    /// How the outcome shares were found.
+    pub split: Split,
+}
+
+/// How a price's outcome shares were found. The two are
+/// different kinds of number, and only the first can say which
+/// tile is the takame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// One draw from home: each winning tile lands exactly one
+    /// outcome, so a share is its tiles' live copies over all of
+    /// them, and [`Outcome::tiles`] names the tiles.
+    Tiles,
+    /// Further out, or with a single outcome: shares are ratios
+    /// of completion odds under each yaku's own constraint, and
+    /// no tile is attributed. A combination of readings is
+    /// `Odds` unless every one of them was split by tile, and
+    /// then names tiles only for the parts that were.
+    Odds,
 }
 
 impl Price {
@@ -121,12 +147,41 @@ pub(super) struct Valuer {
 }
 
 impl Valuer {
-    pub(super) fn new(pricing: Pricing, live: &[u8; 34]) -> Self {
+    fn new(pricing: Pricing, live: &[u8; 34]) -> Self {
         Self {
             pricer: Pricer::new(pricing.ctx, live),
             shapes: ShapeCache::new(),
             indicators: pricing.indicators(),
         }
+    }
+}
+
+/// The pricing caches of one hand, shared by every reading
+/// priced against it. Building the constrained shapes an outcome
+/// split asks about is the expensive part of pricing, and the
+/// same questions recur across every row, so a caller that
+/// forgets to share them pays for it many times over.
+///
+/// A [`Valuer`] answers for one situation and one set of live
+/// counts — a yaku goal that zeroes the tiles it cannot use asks
+/// different questions of the wall than the plain goal does — so
+/// there is one per distinct context, dora and live counts.
+#[derive(Default)]
+pub(super) struct Valuers(HashMap<(Context, [u8; 34], [u8; 34]), Valuer>);
+
+impl Valuers {
+    /// The valuer for readings priced against `pricing` that can
+    /// draw `live`.
+    pub(super) fn get(&mut self, pricing: Pricing, live: &[u8; 34]) -> &mut Valuer {
+        self.0
+            .entry((pricing.ctx, pricing.dora, *live))
+            .or_insert_with(|| Valuer::new(pricing, live))
+    }
+}
+
+impl fmt::Debug for Valuers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Valuers({} cached)", self.0.len())
     }
 }
 
@@ -243,7 +298,7 @@ pub(super) fn outcomes_of(
     kept: &[u8; 34],
     odds: f64,
     valuer: &mut Valuer,
-) -> Vec<Outcome> {
+) -> (Vec<Outcome>, Split) {
     let ctx = pricing.ctx;
     let dora = count_dora(kept, &valuer.indicators);
     let pay = |set: &[Yaku], share: f64| {
@@ -267,7 +322,7 @@ pub(super) fn outcomes_of(
     // A reading that will not arrive has nothing to average,
     // and the split is the expensive part of pricing one.
     if credited.is_empty() || odds <= 0. {
-        return vec![pay(credited, 1.)];
+        return (vec![pay(credited, 1.)], Split::Odds);
     }
     // One draw from home the question has an exact answer:
     // every tile that finishes the hand finishes it as
@@ -284,12 +339,12 @@ pub(super) fn outcomes_of(
                 })
                 .collect();
             res.sort_by(|a, b| b.points.cmp(&a.points));
-            return merge_outcomes(res);
+            return (merge_outcomes(res), Split::Tiles);
         }
     }
     let whole = odds_landing(cells, &[], ctx, draws, valuer);
     if whole <= 0. {
-        return vec![pay(credited, 1.)];
+        return (vec![pay(credited, 1.)], Split::Odds);
     }
 
     // Least fragile first: the yaku the reading is likeliest to
@@ -324,7 +379,7 @@ pub(super) fn outcomes_of(
         res.push(pay(credited, 1.));
     }
     res.sort_by(|a, b| b.points.cmp(&a.points));
-    res
+    (res, Split::Odds)
 }
 
 /// Outcomes that pay the same are one outcome, however
@@ -393,11 +448,13 @@ pub(super) fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Pri
     let mut odds = 0.;
     let mut ev = 0.;
     let mut floored = false;
+    let mut by_tile = None;
     let mut outcomes: Vec<Outcome> = Vec::new();
     for price in prices {
         odds += price.odds;
         ev += price.ev;
         floored |= price.floored;
+        by_tile = Some(by_tile.unwrap_or(true) && price.split == Split::Tiles);
         for outcome in &price.outcomes {
             let weight = outcome.share * price.odds;
             match outcomes.iter_mut().find(|o| o.yaku == outcome.yaku) {
@@ -438,5 +495,10 @@ pub(super) fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Pri
         odds,
         ev,
         floored: floored && odds == 0.,
+        split: if by_tile == Some(true) {
+            Split::Tiles
+        } else {
+            Split::Odds
+        },
     }
 }

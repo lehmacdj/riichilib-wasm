@@ -16,5 +16,8 @@ mod readings;
 pub use arrangements::BlockReading;
 pub use goals::{Goal, Goals, Situation, YakuArgError};
 pub use plans::{PriceCtx, ScoredPlan, scored_plans};
-pub use price::{Outcome, Price, Pricing};
+pub use price::{Outcome, Price, Pricing, Split};
 pub use readings::{GoalPlans, Policy, Ranked, RankedGoal, RankedGoals, Reading, Valued};
+
+#[cfg(test)]
+mod tests;

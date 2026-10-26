@@ -7,7 +7,7 @@
 //!
 //! [`ConstrainedShape::arrangements`]: crate::algo::yaku::ConstrainedShape::arrangements
 
-use super::price::{Price, Pricing, Valuer, outcomes_of, unscored};
+use super::price::{Price, Pricing, Split, Valuers, outcomes_of, unscored};
 use crate::algo::structure::Draws;
 use crate::algo::yaku::{Arrangement, Cell, Yaku};
 
@@ -16,12 +16,13 @@ use crate::algo::yaku::{Arrangement, Cell, Yaku};
 /// Its arrangements divide its odds the way a tree's plans
 /// divide a goal's: each is scored on the blocks it still owes,
 /// and takes its share of the whole.
-pub(super) fn priced_arrangements(
-    arrangements: &[Arrangement],
+pub(super) fn priced_arrangements<'a>(
+    arrangements: &'a [Arrangement],
     pricing: Pricing,
     draws: Draws,
-) -> Vec<BlockReading<'_>> {
-    let mut valuer = Valuer::new(pricing, &draws.live);
+    valuers: &mut Valuers,
+) -> Vec<BlockReading<'a>> {
+    let valuer = valuers.get(pricing, &draws.live);
     let odds: Vec<f64> = arrangements
         .iter()
         .map(|a| a.odds(&draws.live, draws.unseen, draws.horizon))
@@ -44,7 +45,7 @@ pub(super) fn priced_arrangements(
             // yaku is not in doubt the way a plan's is.
             let share = if total > 0. { own / total } else { 0. };
             let odds = pricing.hand_odds * share;
-            let outcomes = outcomes_of(&cells, &yaku, pricing, draws, &kept, odds, &mut valuer);
+            let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, draws, &kept, odds, valuer);
             let price = Price {
                 ev: odds
                     * outcomes
@@ -54,6 +55,7 @@ pub(super) fn priced_arrangements(
                 outcomes,
                 odds,
                 floored: unscored(odds, arrangement.cost, draws.horizon),
+                split,
             };
             (arrangement, price)
         })
@@ -101,6 +103,9 @@ fn merge_readings(priced: Vec<(&Arrangement, Price)>) -> Vec<BlockReading<'_>> {
                         mine.tiles.sort_unstable();
                         mine.tiles.dedup();
                     }
+                }
+                if price.split == Split::Odds {
+                    have.price.split = Split::Odds;
                 }
                 have.price.odds = total;
                 have.price.ev += price.ev;

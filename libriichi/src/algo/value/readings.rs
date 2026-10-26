@@ -10,10 +10,12 @@
 use super::arrangements::{BlockReading, priced_arrangements};
 use super::goals::{Goal, Goals};
 use super::plans::{PriceCtx, ScoredPlan, plan_distance, scored_plans};
-use super::price::{Price, combined_price};
+use super::price::{Price, Valuers, combined_price};
 use crate::algo::plan_view::{TreeOpts, flatten_plan_cells};
 use crate::algo::structure::{Node, Plan, View};
 use crate::algo::yaku::Yaku;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// One reading of the whole hand, with its price. A goal that
 /// has nothing worth showing is left out of the list rather than
@@ -225,19 +227,23 @@ pub struct Valued<'a> {
 impl Goals {
     /// Scores and prices every goal's readings.
     pub fn value(&self) -> Valued<'_> {
+        let valuers = Rc::new(RefCell::new(Valuers::default()));
+        let arrangements = self
+            .goals
+            .iter()
+            .filter(|g| g.root.is_none())
+            .map(|g| {
+                let pricing = self.pricing(g);
+                let mut valuers = valuers.borrow_mut();
+                let priced =
+                    priced_arrangements(&g.arrangements, pricing, self.tree.draws, &mut valuers);
+                (g, priced)
+            })
+            .collect();
         Valued {
             goals: self,
-            plans: scored_goals(self, self.tree),
-            arrangements: self
-                .goals
-                .iter()
-                .filter(|g| g.root.is_none())
-                .map(|g| {
-                    let priced =
-                        priced_arrangements(&g.arrangements, self.pricing(g), self.tree.draws);
-                    (g, priced)
-                })
-                .collect(),
+            plans: scored_goals(self, self.tree, &valuers),
+            arrangements,
         }
     }
 }
@@ -436,14 +442,23 @@ impl<'a> Valued<'a> {
 
 /// Every goal with a tree, scored and priced. A goal whose
 /// constraint is on block shape has none and is absent here.
-fn scored_goals(goals: &Goals, t: TreeOpts) -> Vec<GoalPlans<'_>> {
+fn scored_goals<'a>(
+    goals: &'a Goals,
+    t: TreeOpts,
+    valuers: &Rc<RefCell<Valuers>>,
+) -> Vec<GoalPlans<'a>> {
     goals
         .goals
         .iter()
         .filter_map(|goal| {
             let root = goal.root.as_ref()?;
             let tree = t.with_live(goal.live);
-            let price = PriceCtx::root(goals.pricing(goal), &goal.committed, &t.draws.live);
+            let price = PriceCtx::root(
+                goals.pricing(goal),
+                &goal.committed,
+                &t.draws.live,
+                Rc::clone(valuers),
+            );
             let views = t.goal_views(root);
             let (per_view, exact) = scored_plans(&views, &root.goals, tree, Some(&price));
             Some(GoalPlans {
