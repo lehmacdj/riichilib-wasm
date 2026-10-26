@@ -49,6 +49,12 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
 - **Block cells say what they hold and what they still draw** (`(3m+24m)`, `(+555z)`, `{+pair}`), and only group cells carry arrows.
 - **Held red fives are priced** (`min(reds held, fives kept)` per suit, `1 aka`) and shown in every mode, kept cells first.
 
+- **A spare taatsu can be the pair, and reads whole.** `block_tally_cost` lets a spare taatsu serve as the pair at a cost of 1, and `Block::upgrades` gains taatsu→pair. `334455m2367p789s` went from `23p→1p:1  (67p)` to `{23p}  (67p)  uke=2358p×14`. Split views (the taatsu read as two lone tiles) are hidden when they serve no extra share and accept no extra tile, and an exact row dominated by a taatsu-as-pair row is dropped (`3467m` loses `{3m}  467m→1m:1`). It applies only to 3k+2 hands. This revises the 2026-08-17 decision to keep `(4m)(5m)` views, for the pair share only. 3k+2 hands regroup: `123m456m789m23p` now shows a `23p→1p:1` group with the two tanki rows nested one level deeper, where it had two flat rows.
+- **Interchangeable lone tiles are one cell** (`Node::Class`). Lone tiles with the same live copies, the same pair and mentsu distances, `uke=`, `imp=` and odds, the same role (the value role under `--value`), and no reach shared with another tile fold into one cell, `1234567z→1p:1`. `13m24p579s1234567z` went from 101 to 15 lines, and `19m19p19s1234567z` from 6,438 to 13. In a 3k+2 hand the cell's acceptance is the union of its members', which overstates by the member thrown; the legend says so. Yaku-goal trees are not folded.
+- **A group cell is a block token or it unfolds.** One-away group cells that hid a keep/cut choice now expand: `2355779s123m456p1z` shows `Group: 779s  1m:1` with `(79s)  ~7s` and `(77s)  ~9s`. Some output gets longer: the tcorpus cases that changed went from 9,293 to 15,660 lines, the worst being `2566m159p17s2346z` (942 → 1,536), whose root has 415 permutation rows of lone tiles that aren't interchangeable. That is a separate problem.
+- **Scores respect the draws left** (reduced spec). A plan that needs more tiles than there are draws left prints `—` and is left out of the denominator: `135m79p --score --turn 17` went from 100/75/0% to —/—/—. On turn 18 the header says `no draws left: no odds to show` and the score columns are dropped. Tiny nonzero odds print `≈<0.1`, and plans scoring zero are tie-broken widest first.
+- **Shape-mode views name the shares they serve**, e.g. `View 1 (1m:1)  uke=8s×4`.
+
 ## Bug fixes that change behaviour
 
 - **Bad input is refused up front in every mode.**
@@ -75,20 +81,23 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
 - **Complete groups aren't priced on their nested rows**: `Plan: [234p]  5678p→1m  uke=-`, with no repeated `3-shanten p=0.6% ev=25` split across two namings of the same tiles.
 - **`ev=0*` only marks a real floor.** A reading that can't finish in the draws left prints `ev=0`, with no star and no header note.
 
+- **No block of a share is built from nothing** (slack rule A). A block takes at most one block of a share, and a group takes a share only if one of its views has a plan for it whose cells all seed their shares; shapes with fewer tiles than blocks are exempt. `--slack 1 334455m2367p789s` no longer prints the `[345m]  [345m]  ×123` row twice, and phantom rows like `(22p) ×74` are gone from yaku trees.
+- **A committed group whose only visible view doesn't serve its share** no longer collapses to that view's block token.
+
 ## Reviewed changes
 
 Each spec was reviewed independently by Opus 5.5 (xhigh) and Fable 5.1. Approved items are implemented with the reviewers' conditions, and are listed under Improvements or Bug fixes once they land.
 
 | Spec | Size | Opus | Fable | Outcome |
 | --- | --- | --- | --- | --- |
-| Taatsu serving the pair reads `{23p}` (fix `block_tally_cost`'s taatsu→pair cost and drop dominated split views) | medium | Support | Support | Approved. Revisits the 2026-08-17 decision to keep `(4m)(5m)` views, for the pair share only. |
-| Expand one-away group cells that hide a keep/cut choice | medium | Support | Support | Approved, after the taatsu and interchangeable-tiles changes |
-| Slack rule A: no blocks from nothing (a share needs held tiles for each block; a block is indivisible) | medium | Support | Support | Approved |
+| Taatsu serving the pair reads `{23p}` (fix `block_tally_cost`'s taatsu→pair cost and drop dominated split views) | medium | Support | Support | Approved. Revisits the 2026-08-17 decision to keep `(4m)(5m)` views, for the pair share only. Implemented. |
+| Expand one-away group cells that hide a keep/cut choice | medium | Support | Support | Approved, after the taatsu and interchangeable-tiles changes. Implemented. |
+| Slack rule A: no blocks from nothing (a share needs held tiles for each block; a block is indivisible) | medium | Support | Support | Approved. Implemented. |
 | Slack rule B: slack never restructures the exact tree | large | Oppose | Neutral | Not approved; see Needs a decision |
-| Scores against draws left, reduced: `—` when a plan needs more tiles than draws left, `--turn` validated, no-draws note, `≈<0.1` | medium | Support | Support | Approved |
+| Scores against draws left, reduced: `—` when a plan needs more tiles than draws left, `--turn` validated, no-draws note, `≈<0.1` | medium | Support | Support | Approved. Implemented. |
 | Scores against draws left, convolution model for plan odds | medium | Oppose | Oppose | Rejected: the model is c! too pessimistic |
-| Collapse interchangeable isolated tiles into one class cell | large | Support | Support | Approved |
-| Shape mode: label each view with the goals it serves | small | Support | Support | Approved |
+| Collapse interchangeable isolated tiles into one class cell | large | Support | Support | Approved. Implemented. |
+| Shape mode: label each view with the goals it serves | small | Support | Support | Approved. Implemented. |
 | Shape mode: bare brackets for blocks whose role isn't fixed | large | Support (modified: leave `cut` out of the role set) | Neutral (suggests an all-bare variant) | Not unanimous; see Needs a decision |
 | Rank goals by total ev; the readings sit under each goal | large | Support | Support | Approved. Revisits "no summary rows": the objection doesn't apply once every rank key is a goal total. |
 | One goal selection for both modes; a furiten-dropped reading's share folds into the survivor within its goal | medium | Support | Support | Approved (merge only within a goal; never move odds across goals) |
@@ -110,4 +119,4 @@ Each spec was reviewed independently by Opus 5.5 (xhigh) and Fable 5.1. Approved
 - **A wind-blind `--fractal`** (low priority). The tree modes ignore wind yaku unless given `--seat`/`--round`. `--fractal` can't, because the shared `AgariCalculator` has no "no wind" state, so it assumes seat S, round E and says so in its header. Making it truly blind means changing shared game code. Worth a change of its own?
 - **Plan odds within a shared draw budget.** The proposed convolution was rejected as wrong. Fable suggested replacing the per-cell product with an exact product-state calculation in `PlanScorer` (inclusion–exclusion), which would make the trailing `%` closer to a probability. Not yet reviewed as a spec. Worth pursuing?
 - **Left over from moving the value layer into libriichi** (that move is byte-identical, so these would change output and wait for a decision):
-  - A default per-goal cap. `Policy::per_goal_cap` exists and reports truncation, but the CLI leaves it off, so `19m19p19s1234567z --value` still prints about 3,600 readings. Cap it by default, and how should the CLI show the truncation?
+  - A default per-goal cap. `Policy::per_goal_cap` exists and reports truncation, but the CLI leaves it off, so `19m19p19s1234567z --value` still prints about 220 readings (down from about 1,400 once interchangeable tiles fold). Cap it by default, and how should the CLI show the truncation?
