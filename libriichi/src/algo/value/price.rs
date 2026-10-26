@@ -80,7 +80,7 @@ impl Price {
 /// are left, which is exact, and it is further out than
 /// [`MAX_EXACT_DISTANCE`], which is a refusal to guess. Only the
 /// second is unscored.
-pub fn unscored(odds: f64, distance: u8, horizon: u8) -> bool {
+pub(super) fn unscored(odds: f64, distance: u8, horizon: u8) -> bool {
     odds == 0. && distance > MAX_EXACT_DISTANCE && distance <= horizon
 }
 
@@ -389,7 +389,7 @@ fn winning_tiles(
 /// goal's odds, so summing them is exact rather than an
 /// approximation — what it loses is only which reading got
 /// there, which is the question the row below it answers.
-pub fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
+pub(super) fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
     let mut odds = 0.;
     let mut ev = 0.;
     let mut floored = false;

@@ -39,7 +39,7 @@ impl PriceCtx {
     /// them, so they join the cells being priced; without them
     /// the pricer would look at a yakuhai goal's tree and not
     /// find the yakuhai.
-    pub fn root(pricing: Pricing, held: &[PlannedBlock], wall: &[u8; 34]) -> Self {
+    pub(super) fn root(pricing: Pricing, held: &[PlannedBlock], wall: &[u8; 34]) -> Self {
         let outside = held
             .iter()
             .map(|block| Cell {
@@ -59,7 +59,7 @@ impl PriceCtx {
     /// What one cell's subtree is read against: every other
     /// cell of the row joins the fixed remainder, and the
     /// row's own odds become the odds its subtree divides.
-    pub fn nested(&self, siblings: &[Cell], odds: f64) -> Self {
+    fn nested(&self, siblings: &[Cell], odds: f64) -> Self {
         let mut outside = self.outside.clone();
         outside.extend_from_slice(siblings);
         Self {
@@ -95,6 +95,12 @@ impl PriceCtx {
         self.outside
             .iter()
             .fold(0_u8, |acc, c| acc.saturating_add(c.dist))
+    }
+
+    /// Tiles from completing the reading `plan` is a row of:
+    /// what the plan owes, and what the cells outside it owe.
+    pub fn distance(&self, plan: &Plan) -> u16 {
+        plan.dists.iter().map(|&d| u16::from(d)).sum::<u16>() + u16::from(self.extra_draws())
     }
 
     /// A row's acceptance as the reading's rather than the
@@ -138,7 +144,7 @@ pub struct ScoredPlan {
 /// Draws a plan still owes across all of its cells. It counts
 /// nothing outside the tree — a goal holding blocks back owes
 /// those on top; see [`PriceCtx::extra_draws`].
-pub fn plan_distance(plan: &Plan) -> u8 {
+pub(super) fn plan_distance(plan: &Plan) -> u8 {
     plan.dists.iter().sum()
 }
 

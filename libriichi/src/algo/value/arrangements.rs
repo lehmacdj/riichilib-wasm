@@ -16,7 +16,7 @@ use crate::algo::yaku::{Arrangement, Cell, Yaku};
 /// Its arrangements divide its odds the way a tree's plans
 /// divide a goal's: each is scored on the blocks it still owes,
 /// and takes its share of the whole.
-pub fn priced_arrangements(
+pub(super) fn priced_arrangements(
     arrangements: &[Arrangement],
     pricing: Pricing,
     draws: Draws,
@@ -151,6 +151,7 @@ fn arrangement_cells(arrangement: &Arrangement) -> Vec<Cell> {
 /// merged share is their sum — the odds of the 7s becoming
 /// *any* run, which is what a reader who cannot choose actually
 /// faces, and strictly more than any one of them.
+#[derive(Debug, Clone)]
 pub struct BlockReading<'a> {
     /// The arrangements this row stands for, the first of which
     /// supplies the cells every one of them agrees on.

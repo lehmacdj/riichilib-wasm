@@ -11,8 +11,10 @@ mod arrangements;
 mod goals;
 mod plans;
 mod price;
+mod readings;
 
-pub use arrangements::{BlockReading, priced_arrangements};
+pub use arrangements::BlockReading;
 pub use goals::{Goal, Goals, Situation, YakuArgError};
-pub use plans::{PriceCtx, ScoredPlan, plan_distance, scored_plans};
-pub use price::{Outcome, Price, Pricing, combined_price, unscored};
+pub use plans::{PriceCtx, ScoredPlan, scored_plans};
+pub use price::{Outcome, Price, Pricing};
+pub use readings::{GoalPlans, Policy, Ranked, RankedGoal, RankedGoals, Reading, Valued};
