@@ -1,8 +1,8 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::plan_view::{
-    TreeOpts, committed_needs_expansion, committed_single_block, group_holds, holds_complete,
-    plan_cells, row_cells, upside_plans,
+    TreeOpts, committed_needs_expansion, committed_single_block, fold_interchangeable, group_holds,
+    holds_complete, plain_role, plan_cells, row_cells, upside_plans, value_role,
 };
 use riichi::algo::shanten;
 use riichi::algo::structure::{
@@ -86,7 +86,20 @@ Reading the output:
                  every block its share asks for — a block is
                  never split, and no pair or mentsu is built
                  from tiles the hand lacks — unless the shape
-                 has fewer tiles than its goal has blocks. The
+                 has fewer tiles than its goal has blocks.
+                 Lone tiles no plan could tell apart — the same
+                 live copies, distances, acceptance and odds,
+                 nothing near them that another cell wants, and
+                 under --value the same worth (a dragon is not a
+                 guest wind; number tiles never qualify) — are
+                 one cell, written like a group cell:
+                 1234567z→1p:1 is one of them pairing while the
+                 rest go. Its numbers are computed over all of
+                 its tiles (in a hand that must discard first,
+                 its acceptance still counts the one thrown),
+                 and it never unfolds. So an arrow always marks
+                 the committed share of a cell of several tiles:
+                 a group's, or such a class's. The
                  shares
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
@@ -1161,10 +1174,23 @@ fn main() {
         ViewStyle::Refined
     };
     let slack = args.slack;
-    let root = analyze_hand_slack(&tehai, mg, pg, style, slack);
+    let draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
+    // Value only means anything for a hand that could win.
+    // A fragment has no yaku to reach and no points to name, so
+    // it is ranked on speed alone whatever the value flags say.
+    let partial = count < FULL_HAND;
+    let priced = args.value && !partial;
+    let root = hand_tree(
+        &tehai,
+        (mg, pg),
+        style,
+        slack,
+        draws,
+        priced.then(|| situation(&args, style)).as_ref(),
+    );
     let opts = RenderOpts {
         tree: TreeOpts {
-            draws: Draws::for_hand(&tehai, horizon_for_turn(args.turn)),
+            draws,
             all_views: args.all_views,
             slack,
             budget: slack,
@@ -1189,11 +1215,7 @@ fn main() {
         format_shanten(root.stats.distance.into()),
         irregular_note(&tehai, count, (mg, pg), root.stats.distance)
     );
-    // Value only means anything for a hand that could win.
-    // A fragment has no yaku to reach and no points to name, so
-    // it is ranked on speed alone whatever the value flags say.
-    let partial = count < FULL_HAND;
-    if !args.value || partial {
+    if !priced {
         let ignored: Vec<&str> = [
             ("--dora", args.dora.is_some()),
             ("--open", args.open),
@@ -1213,7 +1235,7 @@ fn main() {
             eprintln!("Note: {} ignored: {why}", ignored.join(", "));
         }
     }
-    if !args.value || partial {
+    if !priced {
         render_group(&mut out, &root, 0, opts, None, None, &[]);
         print!("{out}");
         return;
@@ -1232,6 +1254,28 @@ fn main() {
         render_readings(&mut out, &goals, &args, opts);
     }
     print!("{out}");
+}
+
+/// The hand's tree as it is rendered: its interchangeable lone
+/// tiles folded into one cell each, by what they are worth if
+/// the hand is being priced and by speed alone if not.
+fn hand_tree(
+    tehai: &[u8; 34],
+    (mg, pg): (u8, u8),
+    style: ViewStyle,
+    slack: u8,
+    draws: Draws,
+    priced: Option<&Situation>,
+) -> TileGroup {
+    let root = analyze_hand_slack(tehai, mg, pg, style, slack);
+    match priced {
+        Some(situation) => fold_interchangeable(
+            &root,
+            draws,
+            &value_role(situation.ctx, &situation.dora_indicators),
+        ),
+        None => fold_interchangeable(&root, draws, &plain_role),
+    }
 }
 
 /// What `--value` is told about the hand, from the command line.
@@ -1816,6 +1860,8 @@ fn render_nodes_committed(
 fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) -> String {
     let token = match node {
         Node::Block(b) => format_block_token(b, Some(share)),
+        Node::Class(tiles) if share == (0, 0) => format!("~{}", format_tiles(tiles)),
+        Node::Class(tiles) => format!("{}→{}", format_tiles(tiles), format_share(share, dist)),
         Node::Group(tg) => {
             if let Some(b) = committed_single_block(tg, share, opts.tree) {
                 format_block_token(b, Some(share))
@@ -1902,6 +1948,8 @@ fn render_nodes(
                 let stats = block_stats(b, opts);
                 block(out, &mut pending, format_block_token(b, None), stats);
             }
+            // Uncommitted, a class is just its lone tiles.
+            Node::Class(tiles) => pending.extend(tiles.iter().map(|&t| format_tiles(&[t]))),
             Node::Group(sub) => {
                 if let Some((token, stats)) = plain_block_token(sub, opts, attach) {
                     block(out, &mut pending, token, stats);
@@ -2266,16 +2314,16 @@ mod tests {
         );
         let tehai = hand(&args.hand).unwrap();
         let opts = test_opts(&tehai, false, mode, 0, Score::default());
-        let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-        let mut goals = Goals::new(
+        let situation = situation(&args, ViewStyle::Refined);
+        let root = hand_tree(
             &tehai,
-            root,
-            4,
-            1,
-            &situation(&args, ViewStyle::Refined),
-            opts.tree,
-        )
-        .unwrap();
+            (4, 1),
+            ViewStyle::Refined,
+            0,
+            opts.tree.draws,
+            Some(&situation),
+        );
+        let mut goals = Goals::new(&tehai, root, 4, 1, &situation, opts.tree).unwrap();
         if plain_only {
             goals.goals.retain(|g| g.yaku.is_none());
         }
@@ -2977,18 +3025,32 @@ mod tests {
         slack: u8,
     ) -> String {
         let tehai = hand(hand_str).unwrap();
-        let root = analyze_hand_slack(&tehai, mg, pg, ViewStyle::Refined, slack);
         let mut out = String::new();
         let opts = test_opts(&tehai, all_views, mode, slack, Score::default());
+        let root = hand_tree(
+            &tehai,
+            (mg, pg),
+            ViewStyle::Refined,
+            slack,
+            opts.tree.draws,
+            None,
+        );
         render_group(&mut out, &root, 0, opts, None, None, &[]);
         out
     }
 
     fn render_scored(hand_str: &str, mg: u8, pg: u8, score: Score) -> String {
         let tehai = hand(hand_str).unwrap();
-        let root = analyze_hand_slack(&tehai, mg, pg, ViewStyle::Refined, 0);
         let mut out = String::new();
         let opts = test_opts(&tehai, false, Mode::Plan, 0, score);
+        let root = hand_tree(
+            &tehai,
+            (mg, pg),
+            ViewStyle::Refined,
+            0,
+            opts.tree.draws,
+            None,
+        );
         render_group(&mut out, &root, 0, opts, None, None, &[]);
         out
     }
@@ -3306,6 +3368,18 @@ mod tests {
         // ...while a group with several committed plans still
         // gets its subtree.
         assert!(out.contains("Group: 55779s"), "output:\n{out}");
+    }
+
+    #[test]
+    fn interchangeable_tiles_render_as_one_cell_that_never_unfolds() {
+        let out = render_slack("13m24p579s1234567z", 4, 1, false, Mode::Plan, 0);
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("  Plan:")).collect();
+        assert_eq!(rows.len(), 3, "{out}");
+        assert!(rows.iter().any(|r| r.contains("1234567z→1p:1")), "{out}");
+        assert!(!out.contains("Group: 1234567z"), "{out}");
+        // Shape mode follows the shapes: the class is its tiles.
+        let out = render_slack("13m24p579s1234567z", 4, 1, false, Mode::Shape, 0);
+        assert!(out.contains("1z 2z 3z 4z 5z 6z 7z"), "{out}");
     }
 
     #[test]

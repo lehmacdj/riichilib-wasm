@@ -239,6 +239,13 @@ pub struct TileGroup {
 pub enum Node {
     Group(Box<TileGroup>),
     Block(Block),
+    /// Lone tiles no reading can tell apart, read as one cell:
+    /// whichever of them takes a share, every number shown is
+    /// the same (see
+    /// [`fold_interchangeable`](super::plan_view::fold_interchangeable)).
+    /// Its members, sorted, are its tiles. A class never unfolds:
+    /// its readings are symmetric by construction.
+    Class(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -542,6 +549,7 @@ fn node_tiles(node: &Node) -> Vec<u8> {
     match node {
         Node::Group(tg) => tg.tiles.clone(),
         Node::Block(b) => b.tiles(),
+        Node::Class(tiles) => tiles.clone(),
     }
 }
 
@@ -627,6 +635,8 @@ type SeedCache = HashMap<(usize, (u8, u8)), bool>;
 fn seeds(node: &Node, share: (u8, u8), cache: &mut SeedCache) -> bool {
     let tg = match node {
         Node::Block(_) => return share.0 + share.1 <= 1,
+        // Each member is a lone tile, which seeds one block.
+        Node::Class(tiles) => return usize::from(share.0 + share.1) <= tiles.len(),
         Node::Group(tg) => tg,
     };
     let key = (std::ptr::from_ref::<TileGroup>(tg) as usize, share);
@@ -2162,6 +2172,7 @@ fn flat_interpretations(tg: &TileGroup) -> Option<Vec<Vec<Block>>> {
             for node in &v.nodes {
                 match node {
                     Node::Block(b) => blocks.push(b.clone()),
+                    Node::Class(tiles) => blocks.extend(tiles.iter().map(|&t| Block::Isolated(t))),
                     Node::Group(_) => return None,
                 }
             }
@@ -2827,6 +2838,7 @@ mod tests {
             for node in &view.nodes {
                 match node {
                     Node::Block(b) => got.extend(b.tiles()),
+                    Node::Class(tiles) => got.extend(tiles),
                     Node::Group(sub) => {
                         got.extend(sub.tiles.iter().copied());
                         assert_views_partition(sub);
@@ -2850,6 +2862,7 @@ mod tests {
                 for node in &view.nodes {
                     match node {
                         Node::Block(b) => got.extend(b.tiles()),
+                        Node::Class(tiles) => got.extend(tiles),
                         Node::Group(sub) => {
                             got.extend(sub.tiles.iter().copied());
                             check(sub);

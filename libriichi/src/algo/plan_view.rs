@@ -14,9 +14,11 @@
 //! prices as the CLI has to agree on what those cells are.
 
 use super::structure::{
-    Block, Draws, Node, Plan, TileGroup, View, counts_of, enumerate_plans_multi, shape_distance,
+    Block, Draws, Node, Plan, PlanScorer, TileGroup, View, counts_of, enumerate_plans_multi,
+    shape_distance, shape_stats_with_live,
 };
-use super::yaku::Cell;
+use super::yaku::{Cell, Context, Yaku, count_dora};
+use std::collections::BTreeMap;
 
 /// What decides which parts of a plan tree exist: the draws,
 /// and how much of the tree is shown.
@@ -292,6 +294,151 @@ fn splits_a_taatsu(whole: &[Node], split: &[Node]) -> bool {
         })
 }
 
+/// Folds, in every view of `tg`, the lone tiles no reading can
+/// tell apart into one [`Node::Class`] cell.
+///
+/// Plans assign shares to cells, so seven isolated honours are
+/// seven cells, and every way of choosing which one pairs is a
+/// row of its own repeating the same subtree — 56 rows where a
+/// player sees one decision. Folded, they are one cell
+/// (`1234567z→1p:1`) whose numbers are computed from all its
+/// tiles at once, so its acceptance is honestly every member's.
+///
+/// Two lone tiles of a view are interchangeable when swapping
+/// them changes nothing a plan shows, which is decided on what
+/// goes in rather than on what comes out:
+/// - the same live copies, and for the pair and the mentsu
+///   share the same distance, acceptance and improvement counts
+///   and completion odds over `draws`;
+/// - the same `role`, which is what the hand's value makes of
+///   the tile (see [`value_role`]; [`plain_role`] when the
+///   hand is ranked on speed alone);
+/// - and neither reaches anything another tile of the view
+///   reaches (a number tile reaches two steps either way in its
+///   suit, an honour only itself), since a member whose draws
+///   another cell also wants would change that cell's numbers.
+pub fn fold_interchangeable(tg: &TileGroup, draws: Draws, role: &dyn Fn(u8) -> u32) -> TileGroup {
+    let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+    fold_group(tg, draws, role, &mut scorer)
+}
+
+fn fold_group(
+    tg: &TileGroup,
+    draws: Draws,
+    role: &dyn Fn(u8) -> u32,
+    scorer: &mut PlanScorer,
+) -> TileGroup {
+    let views = tg
+        .views
+        .iter()
+        .map(|v| View {
+            nodes: fold_nodes(&v.nodes, draws, role, scorer),
+            ..v.clone()
+        })
+        .collect();
+    TileGroup {
+        views,
+        ..tg.clone()
+    }
+}
+
+fn fold_nodes(
+    nodes: &[Node],
+    draws: Draws,
+    role: &dyn Fn(u8) -> u32,
+    scorer: &mut PlanScorer,
+) -> Vec<Node> {
+    let reach = |t: u8| -> Vec<u8> {
+        if t >= 27 {
+            return vec![t];
+        }
+        let local = t % 9;
+        (local.saturating_sub(2)..=(local + 2).min(8))
+            .map(|l| t - local + l)
+            .collect()
+    };
+    let mut held = [0_u8; 34];
+    for node in nodes {
+        for (h, c) in held.iter_mut().zip(node.counts()) {
+            *h += c;
+        }
+    }
+    // A lone tile that shares its reach with no other tile of
+    // the view, keyed by everything a plan could show about it.
+    let mut classes: BTreeMap<Vec<i64>, Vec<u8>> = BTreeMap::new();
+    for node in nodes {
+        let Node::Block(Block::Isolated(t)) = *node else {
+            continue;
+        };
+        let mine = reach(t);
+        let crowded = held[t as usize] > 1
+            || (0..34_u8)
+                .filter(|&other| other != t && held[other as usize] > 0)
+                .any(|other| reach(other).iter().any(|r| mine.contains(r)));
+        if crowded {
+            continue;
+        }
+        let mut counts = [0_u8; 34];
+        counts[t as usize] = 1;
+        let mut key = vec![i64::from(draws.live[t as usize]), i64::from(role(t))];
+        for share in [(0, 1), (1, 0)] {
+            let stats = shape_stats_with_live(&counts, &[share], &draws.live);
+            key.extend([
+                i64::from(stats.distance),
+                i64::from(stats.acceptance_count),
+                i64::from(stats.improvement_count),
+                (scorer.odds(&counts, share) * 1e9).round() as i64,
+            ]);
+        }
+        classes.entry(key).or_default().push(t);
+    }
+    let mut folded: Vec<Node> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            Node::Group(sub) => {
+                folded.push(Node::Group(Box::new(fold_group(sub, draws, role, scorer))));
+            }
+            Node::Block(Block::Isolated(t)) => {
+                match classes
+                    .values()
+                    .find(|members| members.len() > 1 && members.contains(t))
+                {
+                    // The class stands where its first member did.
+                    Some(members) if members[0] == *t => folded.push(Node::Class(members.clone())),
+                    Some(_) => {}
+                    None => folded.push(node.clone()),
+                }
+            }
+            _ => folded.push(node.clone()),
+        }
+    }
+    folded
+}
+
+/// Every tile plays the same part in a hand ranked on speed
+/// alone.
+pub const fn plain_role(_tile: u8) -> u32 {
+    0
+}
+
+/// The part a tile plays in the hand's value, for
+/// [`fold_interchangeable`] under pricing. A number tile is its
+/// own: its suit decides the flushes, its number tanyao, chanta
+/// and which runs sanshoku, ittsu and iipeiko can use. An
+/// honour's is the han it would score as a triplet (a dragon, the
+/// seat or round wind, or a guest wind worth nothing — the same
+/// split pinfu's pair makes) and the dora it is.
+pub fn value_role(ctx: Context, dora_indicators: &[u8]) -> impl Fn(u8) -> u32 + '_ {
+    move |t| {
+        if t < 27 {
+            return 1000 + u32::from(t);
+        }
+        let mut counts = [0_u8; 34];
+        counts[t as usize] = 1;
+        u32::from(Yaku::Yakuhai(t).han(ctx)) * 16 + u32::from(count_dora(&counts, dora_indicators))
+    }
+}
+
 /// One cell of a plan row as shown: the node, and the share and
 /// distance committed to it.
 #[derive(Debug, Clone, Copy)]
@@ -436,7 +583,7 @@ pub fn group_holds(tg: &TileGroup, tiles: &[u8]) -> bool {
     tg.views.iter().any(|v| {
         v.nodes.iter().any(|n| match n {
             Node::Group(sub) => group_holds(sub, tiles),
-            Node::Block(_) => false,
+            Node::Block(_) | Node::Class(_) => false,
         })
     })
 }
@@ -628,6 +775,94 @@ mod tests {
         }
     }
 
+    /// The classes of the root's first view, folded by `role`.
+    fn fold(hand_str: &str, role: &dyn Fn(u8) -> u32) -> (TileGroup, Vec<Vec<u8>>) {
+        let (root, t) = tree(hand_str);
+        let folded = fold_interchangeable(&root, t.draws, role);
+        let classes = folded.views[0]
+            .nodes
+            .iter()
+            .filter_map(|n| match n {
+                Node::Class(tiles) => Some(tiles.clone()),
+                _ => None,
+            })
+            .collect();
+        (folded, classes)
+    }
+
+    #[test]
+    fn interchangeable_lone_tiles_are_one_cell() {
+        // Seven honours beside 13m, 24p and 579s: which one pairs
+        // is no decision at all, so they are one cell and the 56
+        // permutation rows are 3.
+        let (folded, classes) = fold("13m24p579s1234567z", &plain_role);
+        assert_eq!(classes, vec![tu8![E, S, W, N, P, F, C].to_vec()]);
+        let (_, t) = tree("13m24p579s1234567z");
+        let views = t.plan_views(&folded, None);
+        let per_view = t.plans(&views, &folded.goals);
+        let rows: Vec<&Plan> = per_view
+            .iter()
+            .flatten()
+            .filter(|p| p.goal != (0, 0))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        // The cell is a real cell over every member: as the pair
+        // it accepts any of them.
+        let nodes = &views[0].nodes;
+        let at = nodes
+            .iter()
+            .position(|n| matches!(n, Node::Class(_)))
+            .unwrap();
+        let pairing = rows.iter().find(|p| p.shares[at] == (0, 1)).unwrap();
+        for honour in tu8![E, S, W, N, P, F, C] {
+            assert!(pairing.acceptance.contains(&honour));
+        }
+
+        // A terminal can make a run and an honour cannot, so
+        // they are two classes, not one.
+        let (_, classes) = fold("1m19p19s1234567z", &plain_role);
+        assert_eq!(
+            classes,
+            vec![
+                tu8![1m, 1p, 9p, 1s, 9s].to_vec(),
+                tu8![E, S, W, N, P, F, C].to_vec()
+            ]
+        );
+
+        // Tiles another cell reaches stay apart: 3m beside 45m
+        // shares its draws with that taatsu.
+        let (_, classes) = fold("3m45m1p5p9s123z", &plain_role);
+        assert!(
+            classes.iter().all(|c| !c.contains(&tu8!(3m))),
+            "{classes:?}"
+        );
+    }
+
+    #[test]
+    fn honours_worth_different_han_are_not_interchangeable() {
+        let ctx = Context {
+            closed: true,
+            seat: Some(tu8!(E)),
+            round: Some(tu8!(E)),
+        };
+        let role = value_role(ctx, &[]);
+        let (_, classes) = fold("13m24p579s1234567z", &role);
+        // East is a double wind, worth two han as a triplet; the
+        // dragons are worth one and the guest winds none.
+        assert_eq!(
+            classes,
+            vec![tu8![S, W, N].to_vec(), tu8![P, F, C].to_vec()]
+        );
+        // A dora is worth more than its neighbours.
+        let role = value_role(ctx, &[tu8!(P)]);
+        let (_, classes) = fold("13m24p579s1234567z", &role);
+        assert_eq!(classes, vec![tu8![S, W, N].to_vec(), tu8![P, C].to_vec()]);
+        // Priced, a number tile's suit and number matter, so no
+        // two are interchangeable.
+        let (_, classes) = fold("1m19p19s1234567z", &role);
+        assert!(classes.iter().all(|c| c.iter().all(|&t| t >= 27)));
+    }
+
     #[test]
     fn a_hand_owing_a_discard_does_not_keep_both_tiles_of_a_taatsu() {
         // 11 tiles must throw before drawing, and 2p or 3p is the
@@ -686,7 +921,7 @@ mod tests {
             for v in &tg.views {
                 search.extend(v.nodes.iter().filter_map(|n| match n {
                     Node::Group(g) => Some(&**g),
-                    Node::Block(_) => None,
+                    Node::Block(_) | Node::Class(_) => None,
                 }));
                 let plans = enumerate_plans_multi(
                     &[v.nodes.as_slice()],
