@@ -214,20 +214,25 @@ Reading the output:
                  multiplied by what each pays. The readings of
                  the hand as it stands that the list shows
                  therefore sum to the figure in the header.
-                 Prices are a non-dealer ron at 30 fu, and every
-                 one is a floor: no --dora means no dora; fu
-                 above 30 is not counted; menzen tsumo, ippatsu,
-                 ura dora, double riichi and the situational yaku
+                 Prices are a non-dealer ron at 30 fu, and all
+                 but one kind are floors: no --dora means no
+                 dora; fu above 30 is not counted, which
+                 understates triplet hands most, since concealed
+                 triplets carry fu; menzen tsumo, ippatsu, ura
+                 dora, double riichi and the situational yaku
                  (haitei, houtei, rinshan, chankan) are not
                  counted; chiitoitsu, kokushi and every yakuman
-                 are not modelled, nor are sanankou, sankantsu,
-                 shousangen or honroutou, so a closed toitoi is
-                 understated by at least sanankou's 2 han;
-                 ryanpeiko is credited only as its two iipeiko
-                 (2 han, not 3); calls are not modelled so an
-                 open hand's odds are the closed ones; and pinfu
-                 is credited on its blocks alone because the
-                 two-sided wait is not modelled. 'ev=0*' is a
+                 but suuankou are not modelled, nor are
+                 sankantsu, shousangen or honroutou; sanankou
+                 and suuankou count only triplets already
+                 complete in hand, since under ron a triplet the
+                 winning tile completes is open (exact one tile
+                 from home, a floor further out); calls are not
+                 modelled so an open hand's odds are the closed
+                 ones. The one that may overstate: pinfu needs a
+                 two-sided wait, which is checked one tile from
+                 home, but further out pinfu is credited on its
+                 blocks alone. 'ev=0*' is a
                  floor rather than a measurement: the completion
                  recursion returns an honest zero for a shape
                  more than four tiles from its target (a whole
@@ -1365,7 +1370,8 @@ fn credits(outcome: &Outcome, ctx: Context) -> String {
             _ => y.name(),
         })
         .collect();
-    if ctx.closed {
+    // A yakuman is the whole price: riichi adds nothing to it.
+    if ctx.closed && !yakuman(outcome) {
         parts.insert(0, "riichi".to_owned());
     }
     if outcome.dora > 0 {
@@ -1374,10 +1380,19 @@ fn credits(outcome: &Outcome, ctx: Context) -> String {
     parts.join("+")
 }
 
+/// Whether an outcome is a yakuman, which is priced at the limit
+/// rather than counted in han.
+fn yakuman(outcome: &Outcome) -> bool {
+    outcome.yaku.iter().any(|y| y.yakuman())
+}
+
 /// One outcome as a row reads it.
 fn describe(outcome: &Outcome, ctx: Context) -> String {
     if outcome.points == 0 {
         return credits(outcome, ctx);
+    }
+    if yakuman(outcome) {
+        return format!("{} yakuman {}", credits(outcome, ctx), outcome.points);
     }
     format!(
         "{} {} han {}",

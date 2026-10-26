@@ -82,8 +82,9 @@ pub enum Yaku {
     Junchan,
     /// All triplets: four kotsu and a pair.
     Toitoi,
-    /// All runs, a pair that scores no yakuhai, and — not
-    /// modelled here — a two-sided wait.
+    /// All runs, a pair that scores no yakuhai, and a two-sided
+    /// wait. The wait is only known one draw from home, so
+    /// further out pinfu is credited on its blocks alone.
     Pinfu,
     /// Ittsu: 123, 456 and 789 of one suit.
     Ittsu(u8),
@@ -95,6 +96,17 @@ pub enum Yaku {
     Doukou(u8),
     /// Iipeiko: one run twice, named by the tile it starts on.
     Iipeiko(u8),
+    /// Sanankou: three concealed triplets. Like the two below
+    /// it, an outcome a reading lands rather than a goal to plan
+    /// toward: it is never in [`Yaku::all`], and only
+    /// [`credit_outcome`] produces it.
+    Sanankou,
+    /// Suuankou: four concealed triplets, won on the pair. A
+    /// yakuman, so it replaces every other credit.
+    Suuankou,
+    /// Ryanpeiko: two iipeiko in one closed hand, worth three han
+    /// rather than their two.
+    Ryanpeiko,
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -154,10 +166,13 @@ impl Yaku {
     /// it is offered by default; see [`Yaku::suppressed`] and
     /// [`Yaku::candidates`].
     ///
-    /// Still deliberately small. What is absent is ryanpeiko:
-    /// two runs each doubled is a pair of runs to name, and
-    /// two hundred-odd variants is not a family a goal list can
-    /// prune down to one useful row the way the others are.
+    /// Still deliberately small. Sanankou, suuankou and
+    /// ryanpeiko are absent: they are credited to readings that
+    /// land them ([`credit_outcome`]) but are not goals. Two runs
+    /// each doubled is a pair of runs to name, two hundred-odd
+    /// variants no goal list can prune to one useful row, and a
+    /// concealed triplet is only concealed if nobody calls it,
+    /// which a plan cannot promise.
     pub fn all() -> impl Iterator<Item = Self> {
         std::iter::once(Self::Tanyao)
             .chain((0..3).map(Self::Honitsu))
@@ -217,6 +232,9 @@ impl Yaku {
                 let (num, suit) = (t % 9 + 1, SUITS[(t / 9) as usize]);
                 format!("iipeiko({}{}{}{suit})", num, num + 1, num + 2)
             }
+            Self::Sanankou => "sanankou".to_owned(),
+            Self::Suuankou => "suuankou".to_owned(),
+            Self::Ryanpeiko => "ryanpeiko".to_owned(),
         }
     }
 
@@ -314,7 +332,10 @@ impl Yaku {
             | Self::Ittsu(_)
             | Self::Sanshoku(_)
             | Self::Doukou(_)
-            | Self::Iipeiko(_) => true,
+            | Self::Iipeiko(_)
+            | Self::Sanankou
+            | Self::Suuankou
+            | Self::Ryanpeiko => true,
             Self::Junchan => tile < 27,
         }
     }
@@ -602,10 +623,14 @@ impl Yaku {
             // opens. The triplet sanshoku, alone among the
             // three, keeps both.
             Self::Chanta | Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
-            Self::Toitoi | Self::Doukou(_) => 2,
+            Self::Toitoi | Self::Doukou(_) | Self::Sanankou => 2,
             // Neither survives an open hand at all, rather than
             // merely scoring less; see [`Yaku::requires_closed`].
             Self::Pinfu | Self::Iipeiko(_) => u8::from(ctx.closed),
+            Self::Ryanpeiko => 3 * u8::from(ctx.closed),
+            // A yakuman is priced at the han that reach the
+            // yakuman limit; see [`Yaku::yakuman`].
+            Self::Suuankou => 13,
         }
     }
 
@@ -678,7 +703,13 @@ impl Yaku {
     /// all. Only pinfu is: the flushes and chanta merely score
     /// better closed.
     pub const fn requires_closed(self) -> bool {
-        matches!(self, Self::Pinfu | Self::Iipeiko(_))
+        matches!(self, Self::Pinfu | Self::Iipeiko(_) | Self::Ryanpeiko)
+    }
+
+    /// Whether this is a yakuman: it pays the limit by itself,
+    /// and nothing else in the hand is counted beside it.
+    pub const fn yakuman(self) -> bool {
+        matches!(self, Self::Suuankou)
     }
 }
 
@@ -1070,6 +1101,134 @@ impl Pricer {
     pub const fn context(&self) -> Context {
         self.ctx
     }
+}
+
+/// Triplets a reading already holds complete and concealed: the
+/// floor under sanankou and suuankou.
+///
+/// Only complete cells count, and in each only the triplets
+/// every way of reading it agrees on, so whatever the rest of
+/// the hand becomes and whichever reading the yaku beside it
+/// chose, these are still triplets nobody called. A triplet
+/// still forming is not counted even where it will finish: under
+/// the ron assumption the winning tile may be the one that
+/// completes it, and then it is open. One draw from home that
+/// makes the count exact — the winning tile finishes the one
+/// cell that is not complete — and further out it is a floor.
+pub fn concealed_triplets(cells: &[Cell]) -> u8 {
+    cells
+        .iter()
+        .filter(|c| c.dist == 0 && c.share != (0, 0))
+        .map(|c| {
+            let mut counts = c.counts;
+            fewest_kotsu(&mut counts, c.share.0, c.share.1).unwrap_or(0)
+        })
+        .sum()
+}
+
+/// The fewest triplets any reading of `counts` as exactly `mg`
+/// mentsu and `pg` pairs contains, or `None` if it has no such
+/// reading.
+fn fewest_kotsu(counts: &mut [u8; 34], mg: u8, pg: u8) -> Option<u8> {
+    let Some(at) = counts.iter().position(|&c| c > 0) else {
+        return (mg == 0 && pg == 0).then_some(0);
+    };
+    let mut best: Option<u8> = None;
+    let mut keep = |found: Option<u8>| {
+        if let Some(n) = found {
+            best = Some(best.map_or(n, |b| b.min(n)));
+        }
+    };
+    if mg > 0 && counts[at] >= 3 {
+        counts[at] -= 3;
+        keep(fewest_kotsu(counts, mg - 1, pg).map(|n| n + 1));
+        counts[at] += 3;
+    }
+    if mg > 0 && at < 27 && at % 9 <= 6 && counts[at + 1] > 0 && counts[at + 2] > 0 {
+        for c in &mut counts[at..at + 3] {
+            *c -= 1;
+        }
+        keep(fewest_kotsu(counts, mg - 1, pg));
+        for c in &mut counts[at..at + 3] {
+            *c += 1;
+        }
+    }
+    if pg > 0 && counts[at] >= 2 {
+        counts[at] -= 2;
+        keep(fewest_kotsu(counts, mg, pg - 1));
+        counts[at] += 2;
+    }
+    best
+}
+
+/// Whether `counts`, a finished cell read as `share`, can be
+/// read with `tile` — the winning tile — finishing a run from a
+/// two-sided wait, which is what pinfu asks of the wait.
+///
+/// Any reading will do: the winner chooses the reading that
+/// pays, so 23456m won on the 4m is a two-sided wait (23m+4m,
+/// or 56m+4m) whatever else it could be read as. Only runs and
+/// pairs are tried, since pinfu has nothing else.
+pub fn two_sided_win(counts: &[u8; 34], share: (u8, u8), tile: u8) -> bool {
+    fn walk(counts: &mut [u8; 34], mg: u8, pg: u8, tile: u8, found: bool) -> bool {
+        let Some(at) = counts.iter().position(|&c| c > 0) else {
+            return found && mg == 0 && pg == 0;
+        };
+        if pg > 0 && counts[at] >= 2 {
+            counts[at] -= 2;
+            let ok = walk(counts, mg, pg - 1, tile, found);
+            counts[at] += 2;
+            if ok {
+                return true;
+            }
+        }
+        if mg > 0 && at < 27 && at % 9 <= 6 && counts[at + 1] > 0 && counts[at + 2] > 0 {
+            let num = at % 9;
+            // Won on the low end, the wait was the upper two
+            // tiles, which is a penchan when they are 89; won on
+            // the high end, the lower two, a penchan when 12.
+            let two_sided =
+                (tile as usize == at && num < 6) || (tile as usize == at + 2 && num > 0);
+            for c in &mut counts[at..at + 3] {
+                *c -= 1;
+            }
+            let ok = walk(counts, mg - 1, pg, tile, found || two_sided);
+            for c in &mut counts[at..at + 3] {
+                *c += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+    let mut counts = *counts;
+    walk(&mut counts, share.0, share.1, tile, false)
+}
+
+/// The yaku an outcome is credited with, from the yaku its
+/// reading lands and the triplets it holds concealed
+/// ([`concealed_triplets`]): two iipeiko are one ryanpeiko,
+/// three concealed triplets add sanankou, and four are a
+/// suuankou, which replaces everything else.
+///
+/// Four concealed triplets in a complete reading can only be won
+/// on the pair, since every triplet was complete before the
+/// winning tile: that is the tanki wait suuankou asks for on ron.
+pub fn credit_outcome(set: &[Yaku], concealed: u8) -> Vec<Yaku> {
+    if concealed >= 4 {
+        return vec![Yaku::Suuankou];
+    }
+    let mut res: Vec<Yaku> = set.to_vec();
+    if res.iter().filter(|y| matches!(y, Yaku::Iipeiko(_))).count() >= 2 {
+        res.retain(|y| !matches!(y, Yaku::Iipeiko(_)));
+        res.push(Yaku::Ryanpeiko);
+    }
+    if concealed >= 3 {
+        res.push(Yaku::Sanankou);
+    }
+    res.sort_unstable();
+    res
 }
 
 /// A finished block, as a demand for tiles.

@@ -260,3 +260,78 @@ fn interchangeable_completions_and_a_distant_goal_against_the_weakest_reading() 
         .count();
     assert_eq!(plain_kept, 1);
 }
+
+/// The best outcome of the hand's best reading.
+fn best_outcome(hand_str: &str) -> Outcome {
+    let goals = goals(hand_str, &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    ranked.readings[0].price().best().clone()
+}
+
+#[test]
+fn concealed_triplets_are_credited_and_four_are_a_yakuman() {
+    // Won on the pair, four triplets nobody called are suuankou,
+    // and a yakuman is the whole price.
+    let tanki = best_outcome("111m222p333s444s6m");
+    assert_eq!(tanki.yaku, [Yaku::Suuankou]);
+    assert_eq!(tanki.points, 32000);
+    assert_eq!(tanki.dora, 0);
+    // On a shanpon the triplet the ron tile completes is open,
+    // so three are concealed.
+    let shanpon = best_outcome("111m222p333s4466m");
+    assert_eq!(shanpon.yaku, [Yaku::Toitoi, Yaku::Sanankou]);
+    assert_eq!((shanpon.han, shanpon.points), (5, 8000));
+    let three = best_outcome("111m222p333s456s7m");
+    assert_eq!(three.yaku, [Yaku::Sanankou]);
+    assert_eq!((three.han, three.points), (3, 3900));
+}
+
+#[test]
+fn two_iipeiko_are_a_ryanpeiko_and_a_tanki_is_not_pinfu() {
+    let both = best_outcome("112233m445566p7s");
+    assert_eq!(both.yaku, [Yaku::Ryanpeiko]);
+    assert_eq!((both.han, both.points), (4, 7700));
+}
+
+#[test]
+fn pinfu_needs_a_two_sided_wait_one_tile_from_home() {
+    // Whether the hand's tenpai readings land pinfu: a hand with
+    // a bad wait may rank a rebuild first.
+    let lands_pinfu = |hand_str: &str| {
+        let goals = goals(hand_str, &[]);
+        let valued = goals.value();
+        let ranked = valued.ranked(&Policy::default());
+        let tenpai: Vec<&Reading<'_>> = ranked
+            .readings
+            .iter()
+            .filter(|r| r.goal().yaku.is_none() && r.distance() == 1)
+            .collect();
+        assert!(!tenpai.is_empty());
+        tenpai.iter().any(|r| lands(r, Yaku::Pinfu))
+    };
+    assert!(lands_pinfu("678m567p234s23m55s"));
+    // Penchan and kanchan.
+    assert!(!lands_pinfu("234m567p234s89m55s"));
+    assert!(!lands_pinfu("234m567p234s12m55s"));
+    // 12334m waits on 2m and 5m, and either can be read as
+    // finishing a run from both sides (234m from 34m, 345m from
+    // 34m): the winner chooses the reading that pays.
+    assert!(lands_pinfu("234m567p234s13m55s"));
+}
+
+#[test]
+fn a_triplet_still_forming_is_not_counted_concealed() {
+    // Two complete triplets and a pair that may become the third
+    // on the ron tile: sanankou is never certain, so it is never
+    // credited.
+    let goals = goals("111m222p33s456s1p9p", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert!(
+        ranked
+            .readings
+            .iter()
+            .all(|r| !lands(r, Yaku::Sanankou) && !lands(r, Yaku::Suuankou))
+    );
+}

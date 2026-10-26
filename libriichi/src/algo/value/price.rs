@@ -5,7 +5,8 @@ use crate::algo::structure::{
     Draws, MAX_EXACT_DISTANCE, PlainShape, shape_completion, shape_distance, tiles_of,
 };
 use crate::algo::yaku::{
-    Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
+    Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, concealed_triplets, count_dora,
+    credit_outcome, points, two_sided_win,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -301,15 +302,24 @@ pub(super) fn outcomes_of(
 ) -> (Vec<Outcome>, Split) {
     let ctx = pricing.ctx;
     let dora = count_dora(kept, &valuer.indicators);
+    let concealed = concealed_triplets(cells);
     let pay = |set: &[Yaku], share: f64| {
-        let han: u8 = set.iter().map(|y| y.han(ctx)).sum::<u8>() + u8::from(ctx.closed) + dora;
-        let scores = ctx.closed || !set.is_empty();
-        // One canonical order, so the same yaku reached in a
+        // In one canonical order, so the same yaku reached in a
         // different order are recognised as one outcome by
         // [`merge_outcomes`] and [`combined_price`], and always
         // read the same way.
-        let mut yaku = set.to_vec();
-        yaku.sort_unstable();
+        let yaku = credit_outcome(set, concealed);
+        // A yakuman pays the limit by itself: riichi and dora
+        // are not added to it.
+        let yakuman = yaku.iter().any(|y| y.yakuman());
+        let dora = if yakuman { 0 } else { dora };
+        let han: u8 = yaku.iter().map(|y| y.han(ctx)).sum::<u8>()
+            + if yakuman {
+                0
+            } else {
+                u8::from(ctx.closed) + dora
+            };
+        let scores = ctx.closed || !yaku.is_empty();
         Outcome {
             yaku,
             han,
@@ -432,7 +442,14 @@ fn winning_tiles(
         cell.dist = 0;
         let mut done: Vec<Cell> = cells.to_vec();
         done[at] = cell;
-        res.push((tile, pricer.yaku_of(&done), f64::from(copies)));
+        let mut yaku = pricer.yaku_of(&done);
+        // Pinfu's blocks are not enough: the winning tile has to
+        // finish a run from a two-sided wait, and here, one draw
+        // from home, which tile wins is known.
+        if yaku.contains(&Yaku::Pinfu) && !two_sided_win(&cell.counts, cell.share, tile) {
+            yaku.retain(|&y| y != Yaku::Pinfu);
+        }
+        res.push((tile, yaku, f64::from(copies)));
     }
     (!res.is_empty()).then_some(res)
 }
