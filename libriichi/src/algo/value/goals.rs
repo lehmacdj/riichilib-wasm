@@ -114,7 +114,7 @@ fn cut_tiles(tehai: &[u8; 34], kept: &[u8; 34], held: &[PlannedBlock]) -> Vec<u8
     tiles_of(&left)
 }
 
-/// The yaku `--yaku` asks for, checked.
+/// The yaku [`Situation::yaku`] asks for, checked.
 ///
 /// One argument can name many: bare `iipeiko` is every run,
 /// bare `honitsu` every suit. So a member that scores nothing
@@ -159,7 +159,7 @@ fn forced_yaku(
     Ok(forced)
 }
 
-/// Why a `--yaku` argument was refused.
+/// Why a name in [`Situation::yaku`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YakuArgError {
     /// No yaku goes by this name.
@@ -318,7 +318,7 @@ fn value_goals(
         cut: Vec::new(),
     }];
 
-    // Anything named on the command line joins the candidates
+    // Anything named in the situation joins the candidates
     // however far off it is; `forced_yaku` has already refused
     // the ones this context cannot score or reach.
     let mut candidates = Yaku::candidates(ctx);

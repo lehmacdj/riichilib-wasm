@@ -134,9 +134,11 @@ impl GoalPlans<'_> {
 }
 
 /// Which goals and readings the list offers. Goals named in
-/// [`Situation::yaku`](super::Situation::yaku) bypass every
-/// rule but one: a reading is one reading, listed once, however
-/// many goals reach it.
+/// [`Situation::yaku`](super::Situation::yaku) bypass `bar`,
+/// `supersede` and `furiten`, and are offered whatever their
+/// readings cost in draws; they are still held to the rest: a
+/// reading is one reading, listed once, however many goals
+/// reach it, and `per_goal_cap` lists only their best.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
     /// Admit a yaku goal only when it is worth at least the
@@ -156,9 +158,10 @@ pub struct Policy {
     /// reading; see [`Valued::ranked`].
     pub furiten: bool,
     /// At most this many readings of any one goal, the best
-    /// kept. `None` keeps every one; the readings of the hand as
-    /// it stands are the choice in front of you, and are capped
-    /// only if this says so.
+    /// listed and the rest summed as [`RankedGoal::truncated`].
+    /// `None` keeps every one; the readings of the hand as it
+    /// stands are the choice in front of you, and are capped only
+    /// if this says so.
     pub per_goal_cap: Option<usize>,
 }
 

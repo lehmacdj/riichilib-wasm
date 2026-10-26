@@ -90,9 +90,11 @@ pub enum Split {
     Tiles,
     /// Further out, or with a single outcome: shares are ratios
     /// of completion odds under each yaku's own constraint, and
-    /// no tile is attributed. A combination of readings is
-    /// `Odds` unless every one of them was split by tile, and
-    /// then names tiles only for the parts that were.
+    /// no tile is attributed.
+    ///
+    /// A combination of readings is `Tiles` only if every one of
+    /// them was; otherwise it is `Odds`, and its outcomes still
+    /// name the tiles of the readings that were split by tile.
     Odds,
 }
 
@@ -118,9 +120,17 @@ pub(super) fn unscored(odds: f64, distance: u8, horizon: u8) -> bool {
 /// pays, and how much of the reading's completion ends there.
 #[derive(Debug, Clone)]
 pub struct Outcome {
+    /// The yaku it lands, in canonical order. Riichi is not
+    /// among them: on a closed hand it is implied.
     pub yaku: Vec<Yaku>,
+    /// Every han it scores: its yaku's, plus one for riichi on a
+    /// closed hand, plus `dora` and `aka`. A yakuman scores only
+    /// its own, with neither riichi nor dora.
     pub han: u8,
+    /// What the han pay. Zero for an open hand with no yaku,
+    /// which cannot win however many dora it holds.
     pub points: i32,
+    /// Dora among the tiles it keeps.
     pub dora: u8,
     /// Red fives among them: each a han, like a dora with no
     /// indicator; see [`count_aka`].

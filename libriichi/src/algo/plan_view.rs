@@ -10,8 +10,8 @@
 //!
 //! They are separate from rendering because they also decide
 //! what gets priced: a nested row is priced against the cells
-//! of the row above it, so a client that wants the same nested
-//! prices as the CLI has to agree on what those cells are.
+//! of the row above it, so clients that want the same nested
+//! prices have to agree on what those cells are.
 
 use super::structure::{
     Block, Draws, Node, Plan, PlanScorer, TileGroup, View, counts_of, enumerate_plans_multi,
@@ -198,10 +198,10 @@ fn pairs_wider(w: &Plan, w_kept: &[u8; 34], p: &Plan, p_kept: &[u8; 34]) -> bool
 }
 
 /// The views worth showing: by default, views serving only the
-/// 'cut' share are dropped — they carry no block structure a
-/// real goal can use, and 'cut' in the goals line already says
-/// abandoning the group is optimal — and so are views that a
-/// taatsu read whole or split says no more than (see
+/// cut share `(0, 0)` are dropped — they carry no block
+/// structure a real goal can use, and the group's own cut goal
+/// already says abandoning it is optimal — and so are views
+/// that a taatsu read whole or split says no more than (see
 /// [`subsumes`]). With `upgrades`, views that
 /// serve an upgrade share survive the cut. A committed share
 /// further restricts to views that can serve it (through their
@@ -300,9 +300,10 @@ fn splits_a_taatsu(whole: &[Node], split: &[Node]) -> bool {
 /// Plans assign shares to cells, so seven isolated honours are
 /// seven cells, and every way of choosing which one pairs is a
 /// row of its own repeating the same subtree — 56 rows where a
-/// player sees one decision. Folded, they are one cell
-/// (`1234567z→1p:1`) whose numbers are computed from all its
-/// tiles at once, so its acceptance is honestly every member's.
+/// player sees one decision. Folded, they are one cell (seven
+/// honours sharing one pair) whose numbers are computed from all
+/// its tiles at once, so its acceptance is honestly every
+/// member's.
 ///
 /// Two lone tiles of a view are interchangeable when swapping
 /// them changes nothing a plan shows, which is decided on what
@@ -487,7 +488,7 @@ pub fn row_cells<'a>(nodes: &'a [Node], plan: &Plan, t: TreeOpts) -> Vec<FlatCel
 /// A plan's row cells with degenerate subtrees pre-expanded:
 /// any committed group cell that resolves to a single exact
 /// plan is replaced by that plan's cells, recursively — its
-/// subtree (or opaque `tiles→share` cell) would only restate
+/// subtree (or its cell as one committed share) would only restate
 /// the parent row.
 pub fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, t: TreeOpts) -> Vec<FlatCell<'a>> {
     fn push<'a>(
@@ -551,9 +552,9 @@ pub fn committed_needs_expansion(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -
 }
 
 /// The single block a committed group is left with, when its
-/// share admits exactly one visible reading of one block
-/// (23p→1m is just the taatsu): such a cell reads as that
-/// block. Only exact servers count — a reading that needs slack
+/// share admits exactly one visible reading of one block (23p
+/// committed to one mentsu is just the taatsu): such a cell
+/// reads as that block. Only exact servers count — a reading that needs slack
 /// to serve the share doesn't change what the cell is, and a
 /// lone view left only because no view serves the share is not
 /// the share's reading.
@@ -669,7 +670,7 @@ mod tests {
         );
     }
 
-    /// A hand's tree and the options the CLI renders it with.
+    /// A hand's tree and the options it is read with.
     fn tree(hand_str: &str) -> (TileGroup, TreeOpts) {
         let tehai = hand(hand_str).unwrap();
         let count = tehai.iter().sum();
