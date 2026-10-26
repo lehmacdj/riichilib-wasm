@@ -1,28 +1,56 @@
 //! CLI adapter only; analysis and report construction live in libriichi.
-use riichi::algo::discard_ev::{Request, analyze};
+use clap::builder::RangedU64ValueParser;
+use riichi::algo::discard_ev::{MAX_HORIZON, MAX_NODES, MAX_WORK, Request, analyze};
 use std::fmt::Write;
 
-#[derive(clap::Args, Debug, Default)]
+#[derive(clap::Args, Debug)]
+#[command(next_help_heading = "Discard EV (--fractal)")]
 pub struct Options {
-    /// Exact closed self-draw EV per discard, with fractal geometry.
+    /// Rank discards by exact closed self-draw EV instead of
+    /// reading the hand's shapes (branch geometry in --json).
+    /// Needs a 14-tile hand, one that has just drawn
     #[arg(long, conflicts_with_all = ["open", "value", "yaku", "mg", "pg"])]
     pub fractal: bool,
-    /// Own draws to search (default 2; exact search can grow rapidly).
-    #[arg(long, requires = "fractal")]
-    pub horizon: Option<u8>,
+    /// Own draws to search, 1-6. Exact search grows rapidly: past 3
+    /// draws it usually exceeds even the largest --max-work.
+    /// --turn does not apply here
+    #[arg(
+        long,
+        requires = "fractal",
+        default_value_t = Request::default().horizon,
+        value_parser = clap::value_parser!(u8).range(1..=MAX_HORIZON as i64)
+    )]
+    pub horizon: u8,
     /// Other known tiles, excluding hand and dora indicators.
     #[arg(long, requires = "fractal")]
     pub visible: Option<String>,
     /// Exact unseen pool, already excluding all known tiles.
     #[arg(long, requires = "fractal")]
     pub pool: Option<String>,
-    /// Emit the versioned report including nested branch geometry.
+    /// Print the --fractal report as versioned JSON, including
+    /// each discard's branch geometry, instead of the table
     #[arg(long, requires = "fractal")]
     pub json: bool,
-    #[arg(long, requires = "fractal")]
-    pub max_work: Option<usize>,
-    #[arg(long, requires = "fractal")]
-    pub max_nodes: Option<usize>,
+    /// Search budget: how many search steps the exact analysis
+    /// may take before it gives up with an error (never a
+    /// partial ranking), at most 10000000
+    #[arg(
+        long,
+        requires = "fractal",
+        default_value_t = Request::default().max_work,
+        value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_WORK as u64)
+    )]
+    pub max_work: usize,
+    /// Branch nodes per discard in the --json geometry, at most
+    /// 4096; past it branches are grouped. JSON only: changes neither the
+    /// analysis nor the table
+    #[arg(
+        long,
+        requires = "fractal",
+        default_value_t = Request::default().max_nodes,
+        value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_NODES as u64)
+    )]
+    pub max_nodes: usize,
     /// Use four ordinary fives per suit instead of three ordinary + one red.
     #[arg(long, requires = "fractal")]
     pub no_red_fives: bool,
@@ -43,15 +71,9 @@ pub fn run(
         request.visible.clone_from(v);
     }
     request.pool.clone_from(&opts.pool);
-    if let Some(v) = opts.horizon {
-        request.horizon = v;
-    }
-    if let Some(v) = opts.max_work {
-        request.max_work = v;
-    }
-    if let Some(v) = opts.max_nodes {
-        request.max_nodes = v;
-    }
+    request.horizon = opts.horizon;
+    request.max_work = opts.max_work;
+    request.max_nodes = opts.max_nodes;
     if opts.no_red_fives {
         request.red_fives = [0; 3];
     }

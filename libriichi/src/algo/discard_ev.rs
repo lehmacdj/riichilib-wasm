@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 pub const MAX_HORIZON: usize = 6;
+/// Largest search budget a request may ask for.
+pub const MAX_WORK: usize = 10_000_000;
+/// Largest display budget per discard a request may ask for.
+pub const MAX_NODES: usize = 4096;
 type Counts = [u8; 37];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -221,12 +225,12 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
         "horizon must be between 1 and {MAX_HORIZON} own draws"
     );
     ensure!(
-        (1..=10_000_000).contains(&request.max_work),
-        "max_work must be between 1 and 10000000"
+        (1..=MAX_WORK).contains(&request.max_work),
+        "max_work must be between 1 and {MAX_WORK}"
     );
     ensure!(
-        (1..=4096).contains(&request.max_nodes),
-        "max_nodes must be between 1 and 4096 per discard"
+        (1..=MAX_NODES).contains(&request.max_nodes),
+        "max_nodes must be between 1 and {MAX_NODES} per discard"
     );
     ensure!(
         request.red_fives.iter().all(|&n| n <= 4),
@@ -549,7 +553,7 @@ pub fn analyze(request: &Request) -> Result<Report> {
     // Extraction replays cached decisions. Give it a separate budget so the
     // display cap cannot silently affect which candidate can be analyzed.
     engine.work = 0;
-    engine.budget = 10_000_000;
+    engine.budget = MAX_WORK;
     for (candidate, (state, stats)) in candidates.iter_mut().zip(roots) {
         candidate.nodes = tree(&mut engine, state, stats, request.max_nodes)?;
         candidate.grouped_nodes = candidate.nodes.iter().filter(|n| n.grouped).count();

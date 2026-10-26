@@ -1,4 +1,5 @@
-use clap::{Parser, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::shanten;
 use riichi::algo::structure::{
     Block, GoalShape, Node, PlainShape, Plan, PlanScorer, TileGroup, View, ViewStyle,
@@ -241,23 +242,21 @@ Reading the output:
                  slack budget";
 
 #[derive(Parser, Debug)]
-#[command(author, version, about, after_help = LEGEND)]
+#[command(author, version, about, after_long_help = LEGEND)]
 struct Args {
-    #[command(flatten)]
-    fractal: riichi_cli_tools::discard_ev::Options,
     /// Hand string (e.g. 234456m123p789s11z)
     hand: String,
 
-    /// Mentsu goal (default: derived from hand size, capped at 4)
-    #[arg(long)]
+    /// Mentsu goal, 0-4 (default: derived from hand size)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=4))]
     mg: Option<u8>,
 
-    /// Pair goal (default: derived from hand size)
-    #[arg(long)]
+    /// Pair goal, 0-1 (default: derived from hand size)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=1))]
     pg: Option<u8>,
 
     /// One view per interpretation instead of factoring shared
-    /// blocks out into nested groups
+    /// blocks out into nested groups, within each group
     #[arg(long)]
     flat: bool,
 
@@ -273,13 +272,13 @@ struct Args {
     #[arg(long, value_enum, default_value = "plan")]
     mode: Mode,
 
-    /// Current turn, 1-18. Plans are ordered by how likely they
+    /// Current turn (1-18). Plans are ordered by how likely they
     /// are to complete in the draws you have left (18 - turn),
     /// so the turn decides whether a slow but wide shape has
     /// time to pay off: early, a lone tile two draws from a
     /// mentsu can outrank a narrow taatsu one draw away; late,
     /// it cannot
-    #[arg(long, default_value_t = 6)]
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=18))]
     turn: u8,
 
     /// Which completion odds to show, as a comma-separated list
@@ -326,7 +325,8 @@ struct Args {
 
     /// Seat wind (E/S/W/N). Without it the wind yaku are simply
     /// not candidates: the analysis is blind to them rather than
-    /// guessing which wind scores
+    /// guessing which wind scores. --fractal cannot be blind to
+    /// winds: it assumes seat S and round E, and says so
     #[arg(long)]
     seat: Option<String>,
 
@@ -339,7 +339,8 @@ struct Args {
     /// hand, priced by the yaku it lands. Off by default, which
     /// ranks on speed and shows the hand's own plan tree; never
     /// available for a hand shorter than 13 tiles, which has no
-    /// value to speak of
+    /// value to speak of. Red fives (0m/0p/0s) count as plain
+    /// fives here: aka dora are not priced
     #[arg(long)]
     value: bool,
 
@@ -365,9 +366,12 @@ struct Args {
     /// this many tiles over the optimal distance surface as
     /// upgrade goal shares («…») and Plan+ rows explaining
     /// improvement tiles. The budget is per root-to-leaf path.
-    /// 0 (the default) restores exact-only output; capped at 1
-    #[arg(long, default_value_t = 0)]
+    /// 0 (the default) restores exact-only output; at most 1
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
     slack: u8,
+
+    #[command(flatten)]
+    fractal: riichi_cli_tools::discard_ev::Options,
 }
 
 /// One entry of the `--score` list. The entries are
@@ -797,14 +801,7 @@ fn value_goals(
             live: red.live,
             ..opts
         };
-        let root = analyze_hand_with_live(
-            &red.tiles,
-            red.mg,
-            red.pg,
-            style,
-            args.slack.min(1),
-            &red.live,
-        );
+        let root = analyze_hand_with_live(&red.tiles, red.mg, red.pg, style, args.slack, &red.live);
         // Dora among the tiles this goal can actually use, plus
         // any sitting in the blocks it holds back.
         let held: u8 = red
@@ -2109,9 +2106,33 @@ fn format_dist_suffix(dist: u8) -> String {
 }
 
 fn main() {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     if args.fractal.fractal {
+        // The plan tree's flags have nothing to act on here, and
+        // --turn's draws left would compete with --horizon.
+        let ignored: Vec<String> = [
+            "turn",
+            "mode",
+            "flat",
+            "all_views",
+            "score",
+            "no_score",
+            "slack",
+            "yaku_slack",
+        ]
+        .into_iter()
+        .filter(|id| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|id| format!("--{}", id.replace('_', "-")))
+        .collect();
+        if !ignored.is_empty() {
+            eprintln!(
+                "Note: {} ignored: --fractal ranks discards rather than drawing \
+                 the plan tree, and searches --horizon draws rather than --turn's",
+                ignored.join(", ")
+            );
+        }
         match riichi_cli_tools::discard_ev::run(
             &args.hand,
             &args.fractal,
@@ -2138,15 +2159,15 @@ fn main() {
 
     let count: u8 = tehai.iter().sum();
     let (default_mg, default_pg) = default_goal(count);
-    let mg = args.mg.unwrap_or(default_mg).min(4);
-    let pg = args.pg.unwrap_or(default_pg).min(1);
+    let mg = args.mg.unwrap_or(default_mg);
+    let pg = args.pg.unwrap_or(default_pg);
 
     let style = if args.flat {
         ViewStyle::Flat
     } else {
         ViewStyle::Refined
     };
-    let slack = args.slack.min(1);
+    let slack = args.slack;
     // A hand runs 18 turns; the player has that many draws left
     // minus the ones already taken, and at least one.
     let horizon = 18_u8.saturating_sub(args.turn).clamp(1, 17);
@@ -4775,6 +4796,26 @@ mod tests {
         assert_eq!(default_goal(6), (2, 0));
         assert_eq!(default_goal(5), (1, 1));
         assert_eq!(default_goal(2), (0, 1));
+    }
+
+    #[test]
+    fn out_of_range_flags_are_refused_rather_than_capped() {
+        for argv in [
+            &["--turn", "0"][..],
+            &["--turn", "19"],
+            &["--mg", "5"],
+            &["--pg", "2"],
+            &["--slack", "2"],
+            &["--fractal", "--horizon", "7"],
+            &["--fractal", "--max-work", "0"],
+            &["--fractal", "--max-nodes", "4097"],
+        ] {
+            let full = ["analyze_hand", "123m"]
+                .into_iter()
+                .chain(argv.iter().copied());
+            assert!(Args::try_parse_from(full).is_err(), "{argv:?}");
+        }
+        assert!(Args::try_parse_from(["analyze_hand", "123m", "--turn", "18"]).is_ok());
     }
 
     #[test]
