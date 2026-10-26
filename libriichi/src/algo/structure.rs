@@ -574,21 +574,27 @@ pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8;
 }
 
 /// Candidate shares for every node, restricted to those a plan
-/// within `max_budget` could possibly use.
+/// within `max_budget` could possibly use, and, given a cache to
+/// check with, to those the node can seed (see [`seeds`]).
 fn plan_candidates(
     nodes: &[Node],
     child_counts: &[[u8; 34]],
     max_budget: u8,
     live: &[u8; 34],
+    mut seeded: Option<&mut SeedCache>,
 ) -> Vec<Vec<PlanCandidate>> {
     nodes
         .iter()
         .zip(child_counts)
-        .map(|(_, counts)| {
+        .map(|(node, counts)| {
             (0..=4_u8)
                 .flat_map(|m| [(m, 0_u8), (m, 1_u8)])
                 .filter_map(|(m, p)| {
-                    if shape_distance(counts, m, p) > max_budget {
+                    if shape_distance(counts, m, p) > max_budget
+                        || seeded
+                            .as_deref_mut()
+                            .is_some_and(|cache| !seeds(node, (m, p), cache))
+                    {
                         return None;
                     }
                     let stats = shape_stats_with_live(counts, &[(m, p)], live);
@@ -601,6 +607,56 @@ fn plan_candidates(
                 .collect()
         })
         .collect()
+}
+
+/// Memo of [`seeds`] for groups, keyed by the group's address
+/// (valid for one enumeration, which borrows the tree) and the
+/// share.
+type SeedCache = HashMap<(usize, (u8, u8)), bool>;
+
+/// Whether `node` can take `share` holding a tile for every
+/// block the share asks for. A share block with no tile behind
+/// it accepts every tile there is, which no cell can show, and
+/// whenever such a share is optimal a seeded reading ties with
+/// it (a complete mentsu broken into a taatsu and a pair seed
+/// costs the same two tiles as a pair from nothing), so nothing
+/// is lost by refusing it. A block is indivisible: it seeds at
+/// most one block of a share. A group seeds a share when one of
+/// its views has a plan for it, at the group's own distance for
+/// it, whose cells all seed theirs.
+fn seeds(node: &Node, share: (u8, u8), cache: &mut SeedCache) -> bool {
+    let tg = match node {
+        Node::Block(_) => return share.0 + share.1 <= 1,
+        Node::Group(tg) => tg,
+    };
+    let key = (std::ptr::from_ref::<TileGroup>(tg) as usize, share);
+    if let Some(&hit) = cache.get(&key) {
+        return hit;
+    }
+    let target = shape_distance(&counts_of(&tg.tiles), share.0, share.1);
+    let res = tg
+        .views
+        .iter()
+        .any(|v| seeded_split(&v.nodes, share, target, cache));
+    cache.insert(key, res);
+    res
+}
+
+/// Whether `nodes` can split `share` between them at a total
+/// distance of exactly `budget`, each node seeding its part.
+fn seeded_split(nodes: &[Node], share: (u8, u8), budget: u8, cache: &mut SeedCache) -> bool {
+    let Some((node, rest)) = nodes.split_first() else {
+        return share == (0, 0) && budget == 0;
+    };
+    let counts = node.counts();
+    (0..=share.0).any(|m| {
+        (0..=share.1).any(|p| {
+            let dist = shape_distance(&counts, m, p);
+            dist <= budget
+                && seeds(node, (m, p), cache)
+                && seeded_split(rest, (share.0 - m, share.1 - p), budget - dist, cache)
+        })
+    })
 }
 
 /// Plans for each of several views of the same tiles (`lists`
@@ -643,22 +699,34 @@ pub fn enumerate_plans_multi(
         .map(|&(mg, pg)| shape_distance(&total, mg, pg))
         .collect();
     let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
+    let tile_count: u16 = total.iter().map(|&c| u16::from(c)).sum();
 
     let n_unseen = f64::from(unseen).max(1.);
     let mut cache = CellCache::new();
+    let mut seeded = SeedCache::new();
     let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
     let mut per_list_counts: Vec<Vec<[u8; 34]>> = Vec::with_capacity(lists.len());
     for nodes in lists {
         let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
-        let candidates = plan_candidates(nodes, &child_counts, max_budget, live);
+        let candidates = plan_candidates(nodes, &child_counts, max_budget, live, Some(&mut seeded));
+        // A shape with fewer tiles than its goal has blocks cannot
+        // seed them all, and must be let build some from nothing.
+        let mut unseeded = None;
         let mut plans = Vec::new();
         for (&goal, &target) in goals.iter().zip(&targets) {
+            let candidates = if u16::from(goal.0 + goal.1) <= tile_count {
+                &candidates
+            } else {
+                unseeded.get_or_insert_with(|| {
+                    plan_candidates(nodes, &child_counts, max_budget, live, None)
+                })
+            };
             // Slack applied to the cut goal would mean paying a
             // tile to contribute nothing.
             let goal_slack = if goal == (0, 0) { 0 } else { slack };
             let start = plans.len();
             plan_dfs(
-                &candidates,
+                candidates,
                 0,
                 goal,
                 target + goal_slack,
@@ -2834,6 +2902,55 @@ mod tests {
             .expect("23p read whole");
         assert!(whole.goals.contains(&(0, 1)));
         assert!(whole.acceptance.contains(&tu8!(2p)) && whole.acceptance.contains(&tu8!(3p)));
+    }
+
+    #[test]
+    fn no_block_is_built_from_nothing() {
+        // With slack, 334455m could hand one [345m] a mentsu and a
+        // pair, the pair from two draws of a tile the hand lacks:
+        // every tile is then "acceptance", no cell can show the
+        // pair, and the rows differ only in which [345m] it was.
+        // A block takes at most one block of a share, and a group
+        // a share only some reading of it seeds.
+        fn check(tg: &TileGroup, live: &[u8; 34]) {
+            let lists: Vec<&[Node]> = tg.views.iter().map(|v| v.nodes.as_slice()).collect();
+            let goals: Vec<(u8, u8)> = tg.goals.iter().chain(&tg.upgrade_goals).copied().collect();
+            let per_view = enumerate_plans_multi(
+                &lists,
+                &goals,
+                live,
+                unseen_of(live),
+                1,
+                DEFAULT_PLAN_HORIZON,
+            );
+            for (nodes, plans) in lists.iter().zip(&per_view) {
+                for plan in plans {
+                    for (node, &(m, p)) in nodes.iter().zip(&plan.shares) {
+                        if let Node::Block(b) = node {
+                            assert!(m + p <= 1, "{b:?} took {:?}", (m, p));
+                        }
+                    }
+                }
+            }
+            for v in &tg.views {
+                for n in &v.nodes {
+                    if let Node::Group(sub) = n {
+                        check(sub, live);
+                    }
+                }
+            }
+        }
+        let tiles = hand("334455m2367p789s").unwrap();
+        check(
+            &analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1),
+            &live_counts(&tiles),
+        );
+
+        // A shape with fewer tiles than its goal has blocks cannot
+        // seed them all and still has its plan: a yaku that keeps
+        // one tile of the hand reads it toward the whole goal.
+        let plans = enumerate_plans(&[Node::Block(Block::Isolated(tu8!(3m)))], &[(4, 1)]);
+        assert_eq!(plans.len(), 1);
     }
 
     #[test]

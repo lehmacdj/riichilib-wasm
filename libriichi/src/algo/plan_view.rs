@@ -407,10 +407,12 @@ pub fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
 /// share admits exactly one visible reading of one block
 /// (23p→1m is just the taatsu): such a cell reads as that
 /// block. Only exact servers count — a reading that needs slack
-/// to serve the share doesn't change what the cell is.
+/// to serve the share doesn't change what the cell is, and a
+/// lone view left only because no view serves the share is not
+/// the share's reading.
 pub fn committed_single_block(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<&Block> {
     match visible_views(tg, t, Some(share), false)[..] {
-        [view] => match view.nodes.as_slice() {
+        [view] if view.goals.contains(&share) => match view.nodes.as_slice() {
             [Node::Block(b)] => Some(b),
             _ => None,
         },

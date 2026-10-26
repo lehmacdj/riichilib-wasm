@@ -82,7 +82,12 @@ Reading the output:
                  sibling shapes of a view; each cell assigns one
                  share to one sibling: block cells carry it in
                  their brackets, group cells annotate it
-                 (2355779s→2m:2). The shares
+                 (2355779s→2m:2). A cell holds a tile toward
+                 every block its share asks for — a block is
+                 never split, and no pair or mentsu is built
+                 from tiles the hand lacks — unless the shape
+                 has fewer tiles than its goal has blocks. The
+                 shares
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
                  line ends with the plan's committed acceptance.
