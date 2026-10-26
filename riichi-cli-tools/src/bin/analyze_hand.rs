@@ -53,7 +53,9 @@ Reading the output:
                  optimal are hidden; pass --all-views to show them.
                  A group whose only visible reading is one block
                  renders as that block's token with the group's
-                 goals and stats.
+                 goals and stats — nested in a view, only when it
+                 has more than one share; otherwise it reads as a
+                 plain block.
   goals cut|2m|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
                  to its parent; several can be optimal simultaneously.
@@ -73,11 +75,13 @@ Reading the output:
                  (2355779s→2m:2). The shares
                  sum to the goal — so a share on one sibling is only
                  ever reachable in the combinations shown — and the
-                 line ends with the plan's committed acceptance
-                 (widest first). Plans belong to a view (one block
-                 reading of the tiles); when several views survive,
-                 their plans are listed together in view order —
-                 rows name their shapes, so each stands alone.
+                 line ends with the plan's committed acceptance.
+                 Plans belong to a view (one block reading of the
+                 tiles); when several views survive, their plans
+                 are listed together, likeliest to complete in
+                 the draws left first (see --turn; under --value,
+                 best ev first) — rows name their shapes, so each
+                 stands alone.
                  By default (--mode=plan) each plan is its own
                  subtree: every group below is committed to its
                  share (Group: 55779s 1m+1p:1), with views,
@@ -241,7 +245,8 @@ Reading the output:
                  default; --slack 1 turns it on)
   «1m:1»         an upgrade goal share: reachable only at the
                  parent's distance + 1, so pursuing it spends the
-                 slack budget
+                 slack budget. Its own distance is always shown,
+                 :0 included
   --fractal      a table of discards, best EV first. hand is the
                  shanten after the discard and uke the tiles that
                  lower it, with their unseen copies. The next
@@ -2986,8 +2991,8 @@ fn node_counts(node: &Node) -> [u8; 34] {
 
 /// Every plan of `views` against `goals`, with the exact ones
 /// scored, priced if `opts` carries [`Pricing`], and ordered
-/// best first — by expected value when they are priced, and by
-/// the enumeration's own order when they are not.
+/// best first across all the views — by expected value when
+/// they are priced, and by completion odds when they are not.
 ///
 /// Pricing changes the order deliberately. Unpriced, a group's
 /// plans rank on speed alone, which is the right answer only
@@ -3033,6 +3038,14 @@ fn scored_plans(
         }
     }
     let Some(price) = price else {
+        // Unpriced, the plans rank on speed alone: likeliest to
+        // complete in the draws left first, across every view
+        // rather than view by view. The sort is stable, so ties
+        // keep the enumeration's own order. Odds are compared
+        // rounded, so float noise between plans that are really
+        // tied cannot reorder them.
+        let key = |e: &ScoredPlan| (e.odds * 1e9).round();
+        exact.sort_by(|a, b| key(b).total_cmp(&key(a)));
         return (per_view, exact);
     };
     let pricing = price.pricing;
@@ -3151,7 +3164,14 @@ fn render_group(
     if let [view] = views[..]
         && let [Node::Block(b)] = view.nodes.as_slice()
     {
-        let token = format_block_token(b, committed);
+        // Plan mode reads an uncommitted group with a single
+        // goal — the root — as committed to it, so a lone tile
+        // there wears its target's brackets like any plan cell.
+        let role = match (committed, &tg.goals[..]) {
+            (None, &[goal]) if opts.mode == Mode::Plan => Some(goal),
+            _ => committed,
+        };
+        let token = format_block_token(b, role);
         let summary = match committed {
             Some(share) => committed_stats(tg, share, opts),
             None => group_summary(tg, opts, attach),
@@ -3237,9 +3257,10 @@ fn render_views(
 /// Plan-mode rendering of a group's visible views: plans are
 /// enumerated jointly across the views so slack plans can be
 /// judged against every exact plan, then rendered in two
-/// passes — exact plans first, in view order (no View headers:
-/// plan rows name their shapes, so rows from different block
-/// readings stay unambiguous listed together), then surviving
+/// passes — exact plans first, likeliest first across every
+/// view (no View headers: plan rows name their shapes, so rows
+/// from different block readings stay unambiguous listed
+/// together), then surviving
 /// Plan+ rows ordered by promotion weight. Subtrees appear only
 /// for group siblings still two or more tiles from their
 /// committed share or resolving into several blocks — complete,
@@ -3582,10 +3603,13 @@ fn committed_needs_expansion(share: (u8, u8), dist: u8) -> bool {
     dist >= 2 || m + p >= 2
 }
 
-/// Renders a view's nodes with each sibling committed to its
-/// plan share: groups recurse committed; blocks wear the share
-/// in their brackets (e.g. a taatsu slated to serve the pair
-/// renders {46m}).
+/// Expands every group sibling of a plan row under it, each
+/// committed to its plan share (--all-views). Nothing that
+/// would be a bare token prints — a block sibling, a cut group,
+/// or a group collapsing to a block with no stats to add: the
+/// row's own cells already show each of those in the brackets
+/// of its share, and a line of them below the row would only
+/// repeat it.
 fn render_nodes_committed(
     out: &mut String,
     nodes: &[Node],
@@ -3595,7 +3619,6 @@ fn render_nodes_committed(
     price: Option<&PriceCtx>,
     row: Option<&Price>,
 ) {
-    let indent = DETAIL_LINE_INDENT.repeat(indent_level);
     let cells: Vec<Cell> = nodes
         .iter()
         .zip(plan.shares.iter().zip(&plan.dists))
@@ -3606,41 +3629,32 @@ fn render_nodes_committed(
             block: None,
         })
         .collect();
-    let mut pending: Vec<String> = Vec::new();
-    let flush = |out: &mut String, pending: &mut Vec<String>| {
-        if !pending.is_empty() {
-            let _ = writeln!(out, "{}{}", indent, pending.join(" "));
-            pending.clear();
-        }
-    };
-
     for (at, (node, &share)) in nodes.iter().zip(plan.shares.iter()).enumerate() {
-        match node {
-            Node::Block(b) => pending.push(format_block_token(b, Some(share))),
-            Node::Group(sub) => {
-                flush(out, &mut pending);
-                let sub_price = price.zip(row).map(|(ctx, p)| {
-                    let rest: Vec<Cell> = cells
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, _)| i != at)
-                        .map(|(_, c)| *c)
-                        .collect();
-                    ctx.nested(&rest, p.odds)
-                });
-                render_group(
-                    out,
-                    sub,
-                    indent_level,
-                    opts,
-                    Some(share),
-                    sub_price.as_ref(),
-                    &[],
-                );
-            }
+        let Node::Group(sub) = node else { continue };
+        let sub_price = price.zip(row).map(|(ctx, p)| {
+            let rest: Vec<Cell> = cells
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != at)
+                .map(|(_, c)| *c)
+                .collect();
+            ctx.nested(&rest, p.odds)
+        });
+        let mut lines = String::new();
+        render_group(
+            &mut lines,
+            sub,
+            indent_level,
+            opts,
+            Some(share),
+            sub_price.as_ref(),
+            &[],
+        );
+        let token_only = lines.lines().count() == 1 && !lines.trim().contains(' ');
+        if !token_only {
+            out.push_str(&lines);
         }
     }
-    flush(out, &mut pending);
 }
 
 /// The single block a committed group is left with, when its
@@ -3751,12 +3765,49 @@ fn render_nodes(
         match node {
             Node::Block(b) => pending.push(format_block_token(b, None)),
             Node::Group(sub) => {
+                if let Some(token) = plain_block_token(sub, opts, attach) {
+                    pending.push(token);
+                    continue;
+                }
                 flush(out, &mut pending);
                 render_group(out, sub, indent_level, opts, None, None, attach);
             }
         }
     }
     flush(out, &mut pending);
+}
+
+/// The token of a nested group that is one block with nothing a
+/// plain block would not also say: a single share, so its goals
+/// and stats would only restate the token. Such a group renders
+/// exactly like a block sibling, so whether a block is annotated
+/// never depends on how the analysis happened to represent it.
+/// Upgrade shares count toward "more than one" only for an
+/// unfinished block — on a finished run, triplet or pair they
+/// are noise. A group some value goal hangs on always keeps its
+/// line, since that goal is named there.
+fn plain_block_token(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Option<String> {
+    let [view] = visible_views(tg, opts.all_views, None, false)[..] else {
+        return None;
+    };
+    let [Node::Block(b)] = view.nodes.as_slice() else {
+        return None;
+    };
+    let [goal] = tg.goals[..] else {
+        return None;
+    };
+    if attach.iter().any(|sub| sub.tiles == tg.tiles) {
+        return None;
+    }
+    let mut counts = [0_u8; 34];
+    for &t in &tg.tiles {
+        counts[t as usize] += 1;
+    }
+    let finished = shape_distance(&counts, goal.0, goal.1) == 0;
+    if opts.slack > 0 && !finished && !tg.upgrade_goals.is_empty() {
+        return None;
+    }
+    Some(format_block_token(b, None))
 }
 
 fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> String {
@@ -3800,9 +3851,13 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
                 .iter()
                 .filter(|_| opts.slack > 0)
                 .map(|&(m, p)| {
+                    // Always with its distance, :0 included: an
+                    // upgrade costs a tile at the parent, so a
+                    // bare «1p» would read as free.
                     format!(
-                        "«{}{}»",
-                        format_share((m, p), shape_distance(&counts, m, p)),
+                        "«{}:{}{}»",
+                        format_goal(m, p),
+                        shape_distance(&counts, m, p),
                         odds(m, p)
                     )
                 }),
@@ -5215,7 +5270,75 @@ mod tests {
         // their token line, brackets carrying the share and
         // stats following.
         assert!(out.contains("(34m)  uke=25m×8"), "output:\n{out}");
-        // A complete pair's line is just its token.
-        assert!(out.contains("<77p>\n"), "output:\n{out}");
+        // A line that would be just a token repeats the row
+        // above it, so it is not printed.
+        assert!(
+            !out.lines()
+                .any(|l| l.trim() == "<77p>" || l.trim() == "~55s"),
+            "output:\n{out}"
+        );
+        assert!(out.contains("Plan: (34m)  [789m]  <77p>"), "output:\n{out}");
+    }
+
+    #[test]
+    fn plans_are_ordered_by_their_odds_across_views() {
+        // The hand's plans come from several views; listing them
+        // view by view put a 46% plan above a 64% one.
+        let out = render_scored(
+            "1112345678999m",
+            4,
+            1,
+            Score::from_kinds(&[ScoreKind::Plans]),
+        );
+        let top: Vec<u32> = out
+            .lines()
+            .filter(|l| l.starts_with("  Plan:"))
+            .filter_map(|l| {
+                l.trim_end()
+                    .strip_suffix('%')?
+                    .rsplit(' ')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert_eq!(top.len(), 4, "{out}");
+        assert!(top.windows(2).all(|w| w[0] >= w[1]), "{top:?}\n{out}");
+    }
+
+    #[test]
+    fn all_views_does_not_repeat_a_row_as_a_line_of_blocks() {
+        let out = render_opts("23456m345p56788s", 4, 1, true, Mode::Plan);
+        assert!(!out.contains("[234m] (56m)\n"), "output:\n{out}");
+        assert!(!out.contains("[345p] [567s] <88s>\n"), "output:\n{out}");
+    }
+
+    #[test]
+    fn a_lone_root_tile_wears_its_target() {
+        let out = render_opts("5m", 0, 1, false, Mode::Plan);
+        assert!(out.starts_with("{5m}  goals 1p:1"), "output:\n{out}");
+        // Shape mode commits nothing, so the tile stays bare.
+        let out = render_opts("5m", 0, 1, false, Mode::Shape);
+        assert!(out.starts_with("5m  goals 1p:1"), "output:\n{out}");
+    }
+
+    #[test]
+    fn an_upgrade_share_always_shows_its_distance() {
+        let out = render_slack("2355779s123m456p1z", 4, 1, false, Mode::Shape, 1);
+        assert!(out.contains("«1p:0»"), "output:\n{out}");
+        assert!(!out.contains("«1p»"), "output:\n{out}");
+    }
+
+    #[test]
+    fn shape_mode_annotates_a_block_only_where_it_has_a_choice() {
+        let out = render("13579m2468p11z", 3, 1);
+        // Two shares (cut or a mentsu): annotated.
+        assert!(out.contains("(68p)  goals cut|1m:1"), "output:\n{out}");
+        // One share: a block like any other.
+        assert!(out.contains("      (24p)\n"), "output:\n{out}");
+        // A finished run's upgrade shares are noise.
+        let out = render_slack("334455m2367p789s", 4, 1, false, Mode::Shape, 1);
+        assert!(out.contains("  [789s]\n"), "output:\n{out}");
+        assert!(out.contains("[345m] [345m]\n"), "output:\n{out}");
     }
 }
