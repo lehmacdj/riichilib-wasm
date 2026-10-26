@@ -1177,11 +1177,17 @@ pub fn default_goal(count: u8) -> (u8, u8) {
     (mg, pg)
 }
 
-/// Draws left on turn `turn` (1-18): a hand runs 18 turns, the
-/// player has that many draws minus the ones already taken, and
-/// always at least one.
+/// Draws left after turn `turn` (1-18) of a hand's 18: none on
+/// the last.
+pub const fn draws_left(turn: u8) -> u8 {
+    18_u8.saturating_sub(turn)
+}
+
+/// The lookahead plans are scored over on turn `turn`: the draws
+/// left, but at least one, so that the order of plans still says
+/// which is closest when no draw is left to complete any of them.
 pub fn horizon_for_turn(turn: u8) -> u8 {
-    18_u8.saturating_sub(turn).clamp(1, 17)
+    draws_left(turn).clamp(1, 17)
 }
 
 /// The draws a hand has left to complete in: what the wall still
@@ -1266,7 +1272,18 @@ fn plan_cmp(a: &(f64, Plan), b: &(f64, Plan)) -> Ordering {
 /// finish it beats two separate kanchans at four copies each,
 /// which the old leximin key ranked the other way.
 fn plan_quality_cmp(a: &(f64, Plan), b: &(f64, Plan)) -> Ordering {
-    scores_cmp(a.0, b.0).then_with(|| a.1.shares.cmp(&b.1.shares))
+    scores_cmp(a.0, b.0)
+        .then_with(|| {
+            // Plans that cannot complete in the draws left all
+            // score zero; the wider of them is still the better
+            // place to be.
+            if a.0 == 0. && b.0 == 0. {
+                b.1.acceptance_count.cmp(&a.1.acceptance_count)
+            } else {
+                Ordering::Equal
+            }
+        })
+        .then_with(|| a.1.shares.cmp(&b.1.shares))
 }
 
 /// Higher score first, with near-ties treated as ties: plans
@@ -2915,6 +2932,22 @@ mod tests {
             .expect("23p read whole");
         assert!(whole.goals.contains(&(0, 1)));
         assert!(whole.acceptance.contains(&tu8!(2p)) && whole.acceptance.contains(&tu8!(3p)));
+    }
+
+    #[test]
+    fn plans_that_cannot_complete_are_ordered_by_width() {
+        assert_eq!(draws_left(18), 0);
+        assert_eq!(horizon_for_turn(18), 1);
+        // With one draw left nothing two tiles away completes,
+        // so every plan scores zero; the widest still leads.
+        let tiles = hand("13m24p579s1234567z").unwrap();
+        let root = analyze_hand(&tiles, 4, 1);
+        let live = live_counts(&tiles);
+        let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
+        let plans = enumerate_plans_multi(&lists, &root.goals, &live, unseen_of(&live), 0, 1);
+        let widths: Vec<u8> = plans[0].iter().map(|p| p.acceptance_count).collect();
+        assert!(widths.len() > 1);
+        assert!(widths.windows(2).all(|w| w[0] >= w[1]), "{widths:?}");
     }
 
     #[test]

@@ -7,11 +7,12 @@ use riichi::algo::plan_view::{
 use riichi::algo::shanten;
 use riichi::algo::structure::{
     Block, Draws, FULL_HAND, Node, Plan, ShapeStats, TileGroup, View, ViewStyle,
-    analyze_hand_slack, cell_wait_equivalent, counts_of, default_goal, horizon_for_turn,
-    node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
+    analyze_hand_slack, cell_wait_equivalent, counts_of, default_goal, draws_left,
+    horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    BlockReading, Goal, Goals, Outcome, Policy, Price, PriceCtx, Reading, Situation, scored_plans,
+    BlockReading, Goal, Goals, Outcome, Policy, Price, PriceCtx, Reading, ScoredPlan, Situation,
+    scored_plans,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -248,12 +249,18 @@ Reading the output:
                  familiar four-tile kanchan and eight-tile
                  ryanmen. Cells one draw from their share are
                  skipped, since their number only restates their
-                 live-copy count — 'all' shows them anyway
+                 live-copy count — 'all' shows them anyway — as
+                 are cells that cannot complete at all; '≈<0.1'
+                 is a cell that can, but barely
   % (--score)    the trailing % on a plan row is that plan's odds
                  against the best plan in the same group — a
                  ratio, not a probability: cells are scored as if
                  each had the draws to itself, so only the
-                 comparison is sound. 'split' divides by the
+                 comparison is sound. A plan needing more tiles
+                 than there are draws left cannot complete and
+                 reads '—' (its subtree quotes nothing), and on
+                 turn 18, with no draws left, the header says so
+                 in place of every score. 'split' divides by the
                  group's total instead, so the column shares 100%
                  out across its exact plans; that reads the
                  concentration of the field, but is no more a
@@ -539,6 +546,18 @@ impl Score {
             }
         }
         score
+    }
+
+    /// What is shown on turn `turn`, and the header's note in
+    /// place of it: with no draws left there are no odds to
+    /// compare — every reading's are zero — and one note says
+    /// so rather than a column of them.
+    fn for_turn(self, turn: u8) -> (Self, &'static str) {
+        if draws_left(turn) == 0 && self != Self::default() {
+            (Self::default(), "  — no draws left: no odds to show")
+        } else {
+            (self, "")
+        }
     }
 
     /// Whether a cell that many draws from its share is worth
@@ -1003,6 +1022,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                             unfolded_plain |= goal.yaku.is_none();
                             rank == 0 || plain_first
                         },
+                        out_of_reach: false,
                     },
                 );
             }
@@ -1190,6 +1210,14 @@ fn main() {
         draws,
         priced.then(|| situation(&args, style)).as_ref(),
     );
+    let (score, no_draws) = Score::for_turn(
+        if args.no_score {
+            Score::default()
+        } else {
+            Score::from_kinds(&args.score)
+        },
+        args.turn,
+    );
     let opts = RenderOpts {
         tree: TreeOpts {
             draws,
@@ -1199,23 +1227,20 @@ fn main() {
         },
         color: ColorStyle::detect(),
         mode: args.mode,
-        score: if args.no_score {
-            Score::default()
-        } else {
-            Score::from_kinds(&args.score)
-        },
+        score,
         inherited: 1.,
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
     let _ = writeln!(
         out,
-        "Tiles: {}  Goal: {} mentsu + {} pair  ({}{})",
+        "Tiles: {}  Goal: {} mentsu + {} pair  ({}{}){}",
         count,
         mg,
         pg,
         format_shanten(root.stats.distance.into()),
-        irregular_note(&tehai, count, (mg, pg), root.stats.distance)
+        irregular_note(&tehai, count, (mg, pg), root.stats.distance),
+        no_draws
     );
     if !priced {
         let ignored: Vec<&str> = [
@@ -1463,6 +1488,10 @@ struct RowExtras<'a> {
     /// volunteered. Without it a `--yaku` row is
     /// indistinguishable from one the hand earned.
     note: &'static str,
+    /// Whether the row needs more tiles than there are draws
+    /// left, so that it cannot complete: its percentage is `—`
+    /// and its subtree quotes none.
+    out_of_reach: bool,
 }
 
 impl RowExtras<'_> {
@@ -1476,6 +1505,7 @@ impl RowExtras<'_> {
             lead: String::new(),
             ctx: None,
             subtrees: true,
+            out_of_reach: false,
         }
     }
 }
@@ -1634,6 +1664,16 @@ fn render_group_plans(
         }
         return;
     }
+    // A plan needing more tiles than there are draws left
+    // cannot complete, whatever the product of its cells' odds
+    // says (each cell is scored as if it had the draws to
+    // itself), so it is quoted as '—' and left out of the
+    // denominator.
+    let owed = price.map_or(0, PriceCtx::extra_draws);
+    let reachable = |e: &ScoredPlan| {
+        let plan = &per_view[e.view][e.plan];
+        plan.dists.iter().sum::<u8>() + owed <= opts.tree.draws.horizon
+    };
     // Exact plans are quoted against a denominator taken from
     // the same set: by default the best of them, so the column
     // reads as "how much worse than the leader"; under 'split'
@@ -1644,7 +1684,7 @@ fn render_group_plans(
     let worth_quoting = exact.len() > 1 || (opts.score.cumulative && opts.inherited < 1.);
     let denom: Option<f64> = (opts.score.plans && worth_quoting)
         .then(|| {
-            let odds = exact.iter().map(|e| e.odds);
+            let odds = exact.iter().filter(|e| reachable(e)).map(|e| e.odds);
             if opts.score.split {
                 odds.sum()
             } else {
@@ -1653,7 +1693,8 @@ fn render_group_plans(
         })
         .filter(|&b| b > 0.);
     for entry in &exact {
-        let ratio = denom.map(|b| entry.odds / b);
+        let out_of_reach = !reachable(entry);
+        let ratio = denom.filter(|_| !out_of_reach).map(|b| entry.odds / b);
         render_plan_row(
             out,
             &views[entry.view].nodes,
@@ -1668,6 +1709,7 @@ fn render_group_plans(
                 ctx: price,
                 subtrees: true,
                 note: "",
+                out_of_reach,
             },
         );
     }
@@ -1713,6 +1755,10 @@ fn render_plan_row(
         } else {
             1.
         },
+        score: Score {
+            plans: opts.score.plans && !extras.out_of_reach,
+            ..opts.score
+        },
         ..opts
     };
     let goal_prefix = if goals.len() > 1 {
@@ -1744,6 +1790,7 @@ fn render_plan_row(
         Some(r) => opts
             .color
             .neutral(format!("  {:.0}%", r * opts.inherited * 100.)),
+        None if extras.out_of_reach && opts.score.plans => opts.color.neutral("  —"),
         None => String::new(),
     };
     let value = match (extras.price, price) {
@@ -1889,7 +1936,24 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
         opts.tree.draws.unseen,
         opts.tree.draws.horizon,
     );
-    format!("{token}{}", opts.color.neutral(format!("≈{wait:.1}")))
+    let wait = format_wait(wait);
+    if wait.is_empty() {
+        return token;
+    }
+    format!("{token}{}", opts.color.neutral(wait))
+}
+
+/// A cell's wait-width as `≈N`: nothing when it cannot complete
+/// at all, since a zero says less than its distance does, and
+/// `≈<0.1` when it can but would round to nothing.
+fn format_wait(wait: f64) -> String {
+    if wait <= 0. {
+        String::new()
+    } else if wait < 0.05 {
+        "≈<0.1".to_owned()
+    } else {
+        format!("≈{wait:.1}")
+    }
 }
 
 /// Summary for a group committed to a single share: the share
@@ -2067,12 +2131,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
             opts.tree.draws.unseen,
             opts.tree.draws.horizon,
         );
-        // A goal out of reach in the draws left would read
-        // ≈0.0, a number that says less than its distance does.
-        if wait < 0.05 {
-            return String::new();
-        }
-        format!("≈{wait:.1}")
+        format_wait(wait)
     };
     let goals = tg
         .goals
@@ -3397,6 +3456,49 @@ mod tests {
         assert!(out.contains("    Group: 779s  1m:1"), "{out}");
         assert!(out.contains("      Plan: (79s)  ~7s  uke=8s×4"), "{out}");
         assert!(out.contains("      Plan: (77s)  ~9s  uke=7s×2"), "{out}");
+    }
+
+    #[test]
+    fn a_plan_needing_more_draws_than_are_left_reads_as_a_dash() {
+        let render = |turn: u8| {
+            let tehai = hand("135m79p").unwrap();
+            let mut opts = test_opts(
+                &tehai,
+                false,
+                Mode::Plan,
+                0,
+                Score::from_kinds(&[ScoreKind::Plans]),
+            );
+            opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(turn));
+            let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws, None);
+            let mut out = String::new();
+            render_group(&mut out, &root, 0, opts, None, None, &[]);
+            out
+        };
+        // Two draws left: every plan needs two tiles, and can.
+        let out = render(16);
+        assert!(out.contains('%') && !out.contains('—'), "{out}");
+        // One left: none can, whatever its cells' odds multiply
+        // to, and nothing below them is quoted either.
+        let out = render(17);
+        let rows: Vec<&str> = out.lines().filter(|l| l.starts_with("  Plan:")).collect();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r.ends_with('—')), "{out}");
+        assert!(!out.contains('%'), "{out}");
+        // None left: one note instead of every score.
+        let plans = Score::from_kinds(&[ScoreKind::Plans]);
+        assert_eq!(plans.for_turn(17), (plans, ""));
+        let (shown, note) = plans.for_turn(18);
+        assert_eq!(shown, Score::default());
+        assert!(note.contains("no draws left"));
+        assert_eq!(Score::default().for_turn(18), (Score::default(), ""));
+    }
+
+    #[test]
+    fn a_wait_too_small_to_round_still_shows() {
+        assert_eq!(format_wait(0.), "");
+        assert_eq!(format_wait(0.01), "≈<0.1");
+        assert_eq!(format_wait(0.3), "≈0.3");
     }
 
     #[test]
