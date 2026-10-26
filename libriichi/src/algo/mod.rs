@@ -3,6 +3,7 @@
 
 pub mod agari;
 pub mod discard_ev;
+pub mod plan_view;
 pub mod point;
 pub mod shanten;
 pub mod sp;

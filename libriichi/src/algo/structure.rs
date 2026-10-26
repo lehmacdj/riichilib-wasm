@@ -27,6 +27,23 @@ pub struct BlockUpgrade {
 }
 
 impl Block {
+    /// The block a sorted run of one to three tiles forms, if
+    /// any: a triplet or run, a pair, a two-tile wait, or a lone
+    /// tile. Three tiles that are not a triplet are read as a
+    /// run starting at the first.
+    pub fn from_tiles(tiles: &[u8]) -> Option<Self> {
+        match tiles {
+            [a, b, c] if a == b && b == c => Some(Self::Kotsu(*a)),
+            [a, _, _] => Some(Self::Shuntsu(*a)),
+            [a, b] if a == b => Some(Self::Pair(*a)),
+            [a, b] if *b == a + 2 => Some(Self::Kanchan(*a, *b)),
+            [a, b] if a % 9 == 0 || b % 9 == 8 => Some(Self::Penchan(*a, *b)),
+            [a, b] => Some(Self::Ryanmen(*a, *b)),
+            [a] => Some(Self::Isolated(*a)),
+            _ => None,
+        }
+    }
+
     pub fn tiles(&self) -> Vec<u8> {
         match self {
             Self::Shuntsu(t) => vec![*t, t + 1, t + 2],
@@ -503,6 +520,13 @@ fn node_tiles(node: &Node) -> Vec<u8> {
     match node {
         Node::Group(tg) => tg.tiles.clone(),
         Node::Block(b) => b.tiles(),
+    }
+}
+
+impl Node {
+    /// The tiles under this node, as copies of each tile type.
+    pub fn counts(&self) -> [u8; 34] {
+        counts_of(&node_tiles(self))
     }
 }
 
@@ -1040,6 +1064,61 @@ pub fn node_wait_equivalent(
     cell_wait_equivalent(&counts_of(&node_tiles(node)), share, live, unseen, horizon)
 }
 
+/// Tiles in a hand between draws. Below this the hand is a
+/// fragment: it cannot hold a yaku, so it has no value to rank.
+pub const FULL_HAND: u8 = 13;
+
+/// Default (mentsu, pair) goal for a shape of `count` tiles: as
+/// many mentsu as fit, plus a pair when the remainder allows
+/// working toward one.
+pub fn default_goal(count: u8) -> (u8, u8) {
+    let mg = (count / 3).min(4);
+    let pg = u8::from(!count.is_multiple_of(3));
+    (mg, pg)
+}
+
+/// Draws left on turn `turn` (1-18): a hand runs 18 turns, the
+/// player has that many draws minus the ones already taken, and
+/// always at least one.
+pub fn horizon_for_turn(turn: u8) -> u8 {
+    18_u8.saturating_sub(turn).clamp(1, 17)
+}
+
+/// The draws a hand has left to complete in: what the wall still
+/// holds, and how many draws there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Draws {
+    /// Copies of each tile type the hand can still draw and use.
+    pub live: [u8; 34],
+    /// Tiles not yet seen. Held apart from `live` because a goal
+    /// that cannot use some tiles zeroes their live count, and
+    /// those tiles are still in the wall.
+    pub unseen: u16,
+    /// Draws left in the hand.
+    pub horizon: u8,
+}
+
+impl Draws {
+    /// The draws of a hand holding `tehai`, with every copy it
+    /// does not hold still live.
+    pub fn for_hand(tehai: &[u8; 34], horizon: u8) -> Self {
+        let mut live = [0_u8; 34];
+        for (l, &c) in live.iter_mut().zip(tehai.iter()) {
+            *l = 4_u8.saturating_sub(c);
+        }
+        Self {
+            live,
+            unseen: unseen_of(&live),
+            horizon,
+        }
+    }
+
+    /// The same draws for a goal that can use only `live`.
+    pub const fn with_live(self, live: [u8; 34]) -> Self {
+        Self { live, ..self }
+    }
+}
+
 /// Tiles you might still draw, when every remaining copy is one
 /// you could use. Callers whose `live` has been masked — a goal
 /// that forbids some tiles zeroes them — must pass the true wall
@@ -1386,12 +1465,21 @@ impl DSU {
     }
 }
 
-fn counts_of(tiles: &[u8]) -> [u8; 34] {
+/// Tiles as copies of each tile type.
+pub fn counts_of(tiles: &[u8]) -> [u8; 34] {
     let mut counts = [0_u8; 34];
     for &t in tiles {
         counts[t as usize] += 1;
     }
     counts
+}
+
+/// Copies of each tile type as a sorted list of tiles; the
+/// inverse of [`counts_of`].
+pub fn tiles_of(counts: &[u8; 34]) -> Vec<u8> {
+    (0..34_u8)
+        .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
+        .collect()
 }
 
 /// How multi-interpretation (entangled) groups present their
@@ -2143,6 +2231,30 @@ mod tests {
 
     fn tile_names(tiles: &[u8]) -> Vec<String> {
         tiles.iter().map(|&i| must_tile!(i).to_string()).collect()
+    }
+
+    #[test]
+    fn default_goals_match_hand_sizes() {
+        assert_eq!(default_goal(13), (4, 1));
+        assert_eq!(default_goal(14), (4, 1));
+        assert_eq!(default_goal(7), (2, 1));
+        assert_eq!(default_goal(6), (2, 0));
+        assert_eq!(default_goal(5), (1, 1));
+        assert_eq!(default_goal(2), (0, 1));
+    }
+
+    #[test]
+    fn a_block_is_read_off_its_tiles() {
+        let block = |s: &str| Block::from_tiles(&tiles_of(&hand(s).unwrap()));
+        assert_eq!(block("555m"), Some(Block::Kotsu(4)));
+        assert_eq!(block("345m"), Some(Block::Shuntsu(2)));
+        assert_eq!(block("55m"), Some(Block::Pair(4)));
+        assert_eq!(block("46m"), Some(Block::Kanchan(3, 5)));
+        assert_eq!(block("12m"), Some(Block::Penchan(0, 1)));
+        assert_eq!(block("89m"), Some(Block::Penchan(7, 8)));
+        assert_eq!(block("45m"), Some(Block::Ryanmen(3, 4)));
+        assert_eq!(block("5m"), Some(Block::Isolated(4)));
+        assert_eq!(block("4567m"), None);
     }
 
     #[test]
