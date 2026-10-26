@@ -2,7 +2,8 @@
 use crate::format_shanten;
 use clap::builder::RangedU64ValueParser;
 use riichi::algo::discard_ev::{
-    LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, Report, Request, analyze, tile_name,
+    Candidate, LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, OutOfReach, Report, Request, analyze,
+    tile_name,
 };
 use riichi::hand::hand_with_aka;
 use std::fmt::Write;
@@ -29,15 +30,15 @@ pub struct Options {
     /// Needs a 14-tile hand, one that has just drawn
     #[arg(long, conflicts_with_all = ["open", "value", "yaku", "mg", "pg"])]
     pub fractal: bool,
-    /// Own draws to search, 1-6. Exact search grows rapidly: past 3
-    /// draws it usually exceeds even the largest --max-work.
-    /// --turn does not apply here
+    /// Own draws to search, 1-6. Default: enough for the nearest
+    /// discard to win, plus one to spare when that fits
+    /// --max-work (the header says which). Exact search grows
+    /// rapidly with every draw. --turn does not apply here
     #[arg(
         long,
-        default_value_t = Request::default().horizon,
         value_parser = clap::value_parser!(u8).range(1..=MAX_HORIZON as i64)
     )]
-    pub horizon: u8,
+    pub horizon: Option<u8>,
     /// Other known tiles, excluding hand and dora indicators.
     #[arg(long)]
     pub visible: Option<String>,
@@ -50,7 +51,8 @@ pub struct Options {
     pub json: bool,
     /// Search budget: how many search steps the exact analysis
     /// may take before it gives up with an error (never a
-    /// partial ranking), at most 10000000
+    /// partial ranking), at most 10000000. The default lets
+    /// most 2-shanten hands search a draw to spare
     #[arg(
         long,
         default_value_t = Request::default().max_work,
@@ -117,7 +119,14 @@ pub fn run(
     if let Some(v) = round {
         request.round = tile_name(v.into());
     }
-    let report = analyze(&request).map_err(|e| flag_names(&format!("{e:#}")))?;
+    let report = analyze(&request).map_err(|e| {
+        let hint = if e.downcast_ref::<OutOfReach>().is_some() {
+            "; the plan tree (without --fractal) reads hands this far out"
+        } else {
+            ""
+        };
+        flag_names(&format!("{e:#}{hint}"))
+    })?;
     if opts.json {
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         return Ok(json + "\n");
@@ -140,43 +149,32 @@ pub fn run(
     if report.best_win_probability == 0. {
         let _ = write!(
             out,
-            "No discard can win within {} own draw{}",
-            request.horizon,
-            if request.horizon == 1 { "" } else { "s" }
+            "No discard can win within {}",
+            own_draws(report.horizon)
         );
         // Each draw removes at most one tile of the distance.
         let nearest = report.candidates.iter().map(|c| c.shanten).min();
-        if let Some(shanten) = nearest.filter(|&s| s + 1 > request.horizon as i8) {
+        if let Some(shanten) = nearest.filter(|&s| s + 1 > report.horizon as i8) {
             let _ = write!(
                 out,
-                ": the nearest discard leaves the hand {}, at least {} draws from a win",
+                ": the nearest discard leaves the hand {}, at least {} draws from a win \
+                 (leave out --horizon to search that far)",
                 format_shanten((shanten + 1) as u16),
                 shanten + 1
             );
         }
         out.push('\n');
     }
-    let _ = writeln!(
-        out,
-        "{:>7}  {:<10} {:>7}  {:>9}  {:>7}  uke",
-        "discard", "hand", "win", "EV", "payoff"
-    );
+    out.push_str(&row(
+        "discard",
+        "hand",
+        "win".to_owned(),
+        "EV".to_owned(),
+        "payoff".to_owned(),
+        "uke",
+    ));
     for c in &report.candidates {
-        let payoff = if c.win_probability > 0. {
-            format!("{:.0}", c.mean_win_points)
-        } else {
-            "—".to_owned()
-        };
-        let _ = writeln!(
-            out,
-            "{:>7}  {:<10} {:>6.2}%  {:>9.2}  {:>7}  {}",
-            c.discard,
-            format_shanten((c.shanten + 1) as u16),
-            c.win_probability * 100.,
-            c.ev,
-            payoff,
-            format_live(&c.improving_tiles, c.ukeire)
-        );
+        out.push_str(&candidate_row(c));
     }
     for assumption in &report.assumptions {
         let _ = writeln!(out, "{assumption}");
@@ -234,14 +232,81 @@ fn header(
     if request.dora_indicators.is_empty() {
         out.push_str("  [no dora given: priced without dora]");
     }
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "\n{} own draw{} from {} unseen tiles",
-        request.horizon,
-        if request.horizon == 1 { "" } else { "s" },
+        "\n{} from {} unseen tiles",
+        own_draws(report.horizon),
         report.unseen_tiles
     );
+    if let Some(choice) = &report.horizon_choice {
+        let need = choice.nearest_shanten as u8 + 1;
+        let spare = if report.horizon > need {
+            ", +1 to spare".to_owned()
+        } else if !choice.exceeded.is_empty() {
+            format!("; +1 to spare exceeded --max-work {}", request.max_work)
+        } else if usize::from(need) == MAX_HORIZON {
+            ", none to spare: exact search goes no further".to_owned()
+        } else {
+            ", none to spare: the pool holds no more".to_owned()
+        };
+        let _ = write!(
+            out,
+            "  [no --horizon given: the nearest discard leaves {}, {} from a win{spare}]",
+            format_shanten(u16::from(need)),
+            draws(need)
+        );
+    }
+    out.push('\n');
     out
+}
+
+fn draws(n: u8) -> String {
+    format!("{n} draw{}", if n == 1 { "" } else { "s" })
+}
+
+fn own_draws(n: u8) -> String {
+    format!("{n} own draw{}", if n == 1 { "" } else { "s" })
+}
+
+/// One line of the table, or of a branch listing under it.
+fn row(first: &str, hand: &str, win: String, ev: String, payoff: String, last: &str) -> String {
+    format!("{first:>7}  {hand:<10} {win:>7}  {ev:>9}  {payoff:>7}  {last}\n")
+}
+
+fn candidate_row(c: &Candidate) -> String {
+    row(
+        &c.discard,
+        &format_shanten((c.shanten + 1) as u16),
+        percent(c.win_probability),
+        small(c.ev),
+        payoff(c.win_probability, c.mean_win_points),
+        &format_live(&c.improving_tiles, c.ukeire),
+    )
+}
+
+fn payoff(win: f64, mean: f64) -> String {
+    if win > 0. {
+        format!("{mean:.0}")
+    } else {
+        "—".to_owned()
+    }
+}
+
+/// A probability as a percentage, see [`small`]: a nonzero
+/// chance never reads as 0.00%.
+fn percent(p: f64) -> String {
+    format!("{}%", small(p * 100.))
+}
+
+/// Two decimals, or two significant figures below 0.1, for
+/// percentages and expected points alike.
+fn small(x: f64) -> String {
+    let decimals = if x > 0. && x < 0.1 {
+        (1 - x.log10().floor() as i32) as usize
+    } else {
+        2
+    };
+    format!("{x:.decimals$}")
 }
 
 /// A request's wind (`S` or `2z`) as the letter a player says.
@@ -317,18 +382,65 @@ fn flag_names(message: &str) -> String {
 mod tests {
     use super::*;
 
-    fn table(hand: &str) -> String {
-        let opts = Options {
+    fn options(horizon: Option<u8>) -> Options {
+        Options {
             fractal: true,
-            horizon: 1,
+            horizon,
             visible: None,
             pool: None,
             json: false,
             max_work: MAX_WORK,
             max_nodes: 1,
             no_red_fives: false,
+        }
+    }
+
+    fn table(hand: &str) -> String {
+        run(hand, &options(Some(1)), None, None, None).unwrap()
+    }
+
+    #[test]
+    fn a_missing_horizon_is_chosen_and_said() {
+        let opts = options(None);
+        let out = run("234m456p678s22p45s1z", &opts, None, None, None).unwrap();
+        assert!(
+            out.contains(
+                "2 own draws from 122 unseen tiles  [no --horizon given: the nearest \
+                 discard leaves tenpai, 1 draw from a win, +1 to spare]"
+            ),
+            "{out}"
+        );
+        let mut opts = options(None);
+        opts.pool = Some("36s22z".into());
+        let request = Request {
+            hand: "123m123p123s11z45s9m".into(),
+            pool: opts.pool.clone(),
+            horizon: Some(1),
+            ..Request::default()
         };
-        run(hand, &opts, None, None, None).unwrap()
+        opts.max_work = analyze(&request).unwrap().work;
+        let out = run("123m123p123s11z45s9m", &opts, None, None, None).unwrap();
+        assert!(
+            out.contains(
+                "1 own draw from 4 unseen tiles  [no --horizon given: the nearest \
+                 discard leaves tenpai, 1 draw from a win; +1 to spare exceeded \
+                 --max-work"
+            ),
+            "{out}"
+        );
+        opts.max_work -= 1;
+        let e = run("123m123p123s11z45s9m", &opts, None, None, None).unwrap_err();
+        assert!(e.contains(&format!("--max-work={}", opts.max_work)), "{e}");
+        assert!(e.contains("the plan tree (without --fractal)"), "{e}");
+    }
+
+    #[test]
+    fn a_small_chance_keeps_a_significant_figure() {
+        assert_eq!(percent(0.1729), "17.29%");
+        assert_eq!(percent(0.00095), "0.095%");
+        assert_eq!(percent(0.0000052), "0.00052%");
+        assert_eq!(percent(0.), "0.00%");
+        assert_eq!(small(0.0123), "0.012");
     }
 
     #[test]

@@ -43,11 +43,11 @@ function analyze(event) {
     report = data.report;
     pinned = [report.candidates[0].discard_id];
     preview = report.candidates[1]?.discard_id ?? pinned[0];
-    $('depth').max = report.request.horizon;
-    $('depth').value = report.request.horizon;
+    $('depth').max = report.horizon;
+    $('depth').value = report.horizon;
     $('results').hidden = false;
     $('status').textContent = `${report.candidates.length} discards · ${report.unseen_tiles} unseen tiles · `
-      + `${report.request.horizon} own draws · ${((performance.now() - start) / 1000).toFixed(2)}s`;
+      + `${report.horizon} own draws · ${((performance.now() - start) / 1000).toFixed(2)}s`;
     renderTiles();
     render();
     renderStats();
@@ -61,7 +61,7 @@ function analyze(event) {
     worker = undefined;
   };
   worker.postMessage({
-    hand: $('hand').value, horizon: Number($('horizon').value),
+    hand: $('hand').value, horizon: $('horizon').value ? Number($('horizon').value) : null,
     visible: $('visible').value, dora_indicators: $('dora').value,
     seat: $('seat').value, round: $('round').value,
     pool: $('pool').value.trim() || null,
@@ -106,7 +106,7 @@ function detail(node) {
 function chart(candidate, reference, { small = false } = {}) {
   const denominator = $('width-mode').value === 'absolute' ? 1
     : report.best_win_probability || 1;
-  const horizon = report.request.horizon;
+  const horizon = report.horizon;
   const depth = Number($('depth').value);
   const front = small || $('camera').value === 'front';
   const maximum = report.scales.find(s => s.name === 'automatic').reference_points;

@@ -271,7 +271,13 @@ Reading the output:
                  every draw. win is the chance of a tsumo within
                  those draws; EV the expected tsumo receipts, a
                  miss counting zero; payoff the average win when
-                 there is one ('—' when no win is reachable).
+                 there is one ('—' when no win is reachable),
+                 to two significant figures below 0.1%. Without
+                 --horizon the search covers the draws the
+                 nearest discard needs to win plus one to spare,
+                 dropping the spare when it would exceed
+                 --max-work (as it does for a few 2-shanten hands
+                 and most worse ones); the header says which.
                  Self-draw only: no calls, ron, riichi or
                  opponents
 

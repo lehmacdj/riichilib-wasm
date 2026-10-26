@@ -35,13 +35,14 @@ avoiding an older Homebrew compiler shadowing it on PATH.
   optional explicit unseen pool. These three known-tile lists must not
   duplicate each other. Red-five inventory defaults to one per suit.
 - Errors return no partial ranking. Cancel terminates the worker. Try a
-  shorter horizon if an exact search exceeds the work/memory budget.
+  shorter horizon, or leave it empty, if an exact search exceeds the
+  work/memory budget.
 
 ## Shared API and integration
 
 The Rust entry point is `riichi::algo::discard_ev::analyze(&Request)`. The
 WASM entry point is `analyzeDiscardEv(requestJson): string`, returning a JSON
-report with `schema_version: 1`. Example:
+report with `schema_version: 2`. Example:
 
 ```js
 import init, { analyzeDiscardEv } from './ev-pkg/libriichi_wasm.js';
@@ -54,13 +55,16 @@ const report = JSON.parse(analyzeDiscardEv(JSON.stringify({
   dora_indicators: '',
   visible: '',
   red_fives: [1, 1, 1],
-  max_work: 2000000,
+  max_work: 5000000,
   max_nodes: 512,
 })));
 ```
 
 `pool` optionally gives an already-filtered unseen tile string. The allowed
-horizon is 1-6 own draws; two is the default. Exact search is exponential,
+horizon is 1-6 own draws. Without one (`null` or absent), the analysis takes
+the fewest draws the nearest discard needs to win, plus one to spare when
+that search fits `max_work`; the report's `horizon` and `horizon_choice`
+say what was searched and why. Exact search is exponential,
 with memoization and safe lower-bound pruning. The work limit is 1-10 million
 solver calls and the internal cache limit is 150,000 states. Limits are
 explicit errors, never zero-valued estimates. `max_nodes` (1-4096 per discard)

@@ -4,7 +4,7 @@ fn request(hand: &str, pool: &str, horizon: u8) -> Request {
     Request {
         hand: hand.into(),
         pool: Some(pool.into()),
-        horizon,
+        horizon: Some(horizon),
         max_nodes: 4096,
         ..Request::default()
     }
@@ -129,7 +129,7 @@ fn adaptive_bellman_values_match_independent_history_enumeration() {
     for c in &report.candidates {
         let mut kept = hand;
         kept[c.discard_id as usize] -= 1;
-        close(c.ev, oracle(&engine, kept, pool, req.horizon));
+        close(c.ev, oracle(&engine, kept, pool, report.horizon));
     }
 }
 
@@ -203,7 +203,7 @@ fn invalid_requests_are_errors_not_panics_or_clamps() {
     r.seat = "5z".into();
     analyze(&r).unwrap_err();
     r.seat = "S".into();
-    r.horizon = 7;
+    r.horizon = Some(7);
     analyze(&r).unwrap_err();
     analyze_json(r#"{"unexpected":true}"#).unwrap_err();
 }
@@ -271,7 +271,7 @@ fn exhausted_budget_is_explicit_and_zero_win_is_valid() {
 fn indicators_and_visible_tiles_are_removed_from_default_pool() {
     let mut r = Request {
         hand: "123m123p123s11z45s9m".into(),
-        horizon: 1,
+        horizon: Some(1),
         ..Request::default()
     };
     let a = analyze(&r).unwrap();
@@ -293,4 +293,56 @@ fn a_non_shanten_reducing_red_draw_changes_the_next_discard() {
         .unwrap();
     assert_eq!(red_draw.discard.as_deref(), Some("5s"));
     assert!(red_draw.mean_win_points > 4000.);
+}
+
+fn auto(hand: &str, pool: &str) -> Request {
+    Request {
+        horizon: None,
+        ..request(hand, pool, 1)
+    }
+}
+
+#[test]
+fn a_missing_horizon_is_the_fewest_draws_that_win_plus_one() {
+    let r = analyze(&auto("123m123p123s11z45s9m", "36s22z")).unwrap();
+    assert_eq!(r.horizon, 2);
+    let choice = r.horizon_choice.unwrap();
+    assert_eq!((choice.nearest_shanten, choice.exceeded), (0, vec![]));
+    assert!(r.request.horizon.is_none());
+    assert!(r.best_win_probability > 0.);
+    // A 3-shanten hand wins on its fourth draw at the soonest; a
+    // pool of four holds no draw to spare.
+    let r = analyze(&auto("1357m2468p1357s11z", "2468m")).unwrap();
+    assert_eq!(r.horizon, 4);
+    assert_eq!(r.horizon_choice.unwrap().nearest_shanten, 3);
+}
+
+#[test]
+fn a_missing_horizon_drops_the_spare_draw_when_it_does_not_fit() {
+    let explicit = analyze(&request("123m123p123s11z45s9m", "36s22z", 1)).unwrap();
+    let mut r = auto("123m123p123s11z45s9m", "36s22z");
+    r.max_work = explicit.work;
+    let report = analyze(&r).unwrap();
+    assert_eq!(report.horizon, 1);
+    assert_eq!(report.horizon_choice.unwrap().exceeded, vec![2]);
+    close(report.best_win_probability, explicit.best_win_probability);
+    r.max_work = explicit.work - 1;
+    let e = analyze(&r).unwrap_err();
+    assert!(e.downcast_ref::<OutOfReach>().is_some(), "{e}");
+    let e = e.to_string();
+    assert!(e.contains("at least 1 own draw to win"), "{e}");
+    assert!(e.contains(&format!("max_work={}", r.max_work)), "{e}");
+    assert!(e.contains("raise max_work"), "{e}");
+}
+
+#[test]
+fn a_hand_too_far_to_win_is_refused_before_searching() {
+    // Six-shanten after any discard: seven draws, past MAX_HORIZON.
+    let mut r = auto("1457m258p369s1357z", "");
+    r.pool = None;
+    let e = analyze(&r).unwrap_err();
+    assert!(e.downcast_ref::<OutOfReach>().is_some(), "{e}");
+    assert!(e.to_string().contains("at least 7 own draws"), "{e}");
+    let e = analyze(&auto("1357m2468p1357s11z", "246m")).unwrap_err();
+    assert!(e.to_string().contains("pool holds only 3 tiles"), "{e}");
 }

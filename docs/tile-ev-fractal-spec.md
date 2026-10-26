@@ -32,9 +32,12 @@ Every initial discard uses the same initial unseen pool and horizon.
 
 The initial implementation performs exact finite-horizon search with memoized
 whole-hand states, admissible shanten pruning, and a configurable work budget.
-The default horizon is two own draws. Longer horizons are available subject
-to the budget; an exceeded budget is an error, never an invented zero or a
-silently shortened horizon. Browser computation runs in a cancellable worker.
+Without a requested horizon, the search takes s+1 own draws, s being the
+lowest shanten any discard leaves (the fewest draws that can win), plus one
+to spare when that search fits the budget; the report states the horizon
+and why. Work is a deterministic count, so the choice is reproducible. A
+requested horizon is searched exactly as asked; an exceeded budget is an
+error, never an invented zero or a silently shortened horizon. Browser computation runs in a cancellable worker.
 
 ## Geometry and semantics
 

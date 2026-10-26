@@ -8,6 +8,7 @@ use crate::tile::Tile;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 pub const MAX_HORIZON: usize = 6;
 /// Largest search budget a request may ask for.
@@ -28,7 +29,9 @@ pub struct Request {
     pub seat: String,
     pub round: String,
     pub red_fives: [u8; 3],
-    pub horizon: u8,
+    /// Own draws to search, 1 to [`MAX_HORIZON`]. Absent: chosen
+    /// from the hand, see [`HorizonChoice`].
+    pub horizon: Option<u8>,
     pub max_work: usize,
     /// Display budget per discard. Does not change analysis or policy.
     pub max_nodes: usize,
@@ -44,8 +47,8 @@ impl Default for Request {
             seat: "S".into(),
             round: "E".into(),
             red_fives: [1; 3],
-            horizon: 2,
-            max_work: 2_000_000,
+            horizon: None,
+            max_work: 5_000_000,
             max_nodes: 512,
         }
     }
@@ -57,6 +60,10 @@ pub struct Report {
     pub model: String,
     pub request: Request,
     pub unseen_tiles: u16,
+    /// Own draws searched: the request's, or the one chosen for it.
+    pub horizon: u8,
+    /// How the horizon was chosen, when the request left it out.
+    pub horizon_choice: Option<HorizonChoice>,
     /// What the hand pays as a tsumo as it stands, when it is
     /// already complete: the best over which of its tiles was
     /// drawn last. Absent for a hand that is not a win.
@@ -68,6 +75,56 @@ pub struct Report {
     pub candidates: Vec<Candidate>,
     pub assumptions: Vec<String>,
 }
+
+/// A request without a horizon gets the largest of s+1 and s+2
+/// own draws (at most [`MAX_HORIZON`], and no more than the pool
+/// holds) whose exact search fits max_work, s being the lowest
+/// shanten any discard leaves. s+1 draws are the fewest that can
+/// win; the one after them is a draw of slack, which is what lets
+/// a wide shape outscore a narrow one. The search work is a
+/// deterministic count, so the same request always gets the same
+/// horizon. When even s+1 does not fit, the analysis fails with
+/// [`OutOfReach`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HorizonChoice {
+    /// The lowest shanten any discard leaves; a win needs at
+    /// least this + 1 draws.
+    pub nearest_shanten: i8,
+    /// Longer horizons tried first whose search exceeded max_work
+    /// or the memory limit, longest first.
+    pub exceeded: Vec<u8>,
+}
+
+/// No horizon that can win is within reach of exact search: the
+/// failure of a request that left its horizon out.
+#[derive(Debug)]
+pub struct OutOfReach(String);
+
+impl fmt::Display for OutOfReach {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutOfReach {}
+
+/// A search that ran out of budget, before it is explained.
+#[derive(Debug)]
+enum Limit {
+    Work,
+    Memory,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Work => "exceeded max_work",
+            Self::Memory => "reached its memory limit",
+        })
+    }
+}
+
+impl std::error::Error for Limit {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValueScale {
@@ -182,6 +239,7 @@ struct Choice {
     discard: Option<usize>,
 }
 
+#[derive(Clone)]
 struct Engine {
     seat: u8,
     round: u8,
@@ -210,6 +268,35 @@ fn plain(tiles: &Counts) -> [u8; 34] {
 
 fn count(tiles: &Counts) -> u16 {
     tiles.iter().map(|&n| u16::from(n)).sum()
+}
+
+fn tiles(n: u16) -> String {
+    format!("{n} tile{}", if n == 1 { "" } else { "s" })
+}
+
+/// Shanten of a 13-tile hand, and the draws from `pool` that
+/// lower it with their copies.
+fn acceptance(hand: &Counts, pool: &Counts) -> (i8, Vec<LiveTile>) {
+    let base = shanten::calc_all(&plain(hand), 4);
+    let mut improving = vec![];
+    for draw in 0..37 {
+        if pool[draw] == 0 {
+            continue;
+        }
+        let mut next = *hand;
+        next[draw] += 1;
+        if shanten::calc_all(&plain(&next), 4) < base {
+            improving.push(LiveTile {
+                tile: tile_name(draw),
+                copies: pool[draw],
+            });
+        }
+    }
+    (base, improving)
+}
+
+fn ukeire(tiles: &[LiveTile]) -> u16 {
+    tiles.iter().map(|t| u16::from(t.copies)).sum()
 }
 
 fn wind(text: &str) -> Result<u8> {
@@ -274,7 +361,9 @@ fn known_copies(
 
 fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     ensure!(
-        (1..=MAX_HORIZON as u8).contains(&request.horizon),
+        request
+            .horizon
+            .is_none_or(|h| (1..=MAX_HORIZON as u8).contains(&h)),
         "horizon must be between 1 and {MAX_HORIZON} own draws"
     );
     ensure!(
@@ -327,13 +416,13 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     } else {
         available
     };
-    ensure!(
-        count(&pool) >= u16::from(request.horizon),
-        "pool holds {} tile{}, fewer than the {} draws horizon asks for",
-        count(&pool),
-        if count(&pool) == 1 { "" } else { "s" },
-        request.horizon
-    );
+    if let Some(horizon) = request.horizon {
+        ensure!(
+            count(&pool) >= u16::from(horizon),
+            "pool holds {}, fewer than the {horizon} draws horizon asks for",
+            tiles(count(&pool)),
+        );
+    }
     let mut dora = [0; 34];
     for (id, n) in indicators.into_iter().enumerate() {
         dora[Tile::try_from(id).unwrap().next().as_usize()] += n;
@@ -381,16 +470,7 @@ impl Engine {
     fn solve(&mut self, state: State) -> Result<Stats> {
         self.work += 1;
         if self.work > self.budget {
-            let advice = if self.budget < MAX_WORK {
-                format!("lower horizon or raise max_work (at most {MAX_WORK})")
-            } else {
-                "lower horizon; max_work is already at its cap".to_owned()
-            };
-            bail!(
-                "exact search exceeded max_work={}; {advice}. No partial discard \
-                 ranking was returned",
-                self.budget
-            );
+            return Err(Limit::Work.into());
         }
         if state.remaining == 0
             || shanten::calc_all(&plain(&state.hand), 4) >= state.remaining as i8
@@ -400,10 +480,9 @@ impl Engine {
         if let Some(&stats) = self.cache.get(&state) {
             return Ok(stats);
         }
-        ensure!(
-            self.cache.len() < 150_000,
-            "exact search reached its memory limit; lower horizon"
-        );
+        if self.cache.len() >= 150_000 {
+            return Err(Limit::Memory.into());
+        }
         let total = f64::from(count(&state.pool));
         let mut result = Stats::default();
         for id in 0..37 {
@@ -552,7 +631,108 @@ fn tree(engine: &mut Engine, state: State, stats: Stats, limit: usize) -> Result
 /// Analyze all unique physical discards. A failed budget yields an error,
 /// never partial values. Display limits only collapse exact subtrees.
 pub fn analyze(request: &Request) -> Result<Report> {
-    let (hand, pool, mut engine) = prepare(request)?;
+    let (hand, pool, engine) = prepare(request)?;
+    let Some(horizon) = request.horizon else {
+        return analyze_auto(request, &hand, &pool, &engine);
+    };
+    search(request, &hand, &pool, engine, horizon).map_err(|e| {
+        let Some(limit) = e.downcast_ref::<Limit>() else {
+            return e;
+        };
+        let advice = match limit {
+            Limit::Work if request.max_work < MAX_WORK => {
+                format!("lower horizon or raise max_work (at most {MAX_WORK})")
+            }
+            Limit::Work => "lower horizon; max_work is already at its cap".to_owned(),
+            Limit::Memory => "lower horizon".to_owned(),
+        };
+        let budget = match limit {
+            Limit::Work => format!("={}", request.max_work),
+            Limit::Memory => String::new(),
+        };
+        anyhow::anyhow!(
+            "exact search {limit}{budget}; {advice}. No partial discard ranking \
+             was returned"
+        )
+    })
+}
+
+/// The horizon rule of [`HorizonChoice`].
+fn analyze_auto(
+    request: &Request,
+    hand: &Counts,
+    pool: &Counts,
+    engine: &Engine,
+) -> Result<Report> {
+    let nearest = (0..37)
+        .filter(|&id| hand[id] > 0)
+        .map(|id| {
+            let mut kept = *hand;
+            kept[id] -= 1;
+            shanten::calc_all(&plain(&kept), 4)
+        })
+        .min()
+        .unwrap();
+    let need = nearest as u16 + 1;
+    let out_of_reach = |why: String| {
+        OutOfReach(format!(
+            "every discard needs at least {need} own draw{} to win; {why}",
+            if need == 1 { "" } else { "s" }
+        ))
+    };
+    if need > MAX_HORIZON as u16 {
+        bail!(out_of_reach(format!(
+            "exact search goes at most {MAX_HORIZON}"
+        )));
+    }
+    if count(pool) < need {
+        bail!(out_of_reach(format!(
+            "the pool holds only {}",
+            tiles(count(pool))
+        )));
+    }
+    let longest = (need + 1).min(MAX_HORIZON as u16).min(count(pool)) as u8;
+    let mut exceeded = vec![];
+    for horizon in (need as u8..=longest).rev() {
+        match search(request, hand, pool, engine.clone(), horizon) {
+            Ok(mut report) => {
+                report.horizon_choice = Some(HorizonChoice {
+                    nearest_shanten: nearest,
+                    exceeded,
+                });
+                return Ok(report);
+            }
+            Err(e) => match e.downcast_ref::<Limit>() {
+                Some(limit) if horizon as u16 == need => {
+                    let advice = if request.max_work < MAX_WORK {
+                        format!("raise max_work (at most {MAX_WORK})")
+                    } else {
+                        "max_work is already at its cap".to_owned()
+                    };
+                    let budget = match limit {
+                        Limit::Work => format!("={}", request.max_work),
+                        Limit::Memory => String::new(),
+                    };
+                    bail!(out_of_reach(format!(
+                        "exact search over {need} {limit}{budget}; {advice}"
+                    )));
+                }
+                Some(_) => exceeded.push(horizon),
+                None => return Err(e),
+            },
+        }
+    }
+    unreachable!("the shortest horizon either fits or fails")
+}
+
+fn search(
+    request: &Request,
+    hand: &Counts,
+    pool: &Counts,
+    mut engine: Engine,
+    horizon: u8,
+) -> Result<Report> {
+    let (hand, pool) = (*hand, *pool);
     let mut candidates = vec![];
     let mut roots = vec![];
     let mut max_points: f64 = 0.;
@@ -565,26 +745,12 @@ pub fn analyze(request: &Request) -> Result<Report> {
         let state = State {
             hand: kept,
             pool,
-            remaining: request.horizon,
+            remaining: horizon,
         };
         let stats = engine.solve(state)?;
-        let base = shanten::calc_all(&plain(&kept), 4);
-        let mut improving_tiles = vec![];
-        for draw in 0..37 {
-            if pool[draw] == 0 {
-                continue;
-            }
-            let mut next = kept;
-            next[draw] += 1;
-            if shanten::calc_all(&plain(&next), 4) < base {
-                improving_tiles.push(LiveTile {
-                    tile: tile_name(draw),
-                    copies: pool[draw],
-                });
-            }
-        }
+        let (base, improving_tiles) = acceptance(&kept, &pool);
         let mut cumulative = 0.;
-        let cumulative_win_probability = stats.timing[..request.horizon as usize]
+        let cumulative_win_probability = stats.timing[..horizon as usize]
             .iter()
             .map(|p| {
                 cumulative += p;
@@ -596,7 +762,7 @@ pub fn analyze(request: &Request) -> Result<Report> {
             discard: tile_name(discard),
             discard_id: discard as u8,
             shanten: base,
-            ukeire: improving_tiles.iter().map(|t| u16::from(t.copies)).sum(),
+            ukeire: ukeire(&improving_tiles),
             improving_tiles,
             win_probability: stats.win,
             no_win_probability: (1. - stats.win).max(0.),
@@ -637,10 +803,12 @@ pub fn analyze(request: &Request) -> Result<Report> {
         .fold(0., f64::max);
     let multiplier = if engine.seat == 27 { 1.5 } else { 1. };
     Ok(Report {
-        schema_version: 1,
+        schema_version: 2,
         model: "exact_closed_self_draw".into(),
         request: request.clone(),
         unseen_tiles: count(&pool),
+        horizon,
+        horizon_choice: None,
         tsumo_points,
         work: search_work,
         cached_states: engine.cache.len(),

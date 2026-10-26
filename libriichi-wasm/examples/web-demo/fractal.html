@@ -19,7 +19,7 @@
         <input id="hand" value="123m123p123s11z45s9m" required spellcheck="false">
       </label>
       <label>Own draws
-        <input id="horizon" type="number" min="1" max="6" value="2" required>
+        <input id="horizon" type="number" min="1" max="6" placeholder="auto">
       </label>
       <button type="submit" id="analyze">Analyze discards</button>
       <button type="button" id="cancel" hidden>Cancel</button>
@@ -31,7 +31,7 @@
           <label>Seat<select id="seat"><option>E</option><option selected>S</option><option>W</option><option>N</option></select></label>
           <label>Round<select id="round"><option>E</option><option>S</option><option>W</option><option>N</option></select></label>
           <label>Unseen pool (optional)<input id="pool" placeholder="Leave empty for all unseen tiles"></label>
-          <label>Search work limit<input id="budget" type="number" min="1" max="10000000" value="2000000"></label>
+          <label>Search work limit<input id="budget" type="number" min="1" max="10000000" value="5000000"></label>
           <label class="check"><input type="checkbox" id="reds" checked>One red five per suit</label>
         </div>
       </details>
