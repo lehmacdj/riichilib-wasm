@@ -2,13 +2,13 @@ use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::plan_view::{
     TreeOpts, committed_needs_expansion, committed_single_block, fold_interchangeable, group_holds,
-    holds_complete, plain_role, plan_cells, row_cells, upside_plans, value_role,
+    holds_complete, plain_role, plan_cells, row_cells, upside_plans,
 };
 use riichi::algo::shanten;
 use riichi::algo::structure::{
     Block, Draws, FULL_HAND, Node, Plan, ShapeStats, TileGroup, View, ViewStyle,
-    analyze_hand_slack, cell_wait_equivalent, counts_of, default_goal, draws_left,
-    horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
+    analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal, horizon_for_turn,
+    node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
     Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, ScoredPlan,
@@ -1410,24 +1410,7 @@ fn main() {
         hand(&args.hand).unwrap_or_else(|e| fail(&format!("invalid hand {:?}: {e}", args.hand)));
     aka::hold(red_fives(&args.hand), aka::fives(&tehai));
     let count: u8 = tehai.iter().sum();
-    if count == 0 {
-        fail("the hand is empty");
-    }
-    if count > 14 {
-        fail(&format!("got {count} tiles; a hand holds at most 14"));
-    }
-    let (default_mg, default_pg) = default_goal(count);
-    let mg = args.mg.unwrap_or(default_mg);
-    let pg = args.pg.unwrap_or(default_pg);
-    // One tile over the hand is the most it can hold after a draw.
-    let needed = 3 * mg + 2 * pg;
-    if needed > count + 1 {
-        fail(&format!(
-            "a goal of {mg} mentsu + {pg} pair needs {needed} tiles, but a {count}-tile \
-             hand holds at most {} after a draw",
-            count + 1
-        ));
-    }
+    let (mg, pg) = hand_goal(&tehai, args.mg, args.pg).unwrap_or_else(|e| fail(&e.to_string()));
 
     let style = if args.flat {
         ViewStyle::Flat
@@ -1443,14 +1426,6 @@ fn main() {
     // the hand's tree says so.
     let partial = count < FULL_HAND;
     let priced = args.value && !partial && draws_left(args.turn) > 0;
-    let root = hand_tree(
-        &tehai,
-        (mg, pg),
-        style,
-        slack,
-        draws,
-        priced.then(|| situation(&args, style)).as_ref(),
-    );
     let (score, no_draws) = Score::for_turn(
         if args.no_score {
             Score::default()
@@ -1461,16 +1436,28 @@ fn main() {
         args.value,
     );
     let opts = RenderOpts {
-        tree: TreeOpts {
-            draws,
-            all_views: args.all_views,
-            slack,
-            budget: slack,
-        },
+        tree: TreeOpts::new(draws, args.all_views, slack),
         color: ColorStyle::detect(),
         mode: args.mode,
         score,
         inherited: 1.,
+    };
+    // A priced hand's tree is its plain goal's.
+    let goals = priced.then(|| {
+        Goals::new(&tehai, mg, pg, &situation(&args, style), opts.tree)
+            .unwrap_or_else(|e| fail(&e.to_string()))
+    });
+    let plain_tree;
+    let root = match &goals {
+        Some(goals) => goals
+            .plain()
+            .root
+            .as_ref()
+            .expect("the plain goal has a tree"),
+        None => {
+            plain_tree = hand_tree(&tehai, (mg, pg), style, slack, draws);
+            &plain_tree
+        }
     };
     let mut out = String::new();
     let _ = writeln!(out, "Analyzing: {}", args.hand);
@@ -1506,15 +1493,10 @@ fn main() {
             eprintln!("Note: {} ignored: {why}", ignored.join(", "));
         }
     }
-    if !priced {
-        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
+    let Some(goals) = goals else {
+        render_group(&mut out, root, 0, opts, None, None, &Attached::NONE);
         print!("{out}");
         return;
-    }
-
-    let goals = match Goals::new(&tehai, root, mg, pg, &situation(&args, style), opts.tree) {
-        Ok(goals) => goals,
-        Err(e) => fail(&e.to_string()),
     };
     if opts.mode == Mode::Shape {
         render_shape_readings(&mut out, &goals, &args, opts);
@@ -1524,26 +1506,19 @@ fn main() {
     print!("{out}");
 }
 
-/// The hand's tree as it is rendered: its interchangeable lone
-/// tiles folded into one cell each, by what they are worth if
-/// the hand is being priced and by speed alone if not.
+/// The hand's tree as it is rendered unpriced: its
+/// interchangeable lone tiles folded into one cell each, by
+/// speed alone. A priced hand's is its plain goal's (see
+/// [`Goals::new`]), folded by what the tiles are worth.
 fn hand_tree(
     tehai: &[u8; 34],
     (mg, pg): (u8, u8),
     style: ViewStyle,
     slack: u8,
     draws: Draws,
-    priced: Option<&Situation>,
 ) -> TileGroup {
     let root = analyze_hand_slack(tehai, mg, pg, style, slack);
-    match priced {
-        Some(situation) => fold_interchangeable(
-            &root,
-            draws,
-            &value_role(situation.ctx, &situation.dora_indicators),
-        ),
-        None => fold_interchangeable(&root, draws, &plain_role),
-    }
+    fold_interchangeable(&root, draws, &plain_role)
 }
 
 /// What `--value` is told about the hand, from the command line.
@@ -2765,12 +2740,11 @@ mod tests {
         score: Score,
     ) -> RenderOpts {
         RenderOpts {
-            tree: TreeOpts {
-                draws: Draws::for_hand(tehai, DEFAULT_PLAN_HORIZON),
+            tree: TreeOpts::new(
+                Draws::for_hand(tehai, DEFAULT_PLAN_HORIZON),
                 all_views,
                 slack,
-                budget: slack,
-            },
+            ),
             color: ColorStyle::disabled(),
             mode,
             score,
@@ -2789,15 +2763,7 @@ mod tests {
         let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
         opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
         let situation = situation(&args, ViewStyle::Refined);
-        let root = hand_tree(
-            &tehai,
-            (4, 1),
-            ViewStyle::Refined,
-            0,
-            opts.tree.draws,
-            Some(&situation),
-        );
-        let mut goals = Goals::new(&tehai, root, 4, 1, &situation, opts.tree).unwrap();
+        let mut goals = Goals::new(&tehai, 4, 1, &situation, opts.tree).unwrap();
         if plain_only {
             goals.goals.retain(|g| g.yaku.is_none());
         }
@@ -3500,17 +3466,9 @@ mod tests {
 
     #[test]
     fn an_unfinished_arrangement_says_what_it_still_wants() {
-        // 123m 789p 111s EE and a lone 9s: the 9s triplet is
-        // the fifth block and it owes two draws.
-        let out = value_report(&[
-            "123m789p111s9sEE",
-            "--yaku",
-            "chanta",
-            "--mg",
-            "4",
-            "--pg",
-            "1",
-        ]);
+        // 123m 789p 111s EE, a lone N and a lone 9s: the N
+        // triplet is the fifth block and it owes two draws.
+        let out = value_report(&["123m789p111s9sEEN", "--yaku", "chanta"]);
         let chanta = readings(&out)
             .into_iter()
             .find(|l| l.contains("chanta"))
@@ -3633,14 +3591,7 @@ mod tests {
         let tehai = hand(hand_str).unwrap();
         let mut out = String::new();
         let opts = test_opts(&tehai, all_views, mode, slack, Score::default());
-        let root = hand_tree(
-            &tehai,
-            (mg, pg),
-            ViewStyle::Refined,
-            slack,
-            opts.tree.draws,
-            None,
-        );
+        let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, slack, opts.tree.draws);
         render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
         out
     }
@@ -3649,14 +3600,7 @@ mod tests {
         let tehai = hand(hand_str).unwrap();
         let mut out = String::new();
         let opts = test_opts(&tehai, false, Mode::Plan, 0, score);
-        let root = hand_tree(
-            &tehai,
-            (mg, pg),
-            ViewStyle::Refined,
-            0,
-            opts.tree.draws,
-            None,
-        );
+        let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, 0, opts.tree.draws);
         render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
         out
     }
@@ -4016,7 +3960,7 @@ mod tests {
                 Score::from_kinds(&[ScoreKind::Plans]),
             );
             opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(turn));
-            let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws, None);
+            let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws);
             let mut out = String::new();
             render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
             out

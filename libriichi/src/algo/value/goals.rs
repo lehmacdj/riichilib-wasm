@@ -2,10 +2,10 @@
 //! yaku goal worth pricing, with its tree, odds and price.
 
 use super::price::{Pricing, count_aka};
-use crate::algo::plan_view::TreeOpts;
+use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{
-    Draws, GoalShape, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle, analyze_hand_with_live,
-    shape_completion, tiles_of,
+    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
+    analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
 use crate::algo::yaku::{ConstrainedShape, Context, Found, PlannedBlock, Yaku, count_dora, points};
 use std::cmp::Ordering;
@@ -203,6 +203,43 @@ impl std::fmt::Display for YakuArgError {
     }
 }
 
+/// Why a hand's goals could not be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalsError {
+    /// The hand cannot be read toward the goal at all.
+    Hand(HandError),
+    /// The hand holds this many tiles, short of [`FULL_HAND`]: a
+    /// fragment holds no yaku, so it has no value to price.
+    Partial(u8),
+    /// A name in [`Situation::yaku`] was refused.
+    Yaku(YakuArgError),
+}
+
+impl std::fmt::Display for GoalsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hand(e) => e.fmt(f),
+            Self::Partial(count) => write!(
+                f,
+                "{count} tiles is short of a full hand, and only a full hand has a value"
+            ),
+            Self::Yaku(e) => e.fmt(f),
+        }
+    }
+}
+
+impl From<HandError> for GoalsError {
+    fn from(e: HandError) -> Self {
+        Self::Hand(e)
+    }
+}
+
+impl From<YakuArgError> for GoalsError {
+    fn from(e: YakuArgError) -> Self {
+        Self::Yaku(e)
+    }
+}
+
 /// What the analysis is told about the hand beyond its tiles.
 #[derive(Debug, Clone, Default)]
 pub struct Situation {
@@ -243,15 +280,48 @@ pub struct Goals {
 }
 
 impl Goals {
-    /// Every goal worth pricing: the plain one, read from
-    /// `plain` (the hand's tree under `tree`), plus each yaku
-    /// whose restricted hand is within `situation.yaku_slack`
-    /// tiles of the plain distance, plus any named in
-    /// `situation.yaku` however far off they are. Of a family of
-    /// yaku (the seven sanshoku) only the members at its closest
-    /// distance are goals, unless others are named; the reading
-    /// list then chooses one of them.
+    /// Every goal worth pricing for a full hand aiming at `mg`
+    /// mentsu and `pg` pairs: the plain one, plus each yaku whose
+    /// restricted hand is within `situation.yaku_slack` tiles of
+    /// the plain distance, plus any named in `situation.yaku`
+    /// however far off they are. Of a family of yaku (the seven
+    /// sanshoku) only the members at its closest distance are
+    /// goals, unless others are named; the reading list then
+    /// chooses one of them.
+    ///
+    /// The plain goal's tree is the hand's, factored by
+    /// `situation.view_style` with `tree.slack` of upside, and its
+    /// lone tiles that are worth the same folded into one cell
+    /// each (see [`fold_interchangeable`]).
     pub fn new(
+        tehai: &[u8; 34],
+        mg: u8,
+        pg: u8,
+        situation: &Situation,
+        tree: TreeOpts,
+    ) -> Result<Self, GoalsError> {
+        hand_goal(tehai, Some(mg), Some(pg))?;
+        let count: u8 = tehai.iter().sum();
+        if count < FULL_HAND {
+            return Err(GoalsError::Partial(count));
+        }
+        let root = analyze_hand_slack(tehai, mg, pg, situation.view_style, tree.slack);
+        let role = value_role(situation.ctx, &situation.dora_indicators);
+        let plain = fold_interchangeable(&root, tree.draws, &role);
+        Ok(Self::with_root(tehai, plain, mg, pg, situation, tree)?)
+    }
+
+    /// The plain goal: the hand as it stands.
+    pub fn plain(&self) -> &Goal {
+        self.goals
+            .iter()
+            .find(|g| g.yaku.is_none())
+            .expect("every hand has a plain goal")
+    }
+
+    /// As [`Goals::new`], with the plain goal read from `plain`,
+    /// the hand's tree under `tree`.
+    pub(super) fn with_root(
         tehai: &[u8; 34],
         plain: TileGroup,
         mg: u8,

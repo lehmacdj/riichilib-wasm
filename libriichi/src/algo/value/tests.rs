@@ -3,7 +3,7 @@
 
 use super::readings::family_order;
 use super::*;
-use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
+use crate::algo::plan_view::TreeOpts;
 use crate::algo::structure::{DEFAULT_PLAN_HORIZON, Draws, ViewStyle, analyze_hand_slack};
 use crate::algo::yaku::{Context, Yaku};
 use crate::hand::hand;
@@ -25,8 +25,8 @@ fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8
     goals_over(hand_str, yaku, dora, closed, horizon, false)
 }
 
-/// As [`goals_in`], the hand's tree folded as the CLI folds it
-/// when `fold`.
+/// As [`goals_in`], the hand's tree folded as [`Goals::new`]
+/// folds it when `fold`.
 fn goals_over(
     hand_str: &str,
     yaku: &[&str],
@@ -36,12 +36,7 @@ fn goals_over(
     fold: bool,
 ) -> Goals {
     let tehai = hand(hand_str).unwrap();
-    let tree = TreeOpts {
-        draws: Draws::for_hand(&tehai, horizon),
-        all_views: false,
-        slack: 0,
-        budget: 0,
-    };
+    let tree = TreeOpts::new(Draws::for_hand(&tehai, horizon), false, 0);
     let situation = Situation {
         ctx: Context {
             closed,
@@ -61,12 +56,11 @@ fn goals_over(
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
     };
-    let mut root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
     if fold {
-        let role = value_role(situation.ctx, &situation.dora_indicators);
-        root = fold_interchangeable(&root, tree.draws, &role);
+        return Goals::new(&tehai, 4, 1, &situation, tree).unwrap();
     }
-    Goals::new(&tehai, root, 4, 1, &situation, tree).unwrap()
+    let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+    Goals::with_root(&tehai, root, 4, 1, &situation, tree).unwrap()
 }
 
 fn tiles(s: &str) -> Vec<u8> {
@@ -740,4 +734,27 @@ fn a_reading_that_cuts_a_five_cuts_the_plain_one_first() {
     both[4] = 2;
     both[22] = 1;
     assert_eq!(count_aka(&both, [2, 0, 1]), 3);
+}
+
+#[test]
+fn goals_refuse_a_hand_they_cannot_price() {
+    use crate::algo::structure::HandError;
+    let build = |hand_str: &str, mg: u8, pg: u8| {
+        let tehai = hand(hand_str).unwrap();
+        let tree = TreeOpts::new(Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON), false, 0);
+        Goals::new(&tehai, mg, pg, &Situation::default(), tree).map(|_| ())
+    };
+    assert_eq!(build("123m456p789s1122z", 4, 1), Ok(()));
+    assert_eq!(
+        build("123m456p789s112z", 3, 1),
+        Err(GoalsError::Partial(12))
+    );
+    assert_eq!(
+        build("1m", 4, 1),
+        Err(GoalsError::Hand(HandError::GoalTooBig {
+            mg: 4,
+            pg: 1,
+            count: 1
+        }))
+    );
 }

@@ -1179,6 +1179,54 @@ pub fn default_goal(count: u8) -> (u8, u8) {
     (mg, pg)
 }
 
+/// Why a hand cannot be read toward a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandError {
+    /// It holds no tiles.
+    Empty,
+    /// It holds more tiles than a hand can: this many.
+    TooMany(u8),
+    /// The goal needs more tiles than the hand can hold after a
+    /// draw.
+    GoalTooBig { mg: u8, pg: u8, count: u8 },
+}
+
+impl std::fmt::Display for HandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Empty => write!(f, "the hand is empty"),
+            Self::TooMany(count) => write!(f, "got {count} tiles; a hand holds at most 14"),
+            Self::GoalTooBig { mg, pg, count } => write!(
+                f,
+                "a goal of {mg} mentsu + {pg} pair needs {} tiles, but a {count}-tile \
+                 hand holds at most {} after a draw",
+                3 * mg + 2 * pg,
+                count + 1
+            ),
+        }
+    }
+}
+
+/// The (mentsu, pair) goal `tehai` is read toward: `mg` and `pg`
+/// where given, [`default_goal`] for its size where not, checked
+/// against what the hand can hold.
+pub fn hand_goal(tehai: &[u8; 34], mg: Option<u8>, pg: Option<u8>) -> Result<(u8, u8), HandError> {
+    let count: u8 = tehai.iter().sum();
+    if count == 0 {
+        return Err(HandError::Empty);
+    }
+    if count > 14 {
+        return Err(HandError::TooMany(count));
+    }
+    let (default_mg, default_pg) = default_goal(count);
+    let (mg, pg) = (mg.unwrap_or(default_mg), pg.unwrap_or(default_pg));
+    // One tile over the hand is the most it can hold after a draw.
+    if 3 * mg + 2 * pg > count + 1 {
+        return Err(HandError::GoalTooBig { mg, pg, count });
+    }
+    Ok((mg, pg))
+}
+
 /// Draws left after turn `turn` (1-18) of a hand's 18: none on
 /// the last.
 pub const fn draws_left(turn: u8) -> u8 {

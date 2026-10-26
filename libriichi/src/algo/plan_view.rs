@@ -36,10 +36,21 @@ pub struct TreeOpts {
     /// Slack still spendable on the current path. Starts at
     /// `slack` and drops to 0 below a slack plan, so upside never
     /// compounds.
-    pub budget: u8,
+    budget: u8,
 }
 
 impl TreeOpts {
+    /// Options reading `draws`, with `slack` tiles of upside to
+    /// spend on every path.
+    pub const fn new(draws: Draws, all_views: bool, slack: u8) -> Self {
+        Self {
+            draws,
+            all_views,
+            slack,
+            budget: slack,
+        }
+    }
+
     /// The same options for a goal that can use only `live`.
     pub const fn with_live(self, live: [u8; 34]) -> Self {
         Self {
