@@ -55,7 +55,7 @@ pub(super) fn priced_arrangements<'a>(
             let odds = if arrangement.cost > draws.horizon {
                 0.
             } else {
-                pricing.hand_odds * share
+                pricing.odds_to_divide * share
             };
             let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, draws, &kept, odds, valuer);
             let price = Price {

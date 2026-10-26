@@ -2082,8 +2082,7 @@ fn render_plan_row(
         (Some(price), Some(ctx)) => format!(
             "  {}  {}",
             odds_cells(ctx.distance(plan), price, extras.forced, opts),
-            opts.color
-                .neutral(describe_outcomes(price, ctx.pricing().ctx)),
+            opts.color.neutral(describe_outcomes(price, ctx.ctx())),
         ),
         _ => String::new(),
     };

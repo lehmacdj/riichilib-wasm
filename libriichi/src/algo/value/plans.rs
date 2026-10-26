@@ -3,7 +3,7 @@
 use super::price::{Price, Pricing, Valuers, outcomes_of, unscored};
 use crate::algo::plan_view::{FlatCell, TreeOpts, plan_cells};
 use crate::algo::structure::{Plan, PlanScorer, View};
-use crate::algo::yaku::{Cell, PlannedBlock};
+use crate::algo::yaku::{Cell, Context, PlannedBlock};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,7 +16,7 @@ use std::rc::Rc;
 /// group reads one cell of a reading the rows above it have
 /// already fixed, and on its own it is not a hand at all.
 /// `outside` is that fixed remainder, so the pricer is handed a
-/// whole hand either way, and `pricing.hand_odds` is the odds
+/// whole hand either way, and `pricing.odds_to_divide` is the odds
 /// the path down to here has already spent, so a nested ev is on
 /// the same scale as a root one and the rows of a subtree sum to
 /// the row above them.
@@ -75,7 +75,7 @@ impl PriceCtx {
         outside.extend_from_slice(siblings);
         Self {
             pricing: Pricing {
-                hand_odds: odds,
+                odds_to_divide: odds,
                 ..self.pricing
             },
             outside,
@@ -98,8 +98,9 @@ impl PriceCtx {
         self.nested(&siblings, odds)
     }
 
-    pub const fn pricing(&self) -> &Pricing {
-        &self.pricing
+    /// The situation the hand is priced in.
+    pub const fn ctx(&self) -> Context {
+        self.pricing.ctx
     }
 
     /// Draws owed by the cells outside this subtree, which its
@@ -243,7 +244,7 @@ pub fn scored_plans(
         let odds = if distance > t.draws.horizon {
             0.
         } else {
-            pricing.hand_odds * share
+            pricing.odds_to_divide * share
         };
         let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, valuer);
         entry.price = Some(Price {

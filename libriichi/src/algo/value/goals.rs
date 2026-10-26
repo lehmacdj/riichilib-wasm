@@ -274,12 +274,12 @@ impl Goals {
     }
 
     /// What `goal`'s readings are priced against.
-    pub fn pricing(&self, goal: &Goal) -> Pricing {
+    pub(super) fn pricing(&self, goal: &Goal) -> Pricing {
         Pricing {
             ctx: self.ctx,
             dora: self.dora,
             red: self.red,
-            hand_odds: goal.odds.unwrap_or(0.),
+            odds_to_divide: goal.odds.unwrap_or(0.),
         }
     }
 }

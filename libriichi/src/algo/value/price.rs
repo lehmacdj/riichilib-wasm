@@ -18,17 +18,18 @@ use std::fmt;
 /// lands depends on cells it cannot see; [`PriceCtx`](super::PriceCtx) is what
 /// carries those cells down to it.
 #[derive(Debug, Clone, Copy)]
-pub struct Pricing {
+pub(super) struct Pricing {
     pub ctx: Context,
     /// Dora indicators, as copies of each tile type.
     pub dora: [u8; 34],
     /// Red fives the hand holds, per suit; see [`count_aka`].
     pub red: [u8; 3],
-    /// The hand's own odds of reaching its goal within the
-    /// horizon, computed as one whole-hand recursion. A plan's odds
-    /// are its share of this rather than a number in their own
-    /// right; see [`Price`].
-    pub hand_odds: f64,
+    /// The odds the plans being priced divide: at the root the
+    /// goal's own odds of arriving within the horizon, computed
+    /// as one whole-hand recursion, and below a row that row's
+    /// share of them. A plan's odds are its share of this rather
+    /// than a number in their own right; see [`Price`].
+    pub odds_to_divide: f64,
 }
 
 impl Pricing {
