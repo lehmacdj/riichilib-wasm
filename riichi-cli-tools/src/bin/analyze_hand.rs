@@ -441,9 +441,7 @@ struct Indicators {
 
 fn parse_indicators(text: &str) -> Result<Indicators, String> {
     let counts = hand(text).map_err(|e| format!("expected tiles, e.g. 3m5p ({e})"))?;
-    let tiles: Vec<u8> = (0..34_u8)
-        .flat_map(|t| std::iter::repeat_n(t, counts[t as usize] as usize))
-        .collect();
+    let tiles = tiles_of(&counts);
     if tiles.len() > 5 {
         return Err(format!(
             "{} indicators given; there are at most five",
@@ -842,10 +840,7 @@ fn shape_goal_header(
     // group is exactly another way to read that group, and the
     // share is what says which way.
     if let Some(root) = goal.root.as_ref() {
-        let mut counts = [0_u8; 34];
-        for &t in &root.tiles {
-            counts[t as usize] += 1;
-        }
+        let counts = counts_of(&root.tiles);
         let shares = root
             .goals
             .iter()
@@ -1844,10 +1839,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
 /// with its distance, and stats recomputed against that share
 /// alone (the uncommitted group stats span all its goals).
 fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String {
-    let mut counts = [0_u8; 34];
-    for &t in &tg.tiles {
-        counts[t as usize] += 1;
-    }
+    let counts = counts_of(&tg.tiles);
     let stats = shape_stats_with_live(&counts, &[share], &opts.tree.draws.live);
     let mut summary = opts.color.neutral(format_share(share, stats.distance));
     let stats_part = committed_stats(tg, share, opts);
@@ -1860,10 +1852,7 @@ fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Strin
 /// The acc/imp stats of [`committed_summary`] alone, for lines
 /// whose block token already names the share and its distance.
 fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String {
-    let mut counts = [0_u8; 34];
-    for &t in &tg.tiles {
-        counts[t as usize] += 1;
-    }
+    let counts = counts_of(&tg.tiles);
     format_stats(
         &shape_stats_with_live(&counts, &[share], &opts.tree.draws.live),
         opts.color,
@@ -1928,10 +1917,7 @@ fn block_stats(block: &Block, opts: RenderOpts) -> String {
     ) {
         return String::new();
     }
-    let mut counts = [0_u8; 34];
-    for t in block.tiles() {
-        counts[t as usize] += 1;
-    }
+    let counts = counts_of(&block.tiles());
     format_stats(
         &shape_stats_with_live(&counts, &[(1, 0)], &opts.tree.draws.live),
         opts.color,
@@ -1987,10 +1973,7 @@ fn plain_block_token(
     if goal == (0, 0) || attach.iter().any(|sub| sub.tiles == tg.tiles) {
         return None;
     }
-    let mut counts = [0_u8; 34];
-    for &t in &tg.tiles {
-        counts[t as usize] += 1;
-    }
+    let counts = counts_of(&tg.tiles);
     let finished = shape_distance(&counts, goal.0, goal.1) == 0;
     if opts.tree.slack > 0 && !finished && !tg.upgrade_goals.is_empty() {
         return None;
@@ -2005,10 +1988,7 @@ fn plain_block_token(
 
 fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> String {
     let style = opts.color;
-    let mut counts = [0u8; 34];
-    for &t in &tg.tiles {
-        counts[t as usize] += 1;
-    }
+    let counts = counts_of(&tg.tiles);
     // Every share carries its own distance as ':N' (omitted at
     // 0); the group's distance is their minimum, so no separate
     // dist field is needed. Upgrade shares (reachable only by
