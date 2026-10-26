@@ -14,7 +14,83 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
 ## Improvements
 
 - **Hand-level shanten and `uke=`.** The `Tiles:` header and `--value` rows now say `complete` / `tenpai` / `N-shanten` instead of `N tile(s) away` / `N away`. `acc=` is now `uke=`. When chiitoitsu or kokushi is strictly closer than standard form, the header says so (`(3-shanten; chiitoitsu: complete)`), so a seven-pairs hand doesn't read as 3-shanten. The help's `LEGEND:` became `Reading the output:` and explains that share `:N` values are tile counts. Open point: the chiitoitsu note appears on roughly 1 in 6 random poor hands (e.g. `5-shanten; chiitoitsu: 4-shanten`). It's accurate and matches `--fractal`'s shanten column, but could be limited to cases where the gap matters.
+- **Shape mode shows each unfinished block's acceptance.** Taatsu now carry `uke=`/`imp=` whether they're a plain block or a single-block group (`(23s)  uke=14s×8  imp=23s×6`). Before, only the group form did. Complete blocks show nothing extra. The goal list appears only when a block has more than one share, so `[789s]  goals 1m|«1p:1»|«1m+1p:2»` under `--slack 1` is now just `[789s]`. Lone tiles stay bare, since they have no single target to measure against.
+- **Shape-mode yaku goal headings** print the goal's merged outcome split, as plan mode does, instead of one outcome. For example, `pinfu: … riichi+pinfu+ittsu(p) 4 han 7700 (13%) · riichi+tanyao+pinfu 3 han 3900 (29%) · riichi+pinfu 2 han 2000 (58%)`.
+- **The `ev=` legend lists what prices leave out**: fu above 30, tsumo, ippatsu, ura and the other situational yaku, chiitoitsu, kokushi, all yakuman, sanankou, sankantsu, shousangen, honroutou, and ryanpeiko, which is credited as two iipeiko.
+- **The `--fractal` table reads like the rest of the tool.**
+  - It starts with `Analyzing: <hand>` and a context line in the value header's style: seat, round, dora, red fives, `--visible`/`--pool`, and which winds were assumed.
+  - The columns are `hand` (`tenpai`/`N-shanten`), `win`, `EV`, `payoff` (`—` when no draw wins) and `uke` (`369s×11`).
+  - The legend gained a `--fractal` entry.
+  - A complete hand says it is already complete and what a tsumo pays. The JSON report gains `tsumo_points`.
+  - A table where nothing can win says why in one line.
+  - Ties sort by shanten, then ukeire.
+- **`--help` is organised.** Flags have real defaults and ranges (`--horizon` 1–6, `--turn` 1–18, `--max-work`/`--max-nodes` documented). The fractal flags come last under their own heading. `-h` is short; the legend is only in `--help`. `--flat`'s help says it flattens within each group.
+- **Value wording.**
+  - `no yaku: an open hand needs one` (it used to blame dora even when none was given).
+  - Double wind reads `yakuhai(E)×2`, so the han add up.
+  - `1 cheaper way` is now singular.
+  - Floor rows don't print `(0%)` shares.
+  - An unknown `--yaku` lists the valid names.
+  - The takame example in the help quotes the real output.
+  - A `--value` hand holding a red five notes that aka isn't priced. (Pricing aka is an approved spec.)
+- **`≈0.0` is omitted from goal lists.**
 
 ## Bug fixes that change behaviour
 
+- **Bad input is refused up front in every mode.**
+  - `--seat`, `--round` and `--dora` are parsed by clap. `--value --seat X` used to run silently and `--dora 3x` priced without dora; both now error.
+  - More than 5 dora indicators is an error everywhere.
+  - Fractal-only flags without `--fractal` are errors (`--value --horizon 3` used to be silently ignored).
+  - Normal-mode flags under `--fractal` print the usual "Note: … ignored".
+  - An empty hand or more than 14 tiles is refused.
+  - A `--mg/--pg` goal the hand can't hold is refused.
+  - `--mg 5`, `--pg 2` and `--slack 2` are rejected instead of silently capped.
+- **Errors say what's wrong in terms of flags.**
+  - Over-limit tiles: `too many 2p: hand 2 + --dora 4 = 6, but only 4 exist`.
+  - Red-five inventory errors only mention red fives when they're about red fives.
+  - `got 13 tiles; --fractal needs 14`.
+  - Budget errors name `--max-work`/`--horizon` and don't suggest raising a budget that's already at its cap.
+  - Every refusal is now `error: …` with exit status 2, where some used to exit 1. The long help documents the exit status.
+- **`--fractal` says which winds it assumed.** Without `--seat`/`--round` it silently scored as seat S, round E, contradicting the `--seat` help.
+
+- **Plan order matches the legend.** Plans are sorted likeliest-first across all views, not view by view. `--score 1112345678999m` went from `100% 71% 46% 64%` to `100% 71% 64% 46%`.
+- **`--all-views` no longer repeats a row's cells** on a line of its own under it.
+- **A lone root tile shows its target bracket** (`{5m}  goals 1p:1`, not bare `5m`), and upgrade shares always show their distance (`«1p:0»`).
+- **The same outcome is no longer listed twice** with its yaku in different orders (`riichi+tanyao+pinfu … · riichi+pinfu+tanyao …`). Credits now use one fixed yaku order instead of "least fragile first".
+- **The header's "hand as it stands: ev=" equals the plain readings shown.** On `113557m2468p11z22z` it was 128 against rows summing to about 60. It now excludes readings the furiten rule drops. Shape mode computes the same figure.
+- **Complete groups aren't priced on their nested rows**: `Plan: [234p]  5678p→1m  uke=-`, with no repeated `3-shanten p=0.6% ev=25` split across two namings of the same tiles.
+- **`ev=0*` only marks a real floor.** A reading that can't finish in the draws left prints `ev=0`, with no star and no header note.
+
+## Reviewed changes
+
+Each spec was reviewed independently by Opus 5.5 (xhigh) and Fable 5.1. Approved items are implemented with the reviewers' conditions, and are listed under Improvements or Bug fixes once they land.
+
+| Spec | Size | Opus | Fable | Outcome |
+| --- | --- | --- | --- | --- |
+| Taatsu serving the pair reads `{23p}` (fix `block_tally_cost`'s taatsu→pair cost and drop dominated split views) | medium | Support | Support | Approved. Revisits the 2026-08-17 decision to keep `(4m)(5m)` views, for the pair share only. |
+| Expand one-away group cells that hide a keep/cut choice | medium | Support | Support | Approved, after the taatsu and interchangeable-tiles changes |
+| Slack rule A: no blocks from nothing (a share needs held tiles for each block; a block is indivisible) | medium | Support | Support | Approved |
+| Slack rule B: slack never restructures the exact tree | large | Oppose | Neutral | Not approved; see Needs a decision |
+| Scores against draws left, reduced: `—` when a plan needs more tiles than draws left, `--turn` validated, no-draws note, `≈<0.1` | medium | Support | Support | Approved |
+| Scores against draws left, convolution model for plan odds | medium | Oppose | Oppose | Rejected: the model is c! too pessimistic |
+| Collapse interchangeable isolated tiles into one class cell | large | Support | Support | Approved |
+| Shape mode: label each view with the goals it serves | small | Support | Support | Approved |
+| Shape mode: bare brackets for blocks whose role isn't fixed | large | Support (modified: leave `cut` out of the role set) | Neutral (suggests an all-bare variant) | Not unanimous; see Needs a decision |
+| Rank goals by total ev; the readings sit under each goal | large | Support | Support | Approved. Revisits "no summary rows": the objection doesn't apply once every rank key is a goal total. |
+| One goal selection for both modes; a furiten-dropped reading's share folds into the survivor within its goal | medium | Support | Support | Approved (merge only within a goal; never move odds across goals) |
+| Price the plain shares in shape mode | medium | Support | Support | Approved |
+| Bar = weakest plain reading that pays; drop readings that can't finish in the draws left; `ev=0*` only from the library's unscored flag | medium | Support | Support | Approved |
+| Pick a yaku family's representative after pricing | medium | Support | Support | Approved |
+| Fresh blocks: held tiles, then `+`, then tiles to draw (`(+123s)`, `{+pair}`); no second meaning for arrows | medium | Support | Support | Approved (notation only) |
+| Fresh blocks: merge interchangeable rows into a choice cell | medium | Oppose | Support (reservations) | Not approved; overlaps interchangeable tiles, which should define reading identity once |
+| Sanankou, suuankou, ryanpeiko; pinfu needs a two-sided wait at tenpai | medium | Support | Support | Approved (away from tenpai, credit only complete concealed triplets, so prices stay a floor) |
+| Apportion `p=` over every reading found before the display cap; say when truncated | medium | Support | Support | Approved (`GROUP_ALTERNATIVES` gets flagged too) |
+| Value mode counts held red fives (aka) | medium | Support | Support | Approved (`min(reds held, fives kept)` per suit; `--no-red-fives` stays fractal-only) |
+| `--fractal` default horizon from shanten (largest of s+1..min(s+2,6) that fits `--max-work`) | medium | Support | Support | Approved (rule lives in libriichi; win% precision) |
+| `--fractal` text branches using plan-tree labels | large | Oppose | Neutral | Not approved as written. Both support a reduced version, which is approved as medium: depth 1, labels from the engine (draw, cut, resulting shanten/`uke=`), and merging only rows with identical stats. |
+
 ## Needs a decision
+
+- **Slack never restructures the exact tree.** Today `--slack 1` changes the exact rows as well as adding Plan+ rows. On `2355779s123m456p1z`, the two flat exact plans become one nested `2355779s→2m+1p:2` group, so a reader comparing outputs can't tell what slack added. The spec built groups from exact readings only. Opus opposed and Fable was neutral: it throws away the re-entangled slack groups the feature was built to show (`3478p344567899s`). The alternative both mentioned: draw the exact rows from the slack-0 tree and the Plan+ rows from the slack tree, i.e. two analyses. I think that alternative is good. Spec: `specs/T-slack-plans.md` (rule B).
+- **Shape mode shouldn't bracket a block whose role isn't fixed.** On `--mode=shape 2355779s123m456p1z`, `<55s>` reads as a committed pair although one plan uses `(55s)` as a mentsu seed. Opus supported the rule if the role set leaves out `cut`: a bracket names the target whenever the block contributes, `~` means it never contributes, and bare means the targets differ. Fable was neutral and suggested a simpler variant: no role brackets at all in shape mode, brackets only on complete mentsu, plus the view labels. Both agree the current output breaks the legend. Which variant do you prefer?
+- **Plan odds within a shared draw budget.** The proposed convolution was rejected as wrong. Fable suggested replacing the per-cell product with an exact product-state calculation in `PlanScorer` (inclusion–exclusion), which would make the trailing `%` closer to a probability. Not yet reviewed as a spec. Worth pursuing?
