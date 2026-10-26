@@ -1,0 +1,442 @@
+//! What a reading of a hand pays, and how its completions
+//! divide between the yaku they land.
+
+use crate::algo::structure::{
+    Draws, MAX_EXACT_DISTANCE, PlainShape, shape_completion, shape_distance, tiles_of,
+};
+use crate::algo::yaku::{
+    Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
+};
+use std::collections::HashMap;
+
+/// What a plan row needs to be priced: the situation, the dora
+/// indicators, and the odds the hand completes at all.
+///
+/// A nested plan reads only part of the hand, so the yaku it
+/// lands depends on cells it cannot see; [`PriceCtx`] is what
+/// carries those cells down to it.
+#[derive(Debug, Clone, Copy)]
+pub struct Pricing {
+    pub ctx: Context,
+    /// Dora indicators, as copies of each tile type.
+    pub dora: [u8; 34],
+    /// The hand's own odds of reaching its goal within the
+    /// horizon, computed as one whole-hand recursion. A plan's odds
+    /// are its share of this rather than a number in their own
+    /// right; see [`Price`].
+    pub hand_odds: f64,
+}
+
+impl Pricing {
+    fn indicators(&self) -> Vec<u8> {
+        tiles_of(&self.dora)
+    }
+}
+
+/// What one reading of the hand is worth.
+///
+/// `ev` is why the tree carries prices at all, and it is built
+/// to be read against the other readings rather than only
+/// against its siblings: the hand's own completion odds — one exact
+/// whole-hand number — split between the plans by their
+/// relative completion, then multiplied by what each plan pays.
+/// The plan EVs of the root group therefore sum to the hand's
+/// expected value.
+///
+/// The split is the approximate part. It reads a plan's share
+/// of the group's completion as the chance the hand finishes
+/// *as that plan*, which is exactly what the per-plan
+/// percentage already claims, so the two columns agree; see
+/// [`plan_completion`](crate::algo::structure::plan_completion) for why that
+/// product is a ratio and not a probability.
+#[derive(Debug, Clone)]
+pub struct Price {
+    /// How this reading's completions divide between the yaku
+    /// they land, best-paying first. One entry means the yaku
+    /// is not in doubt; several mean the reading sometimes
+    /// arrives as something cheaper, and `ev` is the average
+    /// over them.
+    pub outcomes: Vec<Outcome>,
+    /// This reading's own odds of arriving: the hand's odds
+    /// times its share of them.
+    pub odds: f64,
+    pub ev: f64,
+    /// Whether zero odds are a floor rather than a measurement;
+    /// see [`unscored`].
+    pub floored: bool,
+}
+
+impl Price {
+    /// Its best-paying outcome — what the reading is worth when
+    /// it comes in as intended.
+    pub fn best(&self) -> &Outcome {
+        &self.outcomes[0]
+    }
+}
+
+/// Whether zero odds for a reading `distance` tiles away are a
+/// floor rather than a measurement. The completion recursion
+/// answers zero in two cases: the reading needs more draws than
+/// are left, which is exact, and it is further out than
+/// [`MAX_EXACT_DISTANCE`], which is a refusal to guess. Only the
+/// second is unscored.
+pub fn unscored(odds: f64, distance: u8, horizon: u8) -> bool {
+    odds == 0. && distance > MAX_EXACT_DISTANCE && distance <= horizon
+}
+
+/// One way a reading can finish: the yaku it lands, what that
+/// pays, and how much of the reading's completion ends there.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub yaku: Vec<Yaku>,
+    pub han: u8,
+    pub points: i32,
+    pub dora: u8,
+    /// Share of the reading's completions that land exactly
+    /// this — no more and no less.
+    pub share: f64,
+    /// The winning tiles that land exactly this. A reading one
+    /// draw from home knows which tile buys which yaku — that
+    /// is the whole difference between a takame and a yasume —
+    /// and further out it does not, so this is empty there.
+    pub tiles: Vec<u8>,
+}
+
+/// Shapes for the questions an outcome split asks one cell:
+/// the yaku that forbid, and the blocks that cell has been
+/// asked to build. Kept because the same questions recur across
+/// every cell of every reading and because each shape's own
+/// cost tables stay warm inside it.
+type ShapeCache = HashMap<(Vec<Yaku>, Vec<[u8; 34]>), Option<ConstrainedShape>>;
+
+/// The working state that pricing a hand's readings shares
+/// between them: what credits a reading, the shapes its outcome
+/// split asks about, and the dora it is counted against. The
+/// caches inside are what keep the split affordable — the same
+/// yaku sets recur across every row.
+pub(super) struct Valuer {
+    pub(super) pricer: Pricer,
+    shapes: ShapeCache,
+    indicators: Vec<u8>,
+}
+
+impl Valuer {
+    pub(super) fn new(pricing: Pricing, live: &[u8; 34]) -> Self {
+        Self {
+            pricer: Pricer::new(pricing.ctx, live),
+            shapes: ShapeCache::new(),
+            indicators: pricing.indicators(),
+        }
+    }
+}
+
+/// Odds that `cells` complete *and* land every yaku in `set`.
+///
+/// The set conditions the same recursion the unconstrained odds
+/// use: the tiles it forbids are struck out of the wall, and
+/// the blocks it forbids out of the goal. So the ratio of this
+/// to the unconstrained odds is the fraction of a reading's
+/// completions that keep the yaku — which is the number a row
+/// needs and did not have.
+///
+/// A yaku that *demands* blocks conditions one cell rather than
+/// all of them, and which cell is not something the cells can
+/// be asked one at a time — so the pricer is asked where it
+/// puts the demand first. Without that the constraint is simply
+/// dropped, the conditional odds come back equal to the
+/// unconstrained ones, and a reading claims an ittsu that only
+/// one of its own branches lands.
+fn odds_landing(
+    cells: &[Cell],
+    set: &[Yaku],
+    ctx: Context,
+    draws: Draws,
+    valuer: &mut Valuer,
+) -> f64 {
+    let live = Yaku::live_for(set, &draws.live);
+    // A set that demands nothing constrains every cell equally
+    // and needs no placement — which is worth saying, because
+    // asking for one would also re-derive the reading's own
+    // distance, and a plan whose cells were costed elsewhere
+    // need not agree with it.
+    let (rest, placed) = if set.iter().all(|y| y.anchor().is_none()) {
+        (set.to_vec(), vec![Vec::new(); cells.len()])
+    } else {
+        let dist: u32 = cells.iter().map(|c| u32::from(c.dist)).sum();
+        match valuer.pricer.placement(set, cells, dist) {
+            Some(found) => found,
+            None => return 0.,
+        }
+    };
+    cells
+        .iter()
+        .zip(&placed)
+        .map(|(cell, demands)| {
+            if cell.share == (0, 0) {
+                return 1.;
+            }
+            if let Some(want) = cell.block {
+                if !set.iter().all(|y| y.permits_block(ctx, &want, cell.share)) {
+                    return 0.;
+                }
+                return PlannedBlock {
+                    want,
+                    held: cell.counts,
+                    share: cell.share,
+                }
+                .odds(&draws.live, draws.unseen, draws.horizon);
+            }
+            let mut counts = cell.counts;
+            for (tile, held) in counts.iter_mut().enumerate() {
+                if !rest.iter().all(|y| y.allows(tile as u8)) {
+                    *held = 0;
+                }
+            }
+            let key = (rest.clone(), demands.clone());
+            let mut shape = valuer
+                .shapes
+                .remove(&key)
+                .unwrap_or_else(|| ConstrainedShape::intersect(&rest, demands, ctx, &live));
+            let res = match shape.as_mut() {
+                Some(shape) => shape_completion(
+                    shape,
+                    &counts,
+                    cell.share,
+                    &live,
+                    draws.unseen,
+                    draws.horizon,
+                ),
+                None => shape_completion(
+                    &mut PlainShape,
+                    &counts,
+                    cell.share,
+                    &live,
+                    draws.unseen,
+                    draws.horizon,
+                ),
+            };
+            valuer.shapes.insert(key, shape);
+            res
+        })
+        .product()
+}
+
+/// How a reading's completions divide between the yaku they
+/// land.
+///
+/// A yaku that costs the reading no extra draw is *reachable*,
+/// which is not the same as certain: `123m 23m 789p 111s 99s`
+/// is one draw from junchan and one draw from a thousand-point
+/// hand, and which it becomes is decided by whether the 1m or
+/// the 4m arrives. Pricing such a row at its best outcome
+/// overstated it by a factor of two.
+///
+/// The yaku are chained rather than enumerated as a lattice:
+/// they are added one at a time, the least fragile first, so
+/// each step is a strictly harder hand than the last and the
+/// gaps between their odds are the shares that land there.
+pub(super) fn outcomes_of(
+    cells: &[Cell],
+    credited: &[Yaku],
+    pricing: Pricing,
+    draws: Draws,
+    kept: &[u8; 34],
+    odds: f64,
+    valuer: &mut Valuer,
+) -> Vec<Outcome> {
+    let ctx = pricing.ctx;
+    let dora = count_dora(kept, &valuer.indicators);
+    let pay = |set: &[Yaku], share: f64| {
+        let han: u8 = set.iter().map(|y| y.han(ctx)).sum::<u8>() + u8::from(ctx.closed) + dora;
+        let scores = ctx.closed || !set.is_empty();
+        // One canonical order, so the same yaku reached in a
+        // different order are recognised as one outcome by
+        // [`merge_outcomes`] and [`combined_price`], and always
+        // read the same way.
+        let mut yaku = set.to_vec();
+        yaku.sort_unstable();
+        Outcome {
+            yaku,
+            han,
+            points: if scores { points(han) } else { 0 },
+            dora,
+            share,
+            tiles: Vec::new(),
+        }
+    };
+    // A reading that will not arrive has nothing to average,
+    // and the split is the expensive part of pricing one.
+    if credited.is_empty() || odds <= 0. {
+        return vec![pay(credited, 1.)];
+    }
+    // One draw from home the question has an exact answer:
+    // every tile that finishes the hand finishes it as
+    // something, so the outcomes are the winning tiles sorted
+    // by what they pay and weighted by their copies.
+    if let Some(split) = winning_tiles(cells, draws, &mut valuer.pricer) {
+        let total: f64 = split.iter().map(|(_, _, w)| *w).sum();
+        if total > 0. {
+            let mut res: Vec<Outcome> = split
+                .into_iter()
+                .map(|(tile, set, weight)| Outcome {
+                    tiles: vec![tile],
+                    ..pay(&set, weight / total)
+                })
+                .collect();
+            res.sort_by(|a, b| b.points.cmp(&a.points));
+            return merge_outcomes(res);
+        }
+    }
+    let whole = odds_landing(cells, &[], ctx, draws, valuer);
+    if whole <= 0. {
+        return vec![pay(credited, 1.)];
+    }
+
+    // Least fragile first: the yaku the reading is likeliest to
+    // keep is the one it gives up last.
+    let mut order: Vec<(Yaku, f64)> = credited
+        .iter()
+        .map(|&y| (y, odds_landing(cells, &[y], ctx, draws, valuer)))
+        .collect();
+    order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut chain: Vec<(Vec<Yaku>, f64)> = Vec::new();
+    let mut set: Vec<Yaku> = Vec::new();
+    for (yaku, _) in order {
+        set.push(yaku);
+        let with = odds_landing(cells, &set, ctx, draws, valuer);
+        chain.push((set.clone(), (with / whole).clamp(0., 1.)));
+    }
+
+    let mut res = Vec::new();
+    for (i, (set, ratio)) in chain.iter().enumerate() {
+        let next = chain.get(i + 1).map_or(0., |(_, r)| *r);
+        let share = ratio - next;
+        if share > 0.005 {
+            res.push(pay(set, share));
+        }
+    }
+    let none = 1. - chain.first().map_or(0., |(_, r)| *r);
+    if none > 0.005 {
+        res.push(pay(&[], none));
+    }
+    if res.is_empty() {
+        res.push(pay(credited, 1.));
+    }
+    res.sort_by(|a, b| b.points.cmp(&a.points));
+    res
+}
+
+/// Outcomes that pay the same are one outcome, however
+/// differently they got there.
+fn merge_outcomes(outcomes: Vec<Outcome>) -> Vec<Outcome> {
+    let mut res: Vec<Outcome> = Vec::new();
+    for outcome in outcomes {
+        match res.iter_mut().find(|o| o.yaku == outcome.yaku) {
+            Some(have) => {
+                have.share += outcome.share;
+                have.tiles.extend_from_slice(&outcome.tiles);
+                have.tiles.sort_unstable();
+                have.tiles.dedup();
+            }
+            None => res.push(outcome),
+        }
+    }
+    res
+}
+
+/// Each winning tile, the yaku it lands and its live copies,
+/// for a reading one draw from home. `None` when the reading is
+/// further out than that, where which tile wins is not yet
+/// decided.
+fn winning_tiles(
+    cells: &[Cell],
+    draws: Draws,
+    pricer: &mut Pricer,
+) -> Option<Vec<(u8, Vec<Yaku>, f64)>> {
+    let owed: u8 = cells.iter().map(|c| c.dist).sum();
+    if owed != 1 {
+        return None;
+    }
+    let at = cells.iter().position(|c| c.dist == 1)?;
+    let mut res = Vec::new();
+    for tile in 0..34_u8 {
+        let copies = draws.live[tile as usize];
+        if copies == 0 {
+            continue;
+        }
+        let mut cell = cells[at];
+        cell.counts[tile as usize] += 1;
+        let wins = match cell.block {
+            Some(want) => want[tile as usize] > cells[at].counts[tile as usize],
+            None => shape_distance(&cell.counts, cell.share.0, cell.share.1) == 0,
+        };
+        if !wins {
+            continue;
+        }
+        cell.dist = 0;
+        let mut done: Vec<Cell> = cells.to_vec();
+        done[at] = cell;
+        res.push((tile, pricer.yaku_of(&done), f64::from(copies)));
+    }
+    (!res.is_empty()).then_some(res)
+}
+
+/// Several readings as one: their odds together, and their
+/// outcomes weighted by the odds each brought.
+///
+/// The shares of readings of the same goal partition that
+/// goal's odds, so summing them is exact rather than an
+/// approximation — what it loses is only which reading got
+/// there, which is the question the row below it answers.
+pub fn combined_price<'a>(prices: impl Iterator<Item = &'a Price>) -> Price {
+    let mut odds = 0.;
+    let mut ev = 0.;
+    let mut floored = false;
+    let mut outcomes: Vec<Outcome> = Vec::new();
+    for price in prices {
+        odds += price.odds;
+        ev += price.ev;
+        floored |= price.floored;
+        for outcome in &price.outcomes {
+            let weight = outcome.share * price.odds;
+            match outcomes.iter_mut().find(|o| o.yaku == outcome.yaku) {
+                Some(have) => {
+                    have.share += weight;
+                    have.tiles.extend_from_slice(&outcome.tiles);
+                }
+                None => outcomes.push(Outcome {
+                    share: weight,
+                    ..outcome.clone()
+                }),
+            }
+        }
+    }
+    let total: f64 = outcomes.iter().map(|o| o.share).sum();
+    for outcome in &mut outcomes {
+        outcome.share = if total > 0. {
+            outcome.share / total
+        } else {
+            0.
+        };
+        outcome.tiles.sort_unstable();
+        outcome.tiles.dedup();
+    }
+    outcomes.sort_by(|a, b| b.points.cmp(&a.points));
+    if outcomes.is_empty() {
+        outcomes.push(Outcome {
+            yaku: Vec::new(),
+            han: 0,
+            points: 0,
+            dora: 0,
+            share: 1.,
+            tiles: Vec::new(),
+        });
+    }
+    Price {
+        outcomes,
+        odds,
+        ev,
+        floored: floored && odds == 0.,
+    }
+}

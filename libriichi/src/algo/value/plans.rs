@@ -1,0 +1,246 @@
+//! Scoring and pricing the plans of one group of a plan tree.
+
+use super::price::{Price, Pricing, Valuer, outcomes_of, unscored};
+use crate::algo::plan_view::{FlatCell, TreeOpts, plan_cells};
+use crate::algo::structure::{Node, Plan, PlanScorer, View, enumerate_plans_multi};
+use crate::algo::yaku::{Cell, PlannedBlock};
+
+/// What it takes to price the rows of one subtree: the
+/// situation, and the rest of the reading those rows are read
+/// against.
+///
+/// A row at the root reads the whole hand, so the pricer sees
+/// every block it will build. A row nested inside a committed
+/// group reads one cell of a reading the rows above it have
+/// already fixed, and on its own it is not a hand at all.
+/// `outside` is that fixed remainder, so the pricer is handed a
+/// whole hand either way, and `pricing.hand_odds` is the odds
+/// the path down to here has already spent, so a nested ev is on
+/// the same scale as a root one and the rows of a subtree sum to
+/// the row above them.
+#[derive(Debug, Clone)]
+pub struct PriceCtx {
+    pricing: Pricing,
+    /// Cells of the reading that lie outside this subtree.
+    outside: Vec<Cell>,
+    /// Copies of each tile left in the wall, unrestricted. Held
+    /// apart from the tree's own live counts, which a yaku goal
+    /// has already spent on the blocks it holds back: those
+    /// blocks draw from the whole wall, so weighing what they
+    /// still want against what is left over for the tree
+    /// undercounts them.
+    wall: [u8; 34],
+}
+
+impl PriceCtx {
+    /// What a whole-hand tree is read against: nothing but the
+    /// blocks its goal holds back — the yakuhai triplet, an
+    /// ittsu's three runs. They are part of every reading below
+    /// them, so they join the cells being priced; without them
+    /// the pricer would look at a yakuhai goal's tree and not
+    /// find the yakuhai.
+    pub fn root(pricing: Pricing, held: &[PlannedBlock], wall: &[u8; 34]) -> Self {
+        let outside = held
+            .iter()
+            .map(|block| Cell {
+                counts: block.held,
+                share: block.share,
+                dist: block.need(),
+                block: Some(block.want),
+            })
+            .collect();
+        Self {
+            pricing,
+            outside,
+            wall: *wall,
+        }
+    }
+
+    /// What one cell's subtree is read against: every other
+    /// cell of the row joins the fixed remainder, and the
+    /// row's own odds become the odds its subtree divides.
+    pub fn nested(&self, siblings: &[Cell], odds: f64) -> Self {
+        let mut outside = self.outside.clone();
+        outside.extend_from_slice(siblings);
+        Self {
+            pricing: Pricing {
+                hand_odds: odds,
+                ..self.pricing
+            },
+            outside,
+            wall: self.wall,
+        }
+    }
+
+    /// What the subtree of `row[at]` is read against, for a row
+    /// whose own odds are `odds`: [`PriceCtx::nested`] with the
+    /// row's other cells.
+    pub fn nested_at(&self, row: &[FlatCell<'_>], at: usize, odds: f64) -> Self {
+        let siblings: Vec<Cell> = row
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != at)
+            .map(|(_, c)| c.cell())
+            .collect();
+        self.nested(&siblings, odds)
+    }
+
+    pub const fn pricing(&self) -> &Pricing {
+        &self.pricing
+    }
+
+    /// Draws owed by the cells outside this subtree, which its
+    /// own plans do not count but its reading still owes.
+    pub fn extra_draws(&self) -> u8 {
+        self.outside
+            .iter()
+            .fold(0_u8, |acc, c| acc.saturating_add(c.dist))
+    }
+
+    /// A row's acceptance as the reading's rather than the
+    /// tree's: `tiles` (with `count` live copies) plus whatever
+    /// the blocks held outside the tree still want, those
+    /// weighed against the whole wall. A goal whose tree is
+    /// already complete wants nothing else, so an ittsu one draw
+    /// from its 9m would otherwise say it accepts nothing.
+    pub fn acceptance(&self, tiles: &[u8], count: u8) -> (Vec<u8>, u8) {
+        let (mut tiles, mut count) = (tiles.to_vec(), count);
+        for cell in &self.outside {
+            let Some(want) = cell.block else { continue };
+            for tile in 0..34_u8 {
+                let at = tile as usize;
+                if want[at] > cell.counts[at] && !tiles.contains(&tile) {
+                    tiles.push(tile);
+                    count += self.wall[at];
+                }
+            }
+        }
+        tiles.sort_unstable();
+        (tiles, count)
+    }
+}
+
+/// One exact plan of a group, scored and, where the group is
+/// being priced, priced.
+#[derive(Debug, Clone)]
+pub struct ScoredPlan {
+    /// Index of the plan's view in the views it was scored over.
+    pub view: usize,
+    /// Index of the plan in its view's plan list.
+    pub plan: usize,
+    /// Its completion odds over its own cells, scored as if each
+    /// cell had the draws to itself: a ratio against the other
+    /// plans of the group, not a probability.
+    pub odds: f64,
+    pub price: Option<Price>,
+}
+
+/// Draws a plan still owes across all of its cells. It counts
+/// nothing outside the tree — a goal holding blocks back owes
+/// those on top; see [`PriceCtx::extra_draws`].
+pub fn plan_distance(plan: &Plan) -> u8 {
+    plan.dists.iter().sum()
+}
+
+/// Every plan of `views` against `goals`, per view, with the
+/// exact ones scored, priced if `price` is given, and ordered
+/// best first across all the views — by expected value when they
+/// are priced, and by completion odds when they are not.
+///
+/// Pricing changes the order deliberately. Unpriced, a group's
+/// plans rank on speed alone, which is the right answer only
+/// while every reading is worth the same; the moment one plan
+/// lands a yaku another misses, the fastest plan and the best
+/// plan stop being the same plan.
+pub fn scored_plans(
+    views: &[&View],
+    goals: &[(u8, u8)],
+    t: TreeOpts,
+    price: Option<&PriceCtx>,
+) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
+    let mut scorer = PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon);
+    let node_lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
+    let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(
+        &node_lists,
+        goals,
+        &t.draws.live,
+        t.draws.unseen,
+        t.budget,
+        t.draws.horizon,
+    )
+    .into_iter()
+    .map(|plans| {
+        plans
+            .into_iter()
+            .filter(|p| p.goal != (0, 0))
+            .collect::<Vec<Plan>>()
+    })
+    .collect();
+
+    let mut exact: Vec<ScoredPlan> = Vec::new();
+    for (vi, plans) in per_view.iter().enumerate() {
+        for (pi, plan) in plans.iter().enumerate() {
+            if plan.slack == 0 {
+                exact.push(ScoredPlan {
+                    view: vi,
+                    plan: pi,
+                    odds: scorer.completion(&views[vi].nodes, plan),
+                    price: None,
+                });
+            }
+        }
+    }
+    let Some(price) = price else {
+        // Unpriced, the plans rank on speed alone: likeliest to
+        // complete in the draws left first, across every view
+        // rather than view by view. The sort is stable, so ties
+        // keep the enumeration's own order. Odds are compared
+        // rounded, so float noise between plans that are really
+        // tied cannot reorder them.
+        let key = |e: &ScoredPlan| (e.odds * 1e9).round();
+        exact.sort_by(|a, b| key(b).total_cmp(&key(a)));
+        return (per_view, exact);
+    };
+    let pricing = price.pricing;
+
+    let total: f64 = exact.iter().map(|e| e.odds).sum();
+    let mut valuer = Valuer::new(pricing, &t.draws.live);
+    for entry in &mut exact {
+        let plan = &per_view[entry.view][entry.plan];
+        let mut cells: Vec<Cell> = plan_cells(&views[entry.view].nodes, plan)
+            .iter()
+            .map(FlatCell::cell)
+            .collect();
+        // The cells the rows above this one have already
+        // fixed. Without them a nested plan is not a hand and
+        // the pricer has nothing to say about it.
+        cells.extend_from_slice(&price.outside);
+        let yaku = valuer.pricer.yaku_of(&cells);
+        // Dora in a cell the plan cuts are dora you discard.
+        let mut kept = [0_u8; 34];
+        for cell in cells.iter().filter(|c| c.share != (0, 0)) {
+            for (k, c) in kept.iter_mut().zip(cell.counts.iter()) {
+                *k += c;
+            }
+        }
+        let share = if total > 0. { entry.odds / total } else { 0. };
+        let odds = pricing.hand_odds * share;
+        let outcomes = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, &mut valuer);
+        let distance = plan_distance(plan).saturating_add(price.extra_draws());
+        entry.price = Some(Price {
+            ev: odds
+                * outcomes
+                    .iter()
+                    .map(|o| o.share * f64::from(o.points))
+                    .sum::<f64>(),
+            outcomes,
+            odds,
+            floored: unscored(odds, distance, t.draws.horizon),
+        });
+    }
+    exact.sort_by(|a, b| {
+        let ev = |e: &ScoredPlan| e.price.as_ref().map_or(0., |p| p.ev);
+        ev(b).total_cmp(&ev(a))
+    });
+    (per_view, exact)
+}

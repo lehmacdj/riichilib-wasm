@@ -16,6 +16,7 @@
 use super::structure::{
     Block, Draws, Node, Plan, TileGroup, View, counts_of, enumerate_plans_multi, shape_distance,
 };
+use super::yaku::Cell;
 
 /// What decides which parts of a plan tree exist: the draws,
 /// and how much of the tree is shown.
@@ -125,6 +126,18 @@ pub struct FlatCell<'a> {
     pub node: &'a Node,
     pub share: (u8, u8),
     pub dist: u8,
+}
+
+impl FlatCell<'_> {
+    /// This cell as the pricer reads it.
+    pub fn cell(&self) -> Cell {
+        Cell {
+            counts: self.node.counts(),
+            share: self.share,
+            dist: self.dist,
+            block: None,
+        }
+    }
 }
 
 /// A plan's cells exactly as the plan states them, one per node.
@@ -365,7 +378,7 @@ mod tests {
                         continue;
                     }
                     let flat = flatten_plan_cells(&v.nodes, plan, t);
-                    assert!(!flat.iter().any(|c| is_sub(c)));
+                    assert!(!flat.iter().any(&is_sub));
                     assert!(
                         flat.iter()
                             .any(|c| matches!(c.node, Node::Block(Block::Kanchan(22, 24))))
@@ -379,7 +392,7 @@ mod tests {
                         all_views: true,
                         ..t
                     };
-                    assert!(row_cells(&v.nodes, plan, all).iter().any(|c| is_sub(c)));
+                    assert!(row_cells(&v.nodes, plan, all).iter().any(&is_sub));
                     spliced += 1;
                 }
             }
