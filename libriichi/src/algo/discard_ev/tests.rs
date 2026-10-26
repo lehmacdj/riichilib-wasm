@@ -209,6 +209,23 @@ fn invalid_requests_are_errors_not_panics_or_clamps() {
 }
 
 #[test]
+fn a_complete_hand_reports_its_tsumo_and_ties_fall_to_the_shape() {
+    let mut r = request("234m456p678s22p345s", "", 1);
+    r.pool = None;
+    assert!(analyze(&r).unwrap().tsumo_points.is_some_and(|p| p > 0.));
+    r.hand = "1357m2468p1357s11z".into();
+    let report = analyze(&r).unwrap();
+    assert!(report.tsumo_points.is_none());
+    close(report.best_win_probability, 0.);
+    let keys: Vec<_> = report
+        .candidates
+        .iter()
+        .map(|c| (c.shanten, std::cmp::Reverse(c.ukeire)))
+        .collect();
+    assert!(keys.is_sorted(), "{keys:?}");
+}
+
+#[test]
 fn an_overfull_tile_names_where_its_copies_are() {
     let mut r = request("234m456p678s22p45s1z", "", 1);
     r.pool = None;

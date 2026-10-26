@@ -1,6 +1,9 @@
 //! CLI adapter only; analysis and report construction live in libriichi.
+use crate::format_shanten;
 use clap::builder::RangedU64ValueParser;
-use riichi::algo::discard_ev::{MAX_HORIZON, MAX_NODES, MAX_WORK, Request, analyze, tile_name};
+use riichi::algo::discard_ev::{
+    LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, Report, Request, analyze, tile_name,
+};
 use riichi::hand::hand_with_aka;
 use std::fmt::Write;
 
@@ -116,29 +119,168 @@ pub fn run(
     }
     let report = analyze(&request).map_err(|e| flag_names(&format!("{e:#}")))?;
     if opts.json {
-        return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        return Ok(json + "\n");
     }
-    let mut out = format!(
-        "Exact closed self-draw EV · {} own draws · {} unseen tiles\n",
-        request.horizon, report.unseen_tiles
-    );
-    out.push_str("discard  shanten  ukeire      win    EV points   win payoff\n");
-    for c in &report.candidates {
+    let mut out = format!("Analyzing: {hand}\n");
+    out.push_str(&header(
+        &request,
+        opts,
+        &report,
+        seat.is_none(),
+        round.is_none(),
+    ));
+    if let Some(points) = report.tsumo_points {
         let _ = writeln!(
             out,
-            "{:>7}  {:>7}  {:>6}  {:>6.2}%  {:>11.2}  {:>11.0}",
+            "Already complete: a tsumo as it stands pays {points:.0}; \
+             the table ranks breaking it instead"
+        );
+    }
+    if report.best_win_probability == 0. {
+        let _ = write!(
+            out,
+            "No discard can win within {} own draw{}",
+            request.horizon,
+            if request.horizon == 1 { "" } else { "s" }
+        );
+        // Each draw removes at most one tile of the distance.
+        let nearest = report.candidates.iter().map(|c| c.shanten).min();
+        if let Some(shanten) = nearest.filter(|&s| s + 1 > request.horizon as i8) {
+            let _ = write!(
+                out,
+                ": the nearest discard leaves the hand {}, at least {} draws from a win",
+                format_shanten((shanten + 1) as u16),
+                shanten + 1
+            );
+        }
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "{:>7}  {:<10} {:>7}  {:>9}  {:>7}  uke",
+        "discard", "hand", "win", "EV", "payoff"
+    );
+    for c in &report.candidates {
+        let payoff = if c.win_probability > 0. {
+            format!("{:.0}", c.mean_win_points)
+        } else {
+            "—".to_owned()
+        };
+        let _ = writeln!(
+            out,
+            "{:>7}  {:<10} {:>6.2}%  {:>9.2}  {:>7}  {}",
             c.discard,
-            c.shanten,
-            c.ukeire,
+            format_shanten((c.shanten + 1) as u16),
             c.win_probability * 100.,
             c.ev,
-            c.mean_win_points
+            payoff,
+            format_live(&c.improving_tiles, c.ukeire)
         );
     }
     for assumption in &report.assumptions {
         let _ = writeln!(out, "{assumption}");
     }
     Ok(out)
+}
+
+/// The context line above the table, in the reading list's
+/// style: what was assumed, then what the analysis is blind to.
+fn header(
+    request: &Request,
+    opts: &Options,
+    report: &Report,
+    no_seat: bool,
+    no_round: bool,
+) -> String {
+    let mut context = vec![
+        "closed self-draw".to_owned(),
+        format!("seat {}", wind_letter(&request.seat)),
+        format!("round {}", wind_letter(&request.round)),
+    ];
+    if !request.dora_indicators.is_empty() {
+        context.push(format!("dora {}", request.dora_indicators));
+    }
+    context.push(
+        if opts.no_red_fives {
+            "no red fives"
+        } else {
+            "red fives"
+        }
+        .to_owned(),
+    );
+    if !request.visible.is_empty() {
+        context.push(format!("visible {}", request.visible));
+    }
+    if let Some(pool) = &request.pool {
+        context.push(format!("pool {pool}"));
+    }
+    let mut out = format!("Discards ({}), best EV first", context.join(", "));
+    let assumed: Vec<String> = [
+        (no_seat, "seat", &request.seat),
+        (no_round, "round", &request.round),
+    ]
+    .into_iter()
+    .filter(|&(missing, _, _)| missing)
+    .map(|(_, name, wind)| format!("{name} {}", wind_letter(wind)))
+    .collect();
+    if !assumed.is_empty() {
+        let _ = write!(
+            out,
+            "  [no --seat/--round given: assumed {}]",
+            assumed.join(", ")
+        );
+    }
+    if request.dora_indicators.is_empty() {
+        out.push_str("  [no dora given: priced without dora]");
+    }
+    let _ = writeln!(
+        out,
+        "\n{} own draw{} from {} unseen tiles",
+        request.horizon,
+        if request.horizon == 1 { "" } else { "s" },
+        report.unseen_tiles
+    );
+    out
+}
+
+/// A request's wind (`S` or `2z`) as the letter a player says.
+fn wind_letter(wind: &str) -> &str {
+    match wind {
+        "1z" => "E",
+        "2z" => "S",
+        "3z" => "W",
+        "4z" => "N",
+        other => other,
+    }
+}
+
+/// Live tiles as the tree writes acceptance, `369s×11`. A red
+/// five is a five here: drawing it advances the hand the same.
+fn format_live(tiles: &[LiveTile], count: u16) -> String {
+    if tiles.is_empty() {
+        return "-".to_owned();
+    }
+    let mut out = String::new();
+    for suit in ['m', 'p', 's', 'z'] {
+        let mut digits: Vec<char> = tiles
+            .iter()
+            .filter(|t| t.tile.ends_with(suit))
+            .map(|t| {
+                t.tile
+                    .chars()
+                    .next()
+                    .map_or('?', |d| if d == '0' { '5' } else { d })
+            })
+            .collect();
+        digits.sort_unstable();
+        digits.dedup();
+        if !digits.is_empty() {
+            out.extend(digits);
+            out.push(suit);
+        }
+    }
+    format!("{out}×{count}")
 }
 
 /// The engine names request fields, which is what a JSON caller
@@ -174,6 +316,37 @@ fn flag_names(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table(hand: &str) -> String {
+        let opts = Options {
+            fractal: true,
+            horizon: 1,
+            visible: None,
+            pool: None,
+            json: false,
+            max_work: MAX_WORK,
+            max_nodes: 1,
+            no_red_fives: false,
+        };
+        run(hand, &opts, None, None, None).unwrap()
+    }
+
+    #[test]
+    fn the_table_says_what_it_assumed_and_what_cannot_win() {
+        let out = table("1357m2468p1357s11z");
+        assert!(
+            out.contains("[no --seat/--round given: assumed seat S, round E]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("No discard can win within 1 own draw: "),
+            "{out}"
+        );
+        assert!(out.contains("3-shanten") && out.contains('—'), "{out}");
+        let out = table("234m456p678s22p345s");
+        assert!(out.contains("Already complete: a tsumo"), "{out}");
+        assert!(out.contains("tenpai") && out.contains("258s×10"), "{out}");
+    }
 
     #[test]
     fn engine_errors_name_flags_not_fields() {

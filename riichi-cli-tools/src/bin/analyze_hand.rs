@@ -10,6 +10,7 @@ use riichi::algo::yaku::{
     Arrangement, Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, count_dora, points,
 };
 use riichi::hand::hand;
+use riichi_cli_tools::format_shanten;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -240,6 +241,19 @@ Reading the output:
   «1m:1»         an upgrade goal share: reachable only at the
                  parent's distance + 1, so pursuing it spends the
                  slack budget
+  --fractal      a table of discards, best EV first. hand is the
+                 shanten after the discard and uke the tiles that
+                 lower it, with their unseen copies. The next
+                 --horizon own draws are searched exactly, drawn
+                 without replacement from the unseen tiles (all
+                 but the hand, --visible and --dora, or exactly
+                 --pool), with the best discard chosen after
+                 every draw. win is the chance of a tsumo within
+                 those draws; EV the expected tsumo receipts, a
+                 miss counting zero; payoff the average win when
+                 there is one ('—' when no win is reachable).
+                 Self-draw only: no calls, ron, riichi or
+                 opponents
 
 Exit status: 0 on success; 2 when the input is refused or the
 analysis cannot finish, with the reason after 'error:'.";
@@ -2188,7 +2202,7 @@ fn main() {
             args.seat,
             args.round,
         ) {
-            Ok(report) => println!("{report}"),
+            Ok(report) => print!("{report}"),
             Err(error) => fail(&error),
         }
         return;
@@ -3832,19 +3846,6 @@ fn format_acceptance(label: &str, tiles: &[u8], count: u8, style: ColorStyle) ->
         style.positive(format_tiles(tiles)),
         count
     )
-}
-
-/// A whole hand's distance in the standard riichi terms: shanten
-/// is the tiles still needed minus one, so one tile away is
-/// tenpai and none is complete. Only hand-level distances read
-/// this way; a share's `:N` stays a tile count, because shares
-/// add up to the hand's distance and shanten numbers do not.
-fn format_shanten(tiles_away: u16) -> String {
-    match tiles_away {
-        0 => "complete".to_owned(),
-        1 => "tenpai".to_owned(),
-        n => format!("{}-shanten", n - 1),
-    }
 }
 
 /// The header's shanten is the standard form's, which a riichi

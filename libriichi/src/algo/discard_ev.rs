@@ -57,6 +57,10 @@ pub struct Report {
     pub model: String,
     pub request: Request,
     pub unseen_tiles: u16,
+    /// What the hand pays as a tsumo as it stands, when it is
+    /// already complete: the best over which of its tiles was
+    /// drawn last. Absent for a hand that is not a win.
+    pub tsumo_points: Option<f64>,
     pub work: usize,
     pub cached_states: usize,
     pub best_win_probability: f64,
@@ -614,11 +618,19 @@ pub fn analyze(request: &Request) -> Result<Report> {
         candidate.nodes = tree(&mut engine, state, stats, request.max_nodes)?;
         candidate.grouped_nodes = candidate.nodes.iter().filter(|n| n.grouped).count();
     }
+    // Where the horizon cannot tell discards apart, the shape
+    // still can: nearer first, then wider.
     candidates.sort_by(|a, b| {
         b.ev.total_cmp(&a.ev)
             .then_with(|| b.win_probability.total_cmp(&a.win_probability))
+            .then_with(|| a.shanten.cmp(&b.shanten))
+            .then_with(|| b.ukeire.cmp(&a.ukeire))
             .then_with(|| a.discard_id.cmp(&b.discard_id))
     });
+    let tsumo_points = (0..37)
+        .filter(|&id| hand[id] > 0)
+        .filter_map(|id| engine.score(&hand, id))
+        .reduce(f64::max);
     let best_win_probability = candidates
         .iter()
         .map(|c| c.win_probability)
@@ -629,6 +641,7 @@ pub fn analyze(request: &Request) -> Result<Report> {
         model: "exact_closed_self_draw".into(),
         request: request.clone(),
         unseen_tiles: count(&pool),
+        tsumo_points,
         work: search_work,
         cached_states: engine.cache.len(),
         best_win_probability,
