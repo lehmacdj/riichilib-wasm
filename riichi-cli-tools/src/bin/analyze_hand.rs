@@ -660,13 +660,15 @@ impl ValueGoal {
 /// every goal the same way: the only difference between a plain
 /// goal and a chanta one is which [`GoalShape`] measures the
 /// distance.
-fn goal_odds(
-    shape: &mut dyn GoalShape,
-    counts: &[u8; 34],
-    share: (u8, u8),
-    opts: RenderOpts,
-) -> f64 {
-    shape_completion(shape, counts, share, &opts.live, opts.unseen, opts.horizon)
+fn goal_odds(shape: &mut dyn GoalShape, counts: &[u8; 34], share: (u8, u8), draws: Draws) -> f64 {
+    shape_completion(
+        shape,
+        counts,
+        share,
+        &draws.live,
+        draws.unseen,
+        draws.horizon,
+    )
 }
 
 /// The tiles a restricted goal leaves behind: what the hand
@@ -703,44 +705,89 @@ fn cut_tiles(tehai: &[u8; 34], kept: &[u8; 34], held: &[PlannedBlock]) -> Vec<u8
 /// nothing showable says which of the three things went wrong
 /// rather than printing a list without it.
 fn forced_yaku(
-    args: &Args,
+    names: &[String],
     ctx: Context,
     tehai: &[u8; 34],
     live: &[u8; 34],
     mg: u8,
     pg: u8,
-) -> Result<Vec<Yaku>, String> {
+) -> Result<Vec<Yaku>, YakuArgError> {
     let mut forced: Vec<Yaku> = Vec::new();
-    for name in &args.yaku {
+    for name in names {
         let Some(members) = Yaku::parse(name) else {
-            return Err(format!(
-                "unknown yaku: {name}. Known: tanyao, pinfu, chanta, junchan, \
-                 toitoi, honitsu, chinitsu and ittsu (optionally with a suit, as \
-                 honitsu(s)), yakuhai (or yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), \
-                 doukou(1-9) and iipeiko (or iipeiko(123m))"
-            ));
+            return Err(YakuArgError::Unknown(name.clone()));
         };
         let scoring: Vec<Yaku> = members.iter().copied().filter(|y| y.han(ctx) > 0).collect();
         if scoring.is_empty() {
-            let why = if members.iter().all(|y| y.requires_closed()) {
-                "it needs a closed hand"
-            } else {
-                "it is neither this seat's wind nor the round's"
-            };
-            return Err(format!("{name} scores nothing here: {why}"));
+            return Err(YakuArgError::ScoresNothing {
+                name: name.clone(),
+                needs_closed: members.iter().all(|y| y.requires_closed()),
+            });
         }
         let reachable: Vec<Yaku> = scoring
             .into_iter()
             .filter(|y| y.distance(ctx, tehai, live, mg, pg).is_some())
             .collect();
         if reachable.is_empty() {
-            return Err(format!(
-                "{name} cannot be reached from this hand: the tiles it needs are gone"
-            ));
+            return Err(YakuArgError::Unreachable(name.clone()));
         }
         forced.extend(reachable);
     }
     Ok(forced)
+}
+
+/// Why a `--yaku` argument was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum YakuArgError {
+    /// No yaku goes by this name.
+    Unknown(String),
+    /// Every member is worth no han here: it needs a closed
+    /// hand, or it is a wind that is neither seat nor round.
+    ScoresNothing { name: String, needs_closed: bool },
+    /// Every scoring member needs tiles the hand can no longer
+    /// get.
+    Unreachable(String),
+}
+
+impl std::fmt::Display for YakuArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown(name) => write!(
+                f,
+                "unknown yaku: {name}. Known: tanyao, pinfu, chanta, junchan, \
+                 toitoi, honitsu, chinitsu and ittsu (optionally with a suit, as \
+                 honitsu(s)), yakuhai (or yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), \
+                 doukou(1-9) and iipeiko (or iipeiko(123m))"
+            ),
+            Self::ScoresNothing { name, needs_closed } => {
+                let why = if *needs_closed {
+                    "it needs a closed hand"
+                } else {
+                    "it is neither this seat's wind nor the round's"
+                };
+                write!(f, "{name} scores nothing here: {why}")
+            }
+            Self::Unreachable(name) => write!(
+                f,
+                "{name} cannot be reached from this hand: the tiles it needs are gone"
+            ),
+        }
+    }
+}
+
+/// What the analysis is told about the hand beyond its tiles.
+struct Situation {
+    ctx: Context,
+    /// Dora indicators, as tile ids.
+    dora_indicators: Vec<u8>,
+    /// Yaku named to be analysed whatever they cost; see
+    /// [`forced_yaku`].
+    yaku: Vec<String>,
+    /// How many tiles over the plain goal's distance a yaku
+    /// goal may cost before it is dropped unanalysed.
+    yaku_slack: u8,
+    /// How a yaku goal's own tree is factored.
+    view_style: ViewStyle,
 }
 
 /// Every goal worth pricing: the plain one, plus each yaku whose
@@ -752,38 +799,29 @@ fn value_goals(
     plain: TileGroup,
     mg: u8,
     pg: u8,
-    style: ViewStyle,
-    args: &Args,
-    opts: RenderOpts,
-) -> Result<Vec<ValueGoal>, String> {
-    let ctx = Context {
-        closed: !args.open,
-        seat: args.seat,
-        round: args.round,
-    };
+    situation: &Situation,
+    t: TreeOpts,
+) -> Result<Vec<ValueGoal>, YakuArgError> {
+    let ctx = situation.ctx;
     let closed = ctx.closed;
-    let dora_indicators: Vec<u8> = args
-        .dora
-        .as_ref()
-        .map(|d| d.tiles.clone())
-        .unwrap_or_default();
-    let forced = forced_yaku(args, ctx, tehai, &opts.live, mg, pg)?;
+    let dora_indicators = &situation.dora_indicators;
+    let forced = forced_yaku(&situation.yaku, ctx, tehai, &t.draws.live, mg, pg)?;
 
     let plain_distance = plain.stats.distance;
     // A closed hand can always riichi, so the plain goal is
     // never worth nothing. An open one cannot: with no yaku
     // there is no legal win, however fast the shape. Dora do
     // not rescue it — they are not a yaku.
-    let base_han = u8::from(closed) + count_dora(tehai, &dora_indicators);
-    let plain_odds = goal_odds(&mut PlainShape, tehai, (mg, pg), opts);
+    let base_han = u8::from(closed) + count_dora(tehai, dora_indicators);
+    let plain_odds = goal_odds(&mut PlainShape, tehai, (mg, pg), t.draws);
     let mut dora_counts = [0_u8; 34];
-    for &t in &dora_indicators {
-        dora_counts[t as usize] += 1;
+    for &tile in dora_indicators {
+        dora_counts[tile as usize] += 1;
     }
     let mut goals = vec![ValueGoal {
         odds: Some(plain_odds),
         yaku: None,
-        live: opts.live,
+        live: t.draws.live,
         committed: Vec::new(),
         distance: plain_distance,
         points: if closed { points(base_han) } else { 0 },
@@ -814,9 +852,10 @@ fn value_goals(
     // out and only one of them keeps junchan company.
     let mut closest: HashMap<u8, (u8, u8, Yaku)> = HashMap::new();
     for &yaku in &candidates {
-        let (Some(family), Some(d)) =
-            (yaku.family(), yaku.distance(ctx, tehai, &opts.live, mg, pg))
-        else {
+        let (Some(family), Some(d)) = (
+            yaku.family(),
+            yaku.distance(ctx, tehai, &t.draws.live, mg, pg),
+        ) else {
             continue;
         };
         let rank = (d, u8::MAX - yaku.han(ctx), yaku);
@@ -841,22 +880,22 @@ fn value_goals(
         if yaku.han(ctx) == 0 {
             continue;
         }
-        let Some(distance) = yaku.distance(ctx, tehai, &opts.live, mg, pg) else {
+        let Some(distance) = yaku.distance(ctx, tehai, &t.draws.live, mg, pg) else {
             continue;
         };
-        if !forced && distance > plain_distance.saturating_add(args.yaku_slack) {
+        if !forced && distance > plain_distance.saturating_add(situation.yaku_slack) {
             continue;
         }
         // A shape-constrained yaku has an exact distance and
         // odds, but no tree: the ordinary decomposition would
         // plan blocks it forbids, so it is priced and ranked
         // with nothing shown below the table.
-        let Some(red) = yaku.reduce(ctx, tehai, &opts.live, mg, pg) else {
-            let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, &dora_indicators);
-            let mut shape = ConstrainedShape::new(yaku, ctx, &opts.live);
+        let Some(red) = yaku.reduce(ctx, tehai, &t.draws.live, mg, pg) else {
+            let han = yaku.han(ctx) + u8::from(closed) + count_dora(tehai, dora_indicators);
+            let mut shape = ConstrainedShape::new(yaku, ctx, &t.draws.live);
             let odds = shape
                 .as_mut()
-                .map(|shape| goal_odds(shape, tehai, (mg, pg), opts));
+                .map(|shape| goal_odds(shape, tehai, (mg, pg), t.draws));
             let arrangements = shape
                 .as_mut()
                 .map(|shape| shape.arrangements(tehai, mg, pg))
@@ -864,7 +903,7 @@ fn value_goals(
             goals.push(ValueGoal {
                 yaku: Some(yaku),
                 root: None,
-                live: opts.live,
+                live: t.draws.live,
                 committed: Vec::new(),
                 odds,
                 distance,
@@ -880,20 +919,22 @@ fn value_goals(
             });
             continue;
         };
-        let goal_opts = RenderOpts {
-            live: red.live,
-            ..opts
-        };
-        let root = analyze_hand_with_live(&red.tiles, red.mg, red.pg, style, args.slack, &red.live);
+        let root = analyze_hand_with_live(
+            &red.tiles,
+            red.mg,
+            red.pg,
+            situation.view_style,
+            t.slack,
+            &red.live,
+        );
         // Dora among the tiles this goal can actually use, plus
         // any sitting in the blocks it holds back.
         let held: u8 = red
             .committed
             .iter()
-            .map(|block| count_dora(&block.want, &dora_indicators))
+            .map(|block| count_dora(&block.want, dora_indicators))
             .sum();
-        let han =
-            yaku.han(ctx) + u8::from(closed) + count_dora(&red.tiles, &dora_indicators) + held;
+        let han = yaku.han(ctx) + u8::from(closed) + count_dora(&red.tiles, dora_indicators) + held;
         // The blocks held back still have to arrive, and they
         // draw from the unrestricted wall, so their odds
         // multiply the odds of the tree that answers for the
@@ -901,9 +942,14 @@ fn value_goals(
         let held_odds: f64 = red
             .committed
             .iter()
-            .map(|block| block.odds(&opts.live, opts.unseen, opts.horizon))
+            .map(|block| block.odds(&t.draws.live, t.draws.unseen, t.draws.horizon))
             .product();
-        let odds = goal_odds(&mut PlainShape, &red.tiles, (red.mg, red.pg), goal_opts) * held_odds;
+        let odds = goal_odds(
+            &mut PlainShape,
+            &red.tiles,
+            (red.mg, red.pg),
+            t.draws.with_live(red.live),
+        ) * held_odds;
         goals.push(ValueGoal {
             odds: Some(odds),
             yaku: Some(yaku),
@@ -1021,7 +1067,9 @@ impl Row<'_> {
 /// can be borrowed into the reading list.
 struct GoalPlans<'a> {
     goal: &'a ValueGoal,
-    opts: RenderOpts,
+    /// The tree options this goal's plans were read under: the
+    /// hand's, with the goal's own live counts.
+    tree: TreeOpts,
     /// The whole hand this goal's rows are read against; see
     /// [`PriceCtx`].
     price: PriceCtx,
@@ -1037,7 +1085,7 @@ struct GoalPlans<'a> {
 /// and takes its share of the whole.
 fn priced_arrangements<'a>(
     goal: &'a ValueGoal,
-    opts: RenderOpts,
+    t: TreeOpts,
     valuer: &mut Valuer,
 ) -> Vec<BlockReading<'a>> {
     let Some(pricing) = goal.pricing else {
@@ -1046,7 +1094,7 @@ fn priced_arrangements<'a>(
     let odds: Vec<f64> = goal
         .arrangements
         .iter()
-        .map(|a| a.odds(&opts.live, opts.unseen, opts.horizon))
+        .map(|a| a.odds(&t.draws.live, t.draws.unseen, t.draws.horizon))
         .collect();
     let total: f64 = odds.iter().sum();
     let priced: Vec<(&Arrangement, Price)> = goal
@@ -1067,7 +1115,7 @@ fn priced_arrangements<'a>(
             // yaku is not in doubt the way a plan's is.
             let share = if total > 0. { own / total } else { 0. };
             let odds = pricing.hand_odds * share;
-            let outcomes = outcomes_of(&cells, &yaku, pricing, opts, &kept, odds, valuer);
+            let outcomes = outcomes_of(&cells, &yaku, pricing, t, &kept, odds, valuer);
             let price = Price {
                 ev: odds
                     * outcomes
@@ -1076,7 +1124,7 @@ fn priced_arrangements<'a>(
                         .sum::<f64>(),
                 outcomes,
                 odds,
-                floored: unscored(odds, arrangement.cost, opts.horizon),
+                floored: unscored(odds, arrangement.cost, t.draws.horizon),
             };
             (arrangement, price)
         })
@@ -1273,7 +1321,7 @@ fn blocks_row(goal: &ValueGoal, reading: &BlockReading, opts: RenderOpts) -> Str
     if !cut.is_empty() {
         cells.push(style.neutral(format!("~{}", format_tiles(&cut))));
     }
-    let (tiles, count) = reading.acceptance(&opts.live);
+    let (tiles, count) = reading.acceptance(&opts.tree.draws.live);
     format!(
         "{DETAIL_LINE_INDENT}{} {}  {}  {}  {}  {}",
         style.neutral("Plan:"),
@@ -1363,14 +1411,9 @@ fn expand_counts(counts: &[u8; 34]) -> Vec<u8> {
 /// what that plan cuts is cut. Counting the group whole kept
 /// tiles the row visibly discards, and two rows holding the
 /// same thirteen tiles then looked like different hands.
-fn plan_shape(
-    nodes: &[Node],
-    plan: &Plan,
-    goal: &ValueGoal,
-    opts: RenderOpts,
-) -> ([u8; 34], Vec<u8>) {
+fn plan_shape(nodes: &[Node], plan: &Plan, goal: &ValueGoal, t: TreeOpts) -> ([u8; 34], Vec<u8>) {
     let mut kept = [0_u8; 34];
-    for cell in flatten_plan_cells(nodes, plan, opts) {
+    for cell in flatten_plan_cells(nodes, plan, t) {
         if cell.share != (0, 0) {
             for (k, c) in kept.iter_mut().zip(node_counts(cell.node).iter()) {
                 *k += c;
@@ -1400,11 +1443,11 @@ fn plan_shape(
 /// knows nothing about — and a row compared on the tree alone
 /// looks like a different line from one that reads the same
 /// thirteen tiles without holding anything back.
-fn row_shape(row: &Row, opts: RenderOpts) -> Option<([u8; 34], Vec<u8>)> {
+fn row_shape(row: &Row, t: TreeOpts) -> Option<([u8; 34], Vec<u8>)> {
     match row {
         Row::Plan {
             nodes, plan, goal, ..
-        } => Some(plan_shape(nodes, plan, goal, opts)),
+        } => Some(plan_shape(nodes, plan, goal, t)),
         // A goal stands or falls on the best reading it has: if
         // that is a reading the hand as it stands already
         // offers, aiming at the goal adds nothing to aim at.
@@ -1414,7 +1457,7 @@ fn row_shape(row: &Row, opts: RenderOpts) -> Option<([u8; 34], Vec<u8>)> {
                 &entry.views[scored.view].nodes,
                 &entry.per_view[scored.view][scored.plan],
                 goal,
-                entry.opts,
+                entry.tree,
             ))
         }
         Row::Blocks { reading, .. } => {
@@ -1451,9 +1494,9 @@ fn row_shape(row: &Row, opts: RenderOpts) -> Option<([u8; 34], Vec<u8>)> {
 /// its share of its goal's, so only the plans sum to the figure
 /// in the header — and the plan row unfolds, which the
 /// arrangement cannot.
-fn drop_undeclinable(rows: &mut Vec<Row>, opts: RenderOpts) {
+fn drop_undeclinable(rows: &mut Vec<Row>, t: TreeOpts) {
     let shapes: Vec<Option<([u8; 34], Vec<u8>)>> =
-        rows.iter().map(|row| row_shape(row, opts)).collect();
+        rows.iter().map(|row| row_shape(row, t)).collect();
     let mut keep = vec![true; rows.len()];
     for (i, mine) in shapes.iter().enumerate() {
         let Some((kept, acc)) = mine else { continue };
@@ -1511,23 +1554,18 @@ fn drop_undeclinable(rows: &mut Vec<Row>, opts: RenderOpts) {
 /// Every goal with a tree, scored and priced. A goal whose
 /// constraint is on block shape has none and is absent here;
 /// its readings come from [`priced_arrangements`] instead.
-fn scored_goals<'a>(goals: &'a [ValueGoal], opts: RenderOpts) -> Vec<GoalPlans<'a>> {
+fn scored_goals<'a>(goals: &'a [ValueGoal], t: TreeOpts) -> Vec<GoalPlans<'a>> {
     goals
         .iter()
         .filter_map(|goal| {
             let (root, pricing) = (goal.root.as_ref()?, goal.pricing?);
-            let goal_opts = RenderOpts {
-                live: goal.live,
-                ..opts
-            };
-            let price = PriceCtx::root(pricing, &goal.committed, &opts.live);
-            let views = visible_views(root, opts.all_views, None, opts.slack > 0);
-            let mut scorer = PlanScorer::new(&goal_opts.live, goal_opts.unseen, goal_opts.horizon);
-            let (per_view, exact) =
-                scored_plans(&views, &root.goals, goal_opts, &mut scorer, Some(&price));
+            let tree = t.with_live(goal.live);
+            let price = PriceCtx::root(pricing, &goal.committed, &t.draws.live);
+            let views = visible_views(root, t.all_views, None, t.slack > 0);
+            let (per_view, exact) = scored_plans(&views, &root.goals, tree, Some(&price));
             Some(GoalPlans {
                 goal,
-                opts: goal_opts,
+                tree,
                 price,
                 views,
                 per_view,
@@ -1588,7 +1626,7 @@ fn expand<'a>(entry: &'a GoalPlans<'a>, rows: &mut Vec<Row<'a>>) {
 /// this by comparing its rows; the shape tree has no rows to
 /// compare, so it asks the same question here rather than
 /// offering a goal the other view refuses.
-fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>, opts: RenderOpts) -> bool {
+fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>, t: TreeOpts) -> bool {
     let Some(plain) = plain else { return true };
     let mut rows: Vec<Row> = Vec::new();
     expand(plain, &mut rows);
@@ -1597,7 +1635,7 @@ fn declinable(entry: &GoalPlans, plain: Option<&GoalPlans>, opts: RenderOpts) ->
     if rows.len() == base {
         return false;
     }
-    drop_undeclinable(&mut rows, opts);
+    drop_undeclinable(&mut rows, t);
     rows.iter()
         .any(|row| matches!(row, Row::Plan { goal, .. } if std::ptr::eq(*goal, entry.goal)))
 }
@@ -1775,7 +1813,7 @@ impl ShapeGoal<'_> {
             .as_ref()
             .and_then(|root| root.goals.first().copied())
             .unwrap_or((0, 0));
-        let ev = if self.goal.floored(opts.horizon) {
+        let ev = if self.goal.floored(opts.tree.draws.horizon) {
             format!("ev={:.0}*", self.ev)
         } else {
             format!("ev={:.0}", self.ev)
@@ -1808,7 +1846,7 @@ fn render_shape_goal(
         if standalone {
             render_group(out, root, indent_level + 1, opts, None, None, &[]);
         } else {
-            let views = visible_views(root, opts.all_views, None, opts.slack > 0);
+            let views = visible_views(root, opts.tree.all_views, None, opts.tree.slack > 0);
             render_views(out, &views, indent_level, opts, &[]);
         }
         return;
@@ -1856,7 +1894,7 @@ fn shape_goal_header(goal: &ValueGoal, ev: f64, price: Option<&Price>, opts: Ren
     let odds = goal
         .odds
         .map_or_else(|| "p=-".to_owned(), |o| format!("p={:.1}%", o * 100.));
-    let ev = if goal.floored(opts.horizon) {
+    let ev = if goal.floored(opts.tree.draws.horizon) {
         format!("ev={ev:.0}*")
     } else {
         format!("ev={ev:.0}")
@@ -1886,14 +1924,14 @@ fn shape_goal_header(goal: &ValueGoal, ev: f64, price: Option<&Price>, opts: Ren
 /// either way, so the two views never disagree about what is
 /// worth considering — only about how to show it.
 fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: RenderOpts) {
-    let scored = scored_goals(goals, opts);
+    let scored = scored_goals(goals, opts.tree);
     let plain = scored.iter().find(|g| g.goal.yaku.is_none());
     let bar = reading_bar(plain);
     let landed = certain_yaku(plain);
     let mut valuer = goals
         .iter()
         .find_map(|g| g.pricing)
-        .map(|p| Valuer::new(p, &opts.live));
+        .map(|p| Valuer::new(p, &opts.tree.draws.live));
 
     let mut subs: Vec<ShapeGoal> = Vec::new();
     for entry in &scored {
@@ -1902,7 +1940,7 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
         if suppressed(goals, &landed, yaku, goal.distance) && !goal.forced {
             continue;
         }
-        if !goal.forced && (goal_ev(entry) < bar || !declinable(entry, plain, opts)) {
+        if !goal.forced && (goal_ev(entry) < bar || !declinable(entry, plain, opts.tree)) {
             continue;
         }
         let ev: f64 = entry
@@ -1937,9 +1975,9 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
         {
             continue;
         }
-        let priced = valuer
-            .as_mut()
-            .map_or_else(Vec::new, |valuer| priced_arrangements(goal, opts, valuer));
+        let priced = valuer.as_mut().map_or_else(Vec::new, |valuer| {
+            priced_arrangements(goal, opts.tree, valuer)
+        });
         let ev: f64 = priced.iter().map(|r| r.price.ev).sum();
         if !goal.forced && ev < bar {
             continue;
@@ -1957,15 +1995,15 @@ fn render_shape_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opt
     // Best first, and a goal whose odds are a floor rather than
     // a measurement below every goal that was actually scored.
     subs.sort_by(|a, b| {
-        let floored = |s: &ShapeGoal| s.goal.floored(opts.horizon);
+        let floored = |s: &ShapeGoal| s.goal.floored(opts.tree.draws.horizon);
         floored(a)
             .cmp(&floored(b))
             .then_with(|| b.ev.total_cmp(&a.ev))
     });
     // The figure the plan list's readings of the hand add up
     // to, so the two modes quote one header.
-    let hand_ev = hand_ev(&reading_rows(&scored, goals, opts));
-    let floored = subs.iter().any(|s| s.goal.floored(opts.horizon));
+    let hand_ev = hand_ev(&reading_rows(&scored, goals, opts.tree));
+    let floored = subs.iter().any(|s| s.goal.floored(opts.tree.draws.horizon));
     let _ = writeln!(
         out,
         "{}{}",
@@ -2006,7 +2044,7 @@ fn group_holds(tg: &TileGroup, tiles: &[u8]) -> bool {
 fn reading_rows<'a>(
     scored: &'a [GoalPlans<'a>],
     goals: &'a [ValueGoal],
-    opts: RenderOpts,
+    t: TreeOpts,
 ) -> Vec<Row<'a>> {
     let plain = scored.iter().find(|g| g.goal.yaku.is_none());
     let bar = reading_bar(plain);
@@ -2041,7 +2079,7 @@ fn reading_rows<'a>(
     let mut valuer = goals
         .iter()
         .find_map(|g| g.pricing)
-        .map(|p| Valuer::new(p, &opts.live));
+        .map(|p| Valuer::new(p, &t.draws.live));
     for goal in goals.iter().filter(|g| g.root.is_none()) {
         if goal
             .yaku
@@ -2052,7 +2090,7 @@ fn reading_rows<'a>(
         }
         let priced = valuer
             .as_mut()
-            .map_or_else(Vec::new, |valuer| priced_arrangements(goal, opts, valuer));
+            .map_or_else(Vec::new, |valuer| priced_arrangements(goal, t, valuer));
         // A goal is admitted on what aiming at it is worth —
         // its readings together — not on whichever one of them
         // happens to be widest. Splitting into more readings is
@@ -2064,14 +2102,14 @@ fn reading_rows<'a>(
             }
         }
     }
-    drop_undeclinable(&mut rows, opts);
+    drop_undeclinable(&mut rows, t);
     rows
 }
 
 fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: RenderOpts) {
-    let scored = scored_goals(goals, opts);
+    let scored = scored_goals(goals, opts.tree);
     let plain = scored.iter().find(|g| g.goal.yaku.is_none());
-    let mut rows = reading_rows(&scored, goals, opts);
+    let mut rows = reading_rows(&scored, goals, opts.tree);
     let hand_ev = hand_ev(&rows);
     // A reading past the distance the odds are scored to has an
     // ev of zero that is a floor rather than a measurement, so
@@ -2108,7 +2146,10 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 price,
             } => {
                 let entry = scored.iter().find(|g| std::ptr::eq(g.goal, *goal));
-                let opts = entry.map_or(opts, |g| g.opts);
+                let opts = entry.map_or(opts, |g| RenderOpts {
+                    tree: g.tree,
+                    ..opts
+                });
                 render_plan_row(
                     out,
                     nodes,
@@ -2137,7 +2178,15 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 let _ = writeln!(
                     out,
                     "{}",
-                    reduced_row(goal, price, &entry.price, entry.opts)
+                    reduced_row(
+                        goal,
+                        price,
+                        &entry.price,
+                        RenderOpts {
+                            tree: entry.tree,
+                            ..opts
+                        }
+                    )
                 );
                 // Only the leaders unfold, as with any other
                 // row: the cell names its tiles and its share,
@@ -2149,7 +2198,10 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                             out,
                             root,
                             1,
-                            entry.opts,
+                            RenderOpts {
+                                tree: entry.tree,
+                                ..opts
+                            },
                             Some(share),
                             Some(&entry.price),
                             &[],
@@ -2179,7 +2231,10 @@ fn render_readings(out: &mut String, goals: &[ValueGoal], args: &Args, opts: Ren
                 plan,
                 &[plan.goal],
                 1,
-                entry.opts,
+                RenderOpts {
+                    tree: entry.tree,
+                    ..opts
+                },
                 RowExtras::none(),
             );
         }
@@ -2321,14 +2376,18 @@ fn main() {
         *l = 4_u8.saturating_sub(c);
     }
     let opts = RenderOpts {
+        tree: TreeOpts {
+            draws: Draws {
+                live,
+                unseen: unseen_of(&live),
+                horizon,
+            },
+            all_views: args.all_views,
+            slack,
+            budget: slack,
+        },
         color: ColorStyle::detect(),
-        all_views: args.all_views,
         mode: args.mode,
-        live,
-        slack,
-        budget: slack,
-        horizon,
-        unseen: unseen_of(&live),
         score: if args.no_score {
             Score::default()
         } else {
@@ -2380,9 +2439,9 @@ fn main() {
     if hand_with_aka(&args.hand).is_ok_and(|t| t[34..].iter().any(|&n| n > 0)) {
         eprintln!("Note: red fives count as plain fives under --value: aka dora are not priced");
     }
-    let goals = match value_goals(&tehai, root, mg, pg, style, &args, opts) {
+    let goals = match value_goals(&tehai, root, mg, pg, &situation(&args, style), opts.tree) {
         Ok(goals) => goals,
-        Err(e) => fail(&e),
+        Err(e) => fail(&e.to_string()),
     };
     if opts.mode == Mode::Shape {
         render_shape_readings(&mut out, &goals, &args, opts);
@@ -2392,6 +2451,25 @@ fn main() {
     print!("{out}");
 }
 
+/// What `--value` is told about the hand, from the command line.
+fn situation(args: &Args, view_style: ViewStyle) -> Situation {
+    Situation {
+        ctx: Context {
+            closed: !args.open,
+            seat: args.seat,
+            round: args.round,
+        },
+        dora_indicators: args
+            .dora
+            .as_ref()
+            .map(|d| d.tiles.clone())
+            .unwrap_or_default(),
+        yaku: args.yaku.clone(),
+        yaku_slack: args.yaku_slack,
+        view_style,
+    }
+}
+
 /// Every refusal ends the same way, as clap's own do: `error:`
 /// and exit status 2.
 fn fail(message: &str) -> ! {
@@ -2399,14 +2477,28 @@ fn fail(message: &str) -> ! {
     std::process::exit(2);
 }
 
+/// The draws a hand has left to complete in: what the wall
+/// still holds, and how many draws there are.
 #[derive(Debug, Clone, Copy)]
-struct RenderOpts {
-    color: ColorStyle,
-    all_views: bool,
-    mode: Mode,
+struct Draws {
     /// Remaining copies of each tile type given the whole hand,
     /// for acceptance weights in recomputed committed stats.
     live: [u8; 34],
+    /// Tiles not yet seen. Held apart from `live` because a
+    /// yaku goal zeroes the live count of tiles it cannot use,
+    /// and those tiles are still in the wall.
+    unseen: u16,
+    /// Draws left in the hand, used to order plans by how
+    /// likely they are to complete in the time available.
+    horizon: u8,
+}
+
+/// What decides which parts of a plan tree exist: the draws,
+/// and which views and upside plans are shown.
+#[derive(Debug, Clone, Copy)]
+struct TreeOpts {
+    draws: Draws,
+    all_views: bool,
     /// The configured slack budget (whether upside analysis is
     /// on at all).
     slack: u8,
@@ -2414,13 +2506,30 @@ struct RenderOpts {
     /// `slack` and drops to 0 below a slack plan, so upside
     /// never compounds.
     budget: u8,
-    /// Draws left in the hand, used to order plans by how
-    /// likely they are to complete in the time available.
-    horizon: u8,
-    /// Tiles not yet seen. Held apart from `live` because a
-    /// yaku goal zeroes the live count of tiles it cannot use,
-    /// and those tiles are still in the wall.
-    unseen: u16,
+}
+
+impl Draws {
+    /// The same draws for a goal that can use only `live`.
+    fn with_live(self, live: [u8; 34]) -> Self {
+        Self { live, ..self }
+    }
+}
+
+impl TreeOpts {
+    /// The same options for a goal that can use only `live`.
+    fn with_live(self, live: [u8; 34]) -> Self {
+        Self {
+            draws: self.draws.with_live(live),
+            ..self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RenderOpts {
+    tree: TreeOpts,
+    color: ColorStyle,
+    mode: Mode,
     /// Which completion odds to show, if any.
     score: Score,
     /// Under `score.cumulative`, the product of the percentages
@@ -2818,10 +2927,10 @@ fn odds_landing(
     cells: &[Cell],
     set: &[Yaku],
     ctx: Context,
-    opts: RenderOpts,
+    t: TreeOpts,
     valuer: &mut Valuer,
 ) -> f64 {
-    let live = Yaku::live_for(set, &opts.live);
+    let live = Yaku::live_for(set, &t.draws.live);
     // A set that demands nothing constrains every cell equally
     // and needs no placement — which is worth saying, because
     // asking for one would also re-derive the reading's own
@@ -2852,7 +2961,7 @@ fn odds_landing(
                     held: cell.counts,
                     share: cell.share,
                 }
-                .odds(&opts.live, opts.unseen, opts.horizon);
+                .odds(&t.draws.live, t.draws.unseen, t.draws.horizon);
             }
             let mut counts = cell.counts;
             for (tile, held) in counts.iter_mut().enumerate() {
@@ -2866,16 +2975,21 @@ fn odds_landing(
                 .remove(&key)
                 .unwrap_or_else(|| ConstrainedShape::intersect(&rest, demands, ctx, &live));
             let res = match shape.as_mut() {
-                Some(shape) => {
-                    shape_completion(shape, &counts, cell.share, &live, opts.unseen, opts.horizon)
-                }
+                Some(shape) => shape_completion(
+                    shape,
+                    &counts,
+                    cell.share,
+                    &live,
+                    t.draws.unseen,
+                    t.draws.horizon,
+                ),
                 None => shape_completion(
                     &mut PlainShape,
                     &counts,
                     cell.share,
                     &live,
-                    opts.unseen,
-                    opts.horizon,
+                    t.draws.unseen,
+                    t.draws.horizon,
                 ),
             };
             valuer.shapes.insert(key, shape);
@@ -2902,7 +3016,7 @@ fn outcomes_of(
     cells: &[Cell],
     credited: &[Yaku],
     pricing: Pricing,
-    opts: RenderOpts,
+    t: TreeOpts,
     kept: &[u8; 34],
     odds: f64,
     valuer: &mut Valuer,
@@ -2936,7 +3050,7 @@ fn outcomes_of(
     // every tile that finishes the hand finishes it as
     // something, so the outcomes are the winning tiles sorted
     // by what they pay and weighted by their copies.
-    if let Some(split) = winning_tiles(cells, opts, &mut valuer.pricer) {
+    if let Some(split) = winning_tiles(cells, t, &mut valuer.pricer) {
         let total: f64 = split.iter().map(|(_, _, w)| *w).sum();
         if total > 0. {
             let mut res: Vec<Outcome> = split
@@ -2950,7 +3064,7 @@ fn outcomes_of(
             return merge_outcomes(res);
         }
     }
-    let whole = odds_landing(cells, &[], ctx, opts, valuer);
+    let whole = odds_landing(cells, &[], ctx, t, valuer);
     if whole <= 0. {
         return vec![pay(credited, 1.)];
     }
@@ -2959,7 +3073,7 @@ fn outcomes_of(
     // keep is the one it gives up last.
     let mut order: Vec<(Yaku, f64)> = credited
         .iter()
-        .map(|&y| (y, odds_landing(cells, &[y], ctx, opts, valuer)))
+        .map(|&y| (y, odds_landing(cells, &[y], ctx, t, valuer)))
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
@@ -2967,7 +3081,7 @@ fn outcomes_of(
     let mut set: Vec<Yaku> = Vec::new();
     for (yaku, _) in order {
         set.push(yaku);
-        let with = odds_landing(cells, &set, ctx, opts, valuer);
+        let with = odds_landing(cells, &set, ctx, t, valuer);
         chain.push((set.clone(), (with / whole).clamp(0., 1.)));
     }
 
@@ -3014,7 +3128,7 @@ fn merge_outcomes(outcomes: Vec<Outcome>) -> Vec<Outcome> {
 /// decided.
 fn winning_tiles(
     cells: &[Cell],
-    opts: RenderOpts,
+    t: TreeOpts,
     pricer: &mut Pricer,
 ) -> Option<Vec<(u8, Vec<Yaku>, f64)>> {
     let owed: u8 = cells.iter().map(|c| c.dist).sum();
@@ -3024,7 +3138,7 @@ fn winning_tiles(
     let at = cells.iter().position(|c| c.dist == 1)?;
     let mut res = Vec::new();
     for tile in 0..34_u8 {
-        let copies = opts.live[tile as usize];
+        let copies = t.draws.live[tile as usize];
         if copies == 0 {
             continue;
         }
@@ -3087,18 +3201,18 @@ fn node_counts(node: &Node) -> [u8; 34] {
 fn scored_plans(
     views: &[&View],
     goals: &[(u8, u8)],
-    opts: RenderOpts,
-    scorer: &mut PlanScorer,
+    t: TreeOpts,
     price: Option<&PriceCtx>,
 ) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
+    let mut scorer = PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon);
     let node_lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
     let per_view: Vec<Vec<Plan>> = enumerate_plans_multi(
         &node_lists,
         goals,
-        &opts.live,
-        opts.unseen,
-        opts.budget,
-        opts.horizon,
+        &t.draws.live,
+        t.draws.unseen,
+        t.budget,
+        t.draws.horizon,
     )
     .into_iter()
     .map(|plans| {
@@ -3136,7 +3250,7 @@ fn scored_plans(
     let pricing = price.pricing;
 
     let total: f64 = exact.iter().map(|e| e.odds).sum();
-    let mut valuer = Valuer::new(pricing, &opts.live);
+    let mut valuer = Valuer::new(pricing, &t.draws.live);
     for entry in &mut exact {
         let plan = &per_view[entry.view][entry.plan];
         let mut cells: Vec<Cell> = views[entry.view]
@@ -3164,7 +3278,7 @@ fn scored_plans(
         }
         let share = if total > 0. { entry.odds / total } else { 0. };
         let odds = pricing.hand_odds * share;
-        let outcomes = outcomes_of(&cells, &yaku, pricing, opts, &kept, odds, &mut valuer);
+        let outcomes = outcomes_of(&cells, &yaku, pricing, t, &kept, odds, &mut valuer);
         let distance = plan_distance(plan).saturating_add(price.extra_draws());
         entry.price = Some(Price {
             ev: odds
@@ -3174,7 +3288,7 @@ fn scored_plans(
                     .sum::<f64>(),
             outcomes,
             odds,
-            floored: unscored(odds, distance, opts.horizon),
+            floored: unscored(odds, distance, t.draws.horizon),
         });
     }
     exact.sort_by(|a, b| {
@@ -3240,8 +3354,8 @@ fn render_group(
     // Upgrade-only views stay hidden from the displayed view
     // list unless a committed share needs them; the plan pass
     // below widens the set itself when it has budget to spend.
-    let display_upgrades = opts.slack > 0 && committed.is_some();
-    let views = visible_views(tg, opts.all_views, committed, display_upgrades);
+    let display_upgrades = opts.tree.slack > 0 && committed.is_some();
+    let views = visible_views(tg, opts.tree.all_views, committed, display_upgrades);
 
     // A group whose sole visible reading is a single block is
     // that block: its token replaces the Group header and the
@@ -3289,8 +3403,8 @@ fn render_group(
             Some(share) => vec![share],
             None => tg.goals.clone(),
         };
-        let plan_upgrades = opts.slack > 0 && (committed.is_some() || opts.budget > 0);
-        let plan_views = visible_views(tg, opts.all_views, committed, plan_upgrades);
+        let plan_upgrades = opts.tree.slack > 0 && (committed.is_some() || opts.tree.budget > 0);
+        let plan_views = visible_views(tg, opts.tree.all_views, committed, plan_upgrades);
         // A group already complete in its share has nothing left
         // to arrive: its plans are namings of the same finished
         // tiles, so they are listed but not priced — dividing the
@@ -3317,7 +3431,7 @@ fn render_group(
         let Some(root) = sub.goal.root.as_ref() else {
             continue;
         };
-        for view in visible_views(root, opts.all_views, None, opts.slack > 0) {
+        for view in visible_views(root, opts.tree.all_views, None, opts.tree.slack > 0) {
             if !views.iter().any(|had| had.nodes == view.nodes) {
                 views.push(view);
             }
@@ -3380,8 +3494,7 @@ fn render_group_plans(
     opts: RenderOpts,
     price: Option<&PriceCtx>,
 ) {
-    let mut scorer = PlanScorer::new(&opts.live, opts.unseen, opts.horizon);
-    let (per_view, exact) = scored_plans(views, goals, opts, &mut scorer, price);
+    let (per_view, exact) = scored_plans(views, goals, opts.tree, price);
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
             render_nodes(out, &v.nodes, indent_level, opts, &[]);
@@ -3467,7 +3580,10 @@ fn render_plan_row(
     // below it. A slack plan carries no ratio of its own and so
     // passes the factor through unchanged.
     let child_opts = RenderOpts {
-        budget: opts.budget - plan.slack,
+        tree: TreeOpts {
+            budget: opts.tree.budget - plan.slack,
+            ..opts.tree
+        },
         inherited: if opts.score.cumulative {
             opts.inherited * extras.ratio.unwrap_or(1.)
         } else {
@@ -3481,14 +3597,14 @@ fn render_plan_row(
     } else {
         String::new()
     };
-    let cells = if opts.all_views {
+    let cells = if opts.tree.all_views {
         nodes
             .iter()
             .zip(plan.shares.iter().zip(&plan.dists))
             .map(|(node, (&share, &dist))| FlatCell { node, share, dist })
             .collect()
     } else {
-        flatten_plan_cells(nodes, plan, child_opts)
+        flatten_plan_cells(nodes, plan, child_opts.tree)
     };
     let (label, stat) = if plan.slack > 0 {
         (
@@ -3583,7 +3699,7 @@ fn render_plan_row(
             .collect();
         Some(ctx.nested(&rest, odds))
     };
-    if opts.all_views {
+    if opts.tree.all_views {
         render_nodes_committed(
             out,
             nodes,
@@ -3626,27 +3742,27 @@ struct FlatCell<'a> {
 /// plan is replaced by that plan's cells, recursively — its
 /// subtree (or opaque `tiles→share` cell) would only restate
 /// the parent row.
-fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, opts: RenderOpts) -> Vec<FlatCell<'a>> {
+fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, t: TreeOpts) -> Vec<FlatCell<'a>> {
     fn push<'a>(
         nodes: &'a [Node],
         shares: &[(u8, u8)],
         dists: &[u8],
-        opts: RenderOpts,
+        t: TreeOpts,
         cells: &mut Vec<FlatCell<'a>>,
     ) {
         for (node, (&share, &dist)) in nodes.iter().zip(shares.iter().zip(dists)) {
             if let Node::Group(sub) = node
                 && share != (0, 0)
-                && let Some((sub_nodes, sub_plan)) = sole_committed_plan(sub, share, opts)
+                && let Some((sub_nodes, sub_plan)) = sole_committed_plan(sub, share, t)
             {
-                push(sub_nodes, &sub_plan.shares, &sub_plan.dists, opts, cells);
+                push(sub_nodes, &sub_plan.shares, &sub_plan.dists, t, cells);
                 continue;
             }
             cells.push(FlatCell { node, share, dist });
         }
     }
     let mut cells = Vec::new();
-    push(nodes, &plan.shares, &plan.dists, opts, &mut cells);
+    push(nodes, &plan.shares, &plan.dists, t, &mut cells);
     cells
 }
 
@@ -3657,20 +3773,16 @@ fn flatten_plan_cells<'a>(nodes: &'a [Node], plan: &Plan, opts: RenderOpts) -> V
 /// plan's cells into the parent row instead. A group that also
 /// keeps upside plans is never spliced — its subtree has more
 /// to say than the parent cell.
-fn sole_committed_plan(
-    tg: &TileGroup,
-    share: (u8, u8),
-    opts: RenderOpts,
-) -> Option<(&[Node], Plan)> {
-    let views = visible_views(tg, opts.all_views, Some(share), opts.slack > 0);
+fn sole_committed_plan(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<(&[Node], Plan)> {
+    let views = visible_views(tg, t.all_views, Some(share), t.slack > 0);
     let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
     let per_view = enumerate_plans_multi(
         &lists,
         &[share],
-        &opts.live,
-        opts.unseen,
-        opts.budget,
-        opts.horizon,
+        &t.draws.live,
+        t.draws.unseen,
+        t.budget,
+        t.draws.horizon,
     );
     let mut found: Option<(&[Node], Plan)> = None;
     for (view, plans) in views.iter().zip(per_view) {
@@ -3763,8 +3875,8 @@ fn render_nodes_committed(
 /// block token instead of a bare group needing an annotation.
 /// Only exact servers count — a reading that needs slack to
 /// serve the share doesn't change what the cell is.
-fn committed_single_block(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Option<&Block> {
-    match visible_views(tg, opts.all_views, Some(share), false)[..] {
+fn committed_single_block(tg: &TileGroup, share: (u8, u8), t: TreeOpts) -> Option<&Block> {
+    match visible_views(tg, t.all_views, Some(share), false)[..] {
         [view] => match view.nodes.as_slice() {
             [Node::Block(b)] => Some(b),
             _ => None,
@@ -3777,7 +3889,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     let token = match node {
         Node::Block(b) => format_block_token(b, Some(share)),
         Node::Group(tg) => {
-            if let Some(b) = committed_single_block(tg, share, opts) {
+            if let Some(b) = committed_single_block(tg, share, opts.tree) {
                 format_block_token(b, Some(share))
             } else {
                 let tiles = format_tiles(&tg.tiles);
@@ -3794,7 +3906,13 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     if share == (0, 0) || !opts.score.annotates(dist) {
         return token;
     }
-    let wait = node_wait_equivalent(node, share, &opts.live, opts.unseen, opts.horizon);
+    let wait = node_wait_equivalent(
+        node,
+        share,
+        &opts.tree.draws.live,
+        opts.tree.draws.unseen,
+        opts.tree.draws.horizon,
+    );
     format!("{token}{}", opts.color.neutral(format!("≈{wait:.1}")))
 }
 
@@ -3806,7 +3924,7 @@ fn committed_summary(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> Strin
     for &t in &tg.tiles {
         counts[t as usize] += 1;
     }
-    let stats = shape_stats_with_live(&counts, &[share], &opts.live);
+    let stats = shape_stats_with_live(&counts, &[share], &opts.tree.draws.live);
     let mut summary = opts.color.neutral(format_share(share, stats.distance));
     let stats_part = committed_stats(tg, share, opts);
     if !stats_part.is_empty() {
@@ -3823,7 +3941,7 @@ fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String 
         counts[t as usize] += 1;
     }
     format_stats(
-        &shape_stats_with_live(&counts, &[share], &opts.live),
+        &shape_stats_with_live(&counts, &[share], &opts.tree.draws.live),
         opts.color,
     )
 }
@@ -3891,7 +4009,7 @@ fn block_stats(block: &Block, opts: RenderOpts) -> String {
         counts[t as usize] += 1;
     }
     format_stats(
-        &shape_stats_with_live(&counts, &[(1, 0)], &opts.live),
+        &shape_stats_with_live(&counts, &[(1, 0)], &opts.tree.draws.live),
         opts.color,
     )
 }
@@ -3933,7 +4051,7 @@ fn plain_block_token(
     opts: RenderOpts,
     attach: &[ShapeGoal],
 ) -> Option<(String, String)> {
-    let [view] = visible_views(tg, opts.all_views, None, false)[..] else {
+    let [view] = visible_views(tg, opts.tree.all_views, None, false)[..] else {
         return None;
     };
     let [Node::Block(b)] = view.nodes.as_slice() else {
@@ -3950,7 +4068,7 @@ fn plain_block_token(
         counts[t as usize] += 1;
     }
     let finished = shape_distance(&counts, goal.0, goal.1) == 0;
-    if opts.slack > 0 && !finished && !tg.upgrade_goals.is_empty() {
+    if opts.tree.slack > 0 && !finished && !tg.upgrade_goals.is_empty() {
         return None;
     }
     let stats = if finished {
@@ -3979,7 +4097,13 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
         if (m, p) == (0, 0) || !opts.score.annotates(dist) {
             return String::new();
         }
-        let wait = cell_wait_equivalent(&counts, (m, p), &opts.live, opts.unseen, opts.horizon);
+        let wait = cell_wait_equivalent(
+            &counts,
+            (m, p),
+            &opts.tree.draws.live,
+            opts.tree.draws.unseen,
+            opts.tree.draws.horizon,
+        );
         // A goal out of reach in the draws left would read
         // ≈0.0, a number that says less than its distance does.
         if wait < 0.05 {
@@ -4000,7 +4124,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &[ShapeGoal]) -> Stri
         .chain(
             tg.upgrade_goals
                 .iter()
-                .filter(|_| opts.slack > 0)
+                .filter(|_| opts.tree.slack > 0)
                 .map(|&(m, p)| {
                     // Always with its distance, :0 included: an
                     // upgrade costs a tile at the parent, so a
@@ -4198,6 +4322,32 @@ mod tests {
         value_report_goals(argv, mode, false)
     }
 
+    /// Uncoloured options at the default horizon.
+    fn test_opts(
+        live: [u8; 34],
+        all_views: bool,
+        mode: Mode,
+        slack: u8,
+        score: Score,
+    ) -> RenderOpts {
+        RenderOpts {
+            tree: TreeOpts {
+                draws: Draws {
+                    live,
+                    unseen: unseen_of(&live),
+                    horizon: DEFAULT_PLAN_HORIZON,
+                },
+                all_views,
+                slack,
+                budget: slack,
+            },
+            color: ColorStyle::disabled(),
+            mode,
+            score,
+            inherited: 1.,
+        }
+    }
+
     fn value_report_goals(argv: &[&str], mode: Mode, plain_only: bool) -> String {
         let args = Args::parse_from(
             std::iter::once("analyze_hand")
@@ -4209,20 +4359,17 @@ mod tests {
         for (l, &c) in live.iter_mut().zip(tehai.iter()) {
             *l = 4_u8.saturating_sub(c);
         }
-        let opts = RenderOpts {
-            color: ColorStyle::disabled(),
-            all_views: false,
-            mode,
-            live,
-            slack: 0,
-            budget: 0,
-            horizon: DEFAULT_PLAN_HORIZON,
-            unseen: unseen_of(&live),
-            score: Score::default(),
-            inherited: 1.,
-        };
+        let opts = test_opts(live, false, mode, 0, Score::default());
         let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-        let mut goals = value_goals(&tehai, root, 4, 1, ViewStyle::Refined, &args, opts).unwrap();
+        let mut goals = value_goals(
+            &tehai,
+            root,
+            4,
+            1,
+            &situation(&args, ViewStyle::Refined),
+            opts.tree,
+        )
+        .unwrap();
         if plain_only {
             goals.retain(|g| g.yaku.is_none());
         }
@@ -4535,8 +4682,7 @@ mod tests {
             *l = 4_u8.saturating_sub(c);
         }
         let asked = |name: &str, ctx: Context| {
-            let args = Args::parse_from(["analyze_hand", "1113999m1117999s", "--yaku", name]);
-            forced_yaku(&args, ctx, &tehai, &live, 4, 1)
+            forced_yaku(&[name.to_owned()], ctx, &tehai, &live, 4, 1).map_err(|e| e.to_string())
         };
         assert!(asked("pinfuu", ctx).unwrap_err().contains("unknown yaku"));
         // A family names many, and the hand having no tiles for
@@ -4967,18 +5113,7 @@ mod tests {
             *l = 4_u8.saturating_sub(c);
         }
         let mut out = String::new();
-        let opts = RenderOpts {
-            color: ColorStyle::disabled(),
-            all_views,
-            mode,
-            live,
-            slack,
-            budget: slack,
-            horizon: DEFAULT_PLAN_HORIZON,
-            unseen: unseen_of(&live),
-            score: Score::default(),
-            inherited: 1.,
-        };
+        let opts = test_opts(live, all_views, mode, slack, Score::default());
         render_group(&mut out, &root, 0, opts, None, None, &[]);
         out
     }
@@ -4991,18 +5126,7 @@ mod tests {
             *l = 4_u8.saturating_sub(c);
         }
         let mut out = String::new();
-        let opts = RenderOpts {
-            color: ColorStyle::disabled(),
-            all_views: false,
-            mode: Mode::Plan,
-            live,
-            slack: 0,
-            budget: 0,
-            horizon: DEFAULT_PLAN_HORIZON,
-            unseen: unseen_of(&live),
-            score,
-            inherited: 1.,
-        };
+        let opts = test_opts(live, false, Mode::Plan, 0, score);
         render_group(&mut out, &root, 0, opts, None, None, &[]);
         out
     }
