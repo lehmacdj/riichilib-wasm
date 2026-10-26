@@ -348,15 +348,6 @@ fn fold_nodes(
     role: &dyn Fn(u8) -> u32,
     scorer: &mut PlanScorer,
 ) -> Vec<Node> {
-    let reach = |t: u8| -> Vec<u8> {
-        if t >= 27 {
-            return vec![t];
-        }
-        let local = t % 9;
-        (local.saturating_sub(2)..=(local + 2).min(8))
-            .map(|l| t - local + l)
-            .collect()
-    };
     let mut held = [0_u8; 34];
     for node in nodes {
         for (h, c) in held.iter_mut().zip(node.counts()) {
@@ -413,6 +404,19 @@ fn fold_nodes(
         }
     }
     folded
+}
+
+/// The tiles a lone tile can take part in a block with: two
+/// steps either way in its suit for a number tile, only itself
+/// for an honour. Whatever a lone tile accepts is among them.
+pub(crate) fn reach(t: u8) -> Vec<u8> {
+    if t >= 27 {
+        return vec![t];
+    }
+    let local = t % 9;
+    (local.saturating_sub(2)..=(local + 2).min(8))
+        .map(|l| t - local + l)
+        .collect()
 }
 
 /// Every tile plays the same part in a hand ranked on speed

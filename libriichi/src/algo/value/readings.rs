@@ -11,7 +11,7 @@ use super::arrangements::{BlockReading, priced_arrangements};
 use super::goals::{Goal, Goals};
 use super::plans::{PriceCtx, ScoredPlan, scored_plans};
 use super::price::{Price, Valuers, combined_price};
-use crate::algo::plan_view::{TreeOpts, flatten_plan_cells};
+use crate::algo::plan_view::{TreeOpts, flatten_plan_cells, reach};
 use crate::algo::structure::{Node, Plan, View};
 use crate::algo::yaku::Yaku;
 use std::cell::RefCell;
@@ -283,8 +283,8 @@ struct Candidate<'a> {
     goal: &'a Goal,
     plans: Option<&'a GoalPlans<'a>>,
     readings: Vec<Reading<'a>>,
-    /// What each reading keeps and waits for; see [`row_shape`].
-    shapes: Vec<([u8; 34], Vec<u8>)>,
+    /// What each reading keeps and waits for; see [`row_shapes`].
+    shapes: Vec<Vec<Shape>>,
 }
 
 impl Candidate<'_> {
@@ -362,7 +362,7 @@ impl<'a> Valued<'a> {
                 let plain = Candidate {
                     goal: entry.goal,
                     plans: Some(entry),
-                    shapes: readings.iter().map(row_shape).collect(),
+                    shapes: readings.iter().map(row_shapes).collect(),
                     readings,
                 };
                 let kept = select(std::slice::from_ref(&plain), &[true], policy.furiten);
@@ -390,7 +390,7 @@ impl<'a> Valued<'a> {
             candidates.push(Candidate {
                 goal: entry.goal,
                 plans: Some(entry),
-                shapes: readings.iter().map(row_shape).collect(),
+                shapes: readings.iter().map(row_shapes).collect(),
                 readings,
             });
         }
@@ -410,7 +410,7 @@ impl<'a> Valued<'a> {
             candidates.push(Candidate {
                 goal,
                 plans: None,
-                shapes: readings.iter().map(row_shape).collect(),
+                shapes: readings.iter().map(row_shapes).collect(),
                 readings,
             });
         }
@@ -530,10 +530,10 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
         if admit {
             let mut order: Vec<usize> = (0..c.readings.len()).collect();
             order.sort_by(|&a, &b| {
-                c.shapes[b]
+                c.shapes[b][0]
                     .1
                     .len()
-                    .cmp(&c.shapes[a].1.len())
+                    .cmp(&c.shapes[a][0].1.len())
                     .then_with(|| c.readings[b].ev().total_cmp(&c.readings[a].ev()))
                     .then(a.cmp(&b))
             });
@@ -541,18 +541,23 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
             // so they are bucketed by them: the hand as it stands
             // can have thousands of readings.
             let mut by_tiles: HashMap<&[u8; 34], Vec<usize>> = HashMap::new();
+            let narrows = furiten && !c.goal.forced;
             for i in order {
-                let (tiles, acc) = &c.shapes[i];
-                let bucket = by_tiles.entry(tiles).or_default();
-                let wider = bucket.iter().copied().find(|&slot| {
-                    let other_acc = &c.shapes[mine[slot]].1;
-                    acc.iter().all(|t| other_acc.contains(t))
-                        && ((furiten && !c.goal.forced) || acc.len() == other_acc.len())
+                let wider = c.shapes[i].iter().find_map(|(tiles, acc)| {
+                    by_tiles.get(tiles)?.iter().copied().find(|&slot| {
+                        c.shapes[mine[slot]].iter().any(|(other, other_acc)| {
+                            other == tiles
+                                && covers(other_acc, acc)
+                                && (narrows || acc.len() == other_acc.len())
+                        })
+                    })
                 });
                 match wider {
                     Some(slot) => into[slot].push(i),
                     None => {
-                        bucket.push(mine.len());
+                        for (tiles, _) in &c.shapes[i] {
+                            by_tiles.entry(tiles).or_default().push(mine.len());
+                        }
                         mine.push(i);
                         into.push(Vec::new());
                     }
@@ -567,10 +572,9 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
     let mut by_tiles: HashMap<&[u8; 34], Vec<(usize, usize)>> = HashMap::new();
     for (cj, mine) in kept.iter().enumerate() {
         for &j in mine {
-            by_tiles
-                .entry(&candidates[cj].shapes[j].0)
-                .or_default()
-                .push((cj, j));
+            for (tiles, _) in &candidates[cj].shapes[j] {
+                by_tiles.entry(tiles).or_default().push((cj, j));
+            }
         }
     }
     let mut res = Vec::with_capacity(candidates.len());
@@ -578,22 +582,27 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
         let mut out = Vec::new();
         let mut restated = false;
         for (slot, &i) in kept[ci].iter().enumerate() {
-            let (tiles, acc) = &c.shapes[i];
             // Narrower than another goal's reading, or the same
             // line as the reading of a goal that comes first.
             let mut narrower = false;
             let mut same = false;
             if c.goal.yaku.is_some() {
-                for &(cj, j) in by_tiles.get(tiles).into_iter().flatten() {
-                    let other = &candidates[cj];
-                    let other_acc = &other.shapes[j].1;
-                    if cj == ci || !acc.iter().all(|t| other_acc.contains(t)) {
-                        continue;
-                    }
-                    if acc.len() < other_acc.len() {
-                        narrower |= furiten && !c.goal.forced;
-                    } else {
-                        same |= (other.precedence(), cj) < (c.precedence(), ci);
+                for (tiles, acc) in &c.shapes[i] {
+                    for &(cj, j) in by_tiles.get(tiles).into_iter().flatten() {
+                        if cj == ci {
+                            continue;
+                        }
+                        let other = &candidates[cj];
+                        for (_, other_acc) in other.shapes[j]
+                            .iter()
+                            .filter(|(o, a)| o == tiles && covers(a, acc))
+                        {
+                            if acc.len() < other_acc.len() {
+                                narrower |= furiten && !c.goal.forced;
+                            } else {
+                                same |= (other.precedence(), cj) < (c.precedence(), ci);
+                            }
+                        }
                     }
                 }
             }
@@ -618,6 +627,11 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
         });
     }
     res
+}
+
+/// Whether acceptance `wide` takes every tile `narrow` does.
+fn covers(wide: &[u8], narrow: &[u8]) -> bool {
+    narrow.iter().all(|t| wide.contains(t))
 }
 
 /// Which candidates `policy` admits given what each keeps.
@@ -841,45 +855,90 @@ fn suppressed(goals: &[Goal], landed: &[Yaku], yaku: Yaku, distance: u8) -> bool
 }
 
 /// What one reading keeps and what it is waiting for.
+type Shape = ([u8; 34], Vec<u8>);
+
+/// What one reading keeps and what it is waiting for, once for
+/// each way of reading its classes.
 ///
 /// The row's cells, not the plan's raw ones: a committed group
 /// that resolves to a single plan is spliced into the row, and
 /// what that plan cuts is cut. Counting the group whole kept
 /// tiles the row visibly discards, and two rows holding the
 /// same thirteen tiles then looked like different hands.
-fn plan_shape(nodes: &[Node], plan: &Plan, goal: &Goal, t: TreeOpts) -> ([u8; 34], Vec<u8>) {
-    let mut kept = [0_u8; 34];
+///
+/// A [`Node::Class`] cell keeps only as many of its members as
+/// its share has blocks, and stands for every choice of which:
+/// rows the tree would have listed apart had it not folded
+/// them. Each choice is a shape of its own, keeping its members
+/// and accepting what the plan accepts less what only the
+/// members it passes would (no other cell reaches a member's
+/// tiles), so the rows are compared just as unfolded ones are.
+fn plan_shapes(nodes: &[Node], plan: &Plan, goal: &Goal, t: TreeOpts) -> Vec<Shape> {
+    let mut shapes: Vec<Shape> = vec![([0; 34], plan.acceptance.clone())];
     for cell in flatten_plan_cells(nodes, plan, t) {
-        if cell.share != (0, 0) {
-            for (k, c) in kept.iter_mut().zip(cell.node.counts().iter()) {
-                *k += c;
+        if cell.share == (0, 0) {
+            continue;
+        }
+        let members = match cell.node {
+            Node::Class(members) if usize::from(cell.share.0 + cell.share.1) < members.len() => {
+                members
+            }
+            node => {
+                for (kept, _) in &mut shapes {
+                    for (k, c) in kept.iter_mut().zip(node.counts().iter()) {
+                        *k += c;
+                    }
+                }
+                continue;
+            }
+        };
+        let n = members.len();
+        let keeps = u32::from(cell.share.0 + cell.share.1);
+        let choices = (0_u32..1 << n).filter(|chosen| chosen.count_ones() == keeps);
+        shapes = choices
+            .flat_map(|chosen| {
+                shapes.iter().map(move |(kept, acc)| {
+                    let mut kept = *kept;
+                    let mut acc = acc.clone();
+                    for (at, &m) in members.iter().enumerate() {
+                        if chosen & 1 << at != 0 {
+                            kept[m as usize] += 1;
+                        } else {
+                            let passed = reach(m);
+                            acc.retain(|a| !passed.contains(a));
+                        }
+                    }
+                    (kept, acc)
+                })
+            })
+            .collect();
+    }
+    for (kept, acc) in &mut shapes {
+        for block in &goal.committed {
+            for (k, h) in kept.iter_mut().zip(block.held.iter()) {
+                *k += h;
+            }
+            for tile in 0..34_u8 {
+                let at = tile as usize;
+                if block.want[at] > block.held[at] && !acc.contains(&tile) {
+                    acc.push(tile);
+                }
             }
         }
+        acc.sort_unstable();
     }
-    let mut acc = plan.acceptance.clone();
-    for block in &goal.committed {
-        for (k, h) in kept.iter_mut().zip(block.held.iter()) {
-            *k += h;
-        }
-        for tile in 0..34_u8 {
-            let at = tile as usize;
-            if block.want[at] > block.held[at] && !acc.contains(&tile) {
-                acc.push(tile);
-            }
-        }
-    }
-    acc.sort_unstable();
-    (kept, acc)
+    shapes
 }
 
-/// What a row keeps and what it is waiting for.
+/// What a row keeps and what it is waiting for; see
+/// [`plan_shapes`].
 ///
 /// A goal that holds blocks out of its tree keeps their tiles
 /// and wants what they still want, both of which the plan alone
 /// knows nothing about — and a row compared on the tree alone
 /// looks like a different line from one that reads the same
 /// thirteen tiles without holding anything back.
-fn row_shape(row: &Reading<'_>) -> ([u8; 34], Vec<u8>) {
+fn row_shapes(row: &Reading<'_>) -> Vec<Shape> {
     match row {
         Reading::Plan {
             nodes,
@@ -887,7 +946,7 @@ fn row_shape(row: &Reading<'_>) -> ([u8; 34], Vec<u8>) {
             goal,
             entry,
             ..
-        } => plan_shape(nodes, plan, goal, entry.tree),
+        } => plan_shapes(nodes, plan, goal, entry.tree),
         Reading::Blocks { reading, .. } => {
             let mut kept = [0_u8; 34];
             for block in &reading.merged[0].blocks {
@@ -895,7 +954,7 @@ fn row_shape(row: &Reading<'_>) -> ([u8; 34], Vec<u8>) {
                     *k += h;
                 }
             }
-            (kept, reading.acceptance(&[4; 34]).0)
+            vec![(kept, reading.acceptance(&[4; 34]).0)]
         }
     }
 }

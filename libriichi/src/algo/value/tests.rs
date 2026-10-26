@@ -3,7 +3,7 @@
 
 use super::readings::family_order;
 use super::*;
-use crate::algo::plan_view::TreeOpts;
+use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{DEFAULT_PLAN_HORIZON, Draws, ViewStyle, analyze_hand_slack};
 use crate::algo::yaku::{Context, Yaku};
 use crate::hand::hand;
@@ -22,6 +22,19 @@ fn goals_with_dora(hand_str: &str, yaku: &[&str], dora: &str) -> Goals {
 /// As [`goals`], with dora indicators, open or closed, with
 /// `horizon` draws left.
 fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8) -> Goals {
+    goals_over(hand_str, yaku, dora, closed, horizon, false)
+}
+
+/// As [`goals_in`], the hand's tree folded as the CLI folds it
+/// when `fold`.
+fn goals_over(
+    hand_str: &str,
+    yaku: &[&str],
+    dora: &str,
+    closed: bool,
+    horizon: u8,
+    fold: bool,
+) -> Goals {
     let tehai = hand(hand_str).unwrap();
     let tree = TreeOpts {
         draws: Draws::for_hand(&tehai, horizon),
@@ -48,7 +61,11 @@ fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
     };
-    let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+    let mut root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+    if fold {
+        let role = value_role(situation.ctx, &situation.dora_indicators);
+        root = fold_interchangeable(&root, tree.draws, &role);
+    }
     Goals::new(&tehai, root, 4, 1, &situation, tree).unwrap()
 }
 
@@ -398,6 +415,40 @@ fn a_narrower_wait_folds_into_the_wider_one_within_its_goal() {
     // The hand as it stands keeps all of its own worth.
     let entry = valued.plain().unwrap();
     assert!((ranked.hand_ev - entry.ev()).abs() < 1e-9);
+}
+
+#[test]
+fn a_folded_class_is_compared_as_the_rows_it_folds() {
+    // The hand as it stands folds its three dragons into one
+    // cell keeping one of them, and so stands for three rows.
+    // Read as holding all three, it held no yaku reading's
+    // tiles, and yakuhai(F) and yakuhai(C), whose readings are
+    // each one of those rows waiting on less, came back as goals.
+    let listed = |fold: bool| -> Vec<(Option<Yaku>, usize)> {
+        let goals = goals_over(
+            "13m24p579s1234567z",
+            &[],
+            "",
+            true,
+            DEFAULT_PLAN_HORIZON,
+            fold,
+        );
+        let valued = goals.value();
+        let ranked = valued.ranked(&Policy::default());
+        ranked
+            .goals
+            .iter()
+            .filter(|g| g.goal.yaku.is_some())
+            .map(|g| (g.goal.yaku, g.readings.len()))
+            .collect()
+    };
+    let folded = listed(true);
+    assert!(
+        !folded
+            .iter()
+            .any(|(y, _)| matches!(y, Some(Yaku::Yakuhai(_))))
+    );
+    assert_eq!(folded, listed(false));
 }
 
 #[test]
