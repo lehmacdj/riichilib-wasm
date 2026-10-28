@@ -188,8 +188,8 @@ Reading the output:
                  the ev of the readings the plan list commits that
                  group to that share with, each priced where that
                  list prices it, nested rows against the rest of
-                 their row. The root's share is the header's
-                 figure. A nested group's shares sum to the
+                 their row. The root's share is the hand as it
+                 stands, the plan list's 'as it stands:' figure. A nested group's shares sum to the
                  readings through its view, whichever of its
                  parent's shares they serve, and only roughly in
                  ev, since a nested row's outcomes are its own; a
@@ -319,9 +319,7 @@ Reading the output:
                  search stopped short of every reading it has, so
                  its shares divide what was found. --all-views and
                  --slack change which plans the hand as it stands
-                 has, and with them its shares. The readings of
-                 the hand as it stands sum to the figure in the
-                 header.
+                 has, and with them its shares.
                  The odds count your own draws only: no ron, and
                  nobody else wins first, which flatters a distant
                  yakuman most.
@@ -777,21 +775,6 @@ fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
             String::new()
         }
     )
-}
-
-/// What the hand as it stands is worth, for the header — or,
-/// when none of its readings can finish in the draws left, that:
-/// its zero is then a verdict, and the readings below are listed
-/// only to show the hand's shape.
-fn hand_note(ranked: &Ranked, opts: RenderOpts) -> String {
-    let horizon = opts.tree.draws.horizon;
-    match ranked.plain() {
-        Some(plain) if !plain.goal.finishes(horizon) => {
-            let draws = if horizon == 1 { "draw" } else { "draws" };
-            format!("  [the hand cannot complete in the {horizon} {draws} left]")
-        }
-        _ => format!("  [the hand as it stands: ev={:.0}]", ranked.hand_ev),
-    }
 }
 
 /// A goal's heading in the reading list: its name, what it
@@ -1325,12 +1308,7 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
     // The header quotes the figure the plan list's readings of
     // the hand add up to, so the two modes quote one header.
     let floored = ranked.goals.iter().any(|g| g.price.floored);
-    let _ = writeln!(
-        out,
-        "{}{}",
-        reading_header(args, opts.color, floored),
-        opts.color.neutral(hand_note(&ranked, opts)),
-    );
+    let _ = writeln!(out, "{}", reading_header(args, opts.color, floored));
     let Some(plain) = valued.plain() else { return };
     let root = plain.goal.root.as_ref().expect("a scored goal has a tree");
     // A goal whose tiles are nobody's group has no group to
@@ -1382,12 +1360,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
     let ranked = valued.ranked(&Policy::default());
     // A floored reading wears a star saying why it sorts last.
     let floored = ranked.goals.iter().any(|g| g.price.floored);
-    let _ = writeln!(
-        out,
-        "{}{}",
-        reading_header(args, opts.color, floored),
-        opts.color.neutral(hand_note(&ranked, opts)),
-    );
+    let _ = writeln!(out, "{}", reading_header(args, opts.color, floored));
     for (rank, g) in ranked.goals.iter().enumerate() {
         let opts = RenderOpts {
             tree: g.plans.map_or(opts.tree, |entry| entry.tree),
@@ -2951,6 +2924,17 @@ mod tests {
         out.lines().filter(|l| l.starts_with("  Plan:")).collect()
     }
 
+    /// The ev the hand as it stands is worth, from its heading.
+    fn plain_ev(out: &str) -> f64 {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("as it stands:"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let at = line.find("ev=").unwrap() + 3;
+        let rest = &line[at..];
+        rest[..rest.find(' ').unwrap()].parse().unwrap()
+    }
+
     /// The goal headings of a report, best first.
     fn headings(out: &str) -> Vec<&str> {
         out.lines()
@@ -3186,9 +3170,8 @@ mod tests {
 
     #[test]
     fn shape_mode_prices_the_shares_of_the_hand() {
+        // The root's share is the hand as it stands.
         let out = shape_value_report(&["2345678p11z227s3m"]);
-        let header = out.lines().next().unwrap();
-        assert!(header.contains("ev=163]"), "{out}");
         assert!(
             out.lines()
                 .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=163 ")),
@@ -3476,8 +3459,8 @@ mod tests {
     }
 
     #[test]
-    fn the_readings_of_the_hand_sum_to_what_the_header_says() {
-        // The header is the hand's own expected value, and the
+    fn the_readings_of_the_hand_sum_to_its_heading() {
+        // The heading is the hand's own expected value, and the
         // rows that read the hand as it stands are meant to
         // divide it. A row that restates another takes a second
         // share of the same odds and the column stops adding up.
@@ -3489,15 +3472,11 @@ mod tests {
         // goal must not restate a reading it sits beside is
         // [`one_reading_is_not_listed_twice_at_two_prices`].
         let out = plain_report(&["1113m789p123s99s2m"]);
-        let header: f64 = {
-            let at = out.find("stands: ev=").unwrap() + 11;
-            let rest = &out[at..];
-            rest[..rest.find(']').unwrap()].parse().unwrap()
-        };
+        let header = plain_ev(&out);
         let total: f64 = readings(&out).iter().map(|r| ev_of(r)).sum();
         assert!(
             (total - header).abs() <= 2.,
-            "rows sum to {total}, header says {header}: {out}",
+            "rows sum to {total}, heading says {header}: {out}",
         );
     }
 
@@ -4437,32 +4416,29 @@ mod tests {
     }
 
     #[test]
-    fn the_header_counts_only_the_readings_the_list_keeps() {
+    fn the_heading_counts_only_the_readings_the_list_keeps() {
         // Some plain readings are dropped as narrower than
-        // another holding the same tiles; the header must not
+        // another holding the same tiles; the heading must not
         // count them.
         let out = plain_report(&["113557m2468p11z22z"]);
-        let header: f64 = {
-            let at = out.find("stands: ev=").unwrap() + 11;
-            let rest = &out[at..];
-            rest[..rest.find(']').unwrap()].parse().unwrap()
-        };
+        let header = plain_ev(&out);
         let rows = readings(&out);
         let total: f64 = rows.iter().map(|r| ev_of(r)).sum();
         let rounding = 0.5 * rows.len() as f64 + 1.;
         assert!(
             (total - header).abs() <= rounding,
-            "rows sum to {total}, header says {header}: {out}",
+            "rows sum to {total}, heading says {header}: {out}",
         );
         // Both modes quote the same figure, even where a goal's
-        // row is what drops a plain reading from the list.
-        let header_of = |out: &str| {
-            let at = out.find("stands: ev=").unwrap();
-            out[at..at + out[at..].find(']').unwrap()].to_owned()
-        };
+        // row is what drops a plain reading from the list: the
+        // heading in one, the root's share in the other.
         let plan = value_report(&["113557m2468p11z22z"]);
         let shape = shape_value_report(&["113557m2468p11z22z"]);
-        assert_eq!(header_of(&plan), header_of(&shape), "{plan}\n{shape}");
+        let root = shape.lines().find(|l| l.starts_with("Group:")).unwrap();
+        assert!(
+            root.contains(&format!("4m+1p:4={:.0} ", plain_ev(&plan))),
+            "{plan}\n{shape}"
+        );
     }
 
     #[test]
@@ -4499,9 +4475,7 @@ mod tests {
         assert!(out.contains("ev=0 "), "{out}");
         assert!(
             out.lines()
-                .next()
-                .unwrap()
-                .ends_with("[the hand cannot complete in the 1 draw left]"),
+                .any(|l| l.ends_with("ev=0  cannot complete in 1 draw")),
             "{out}"
         );
         // A goal asked for that cannot finish says so, rather
