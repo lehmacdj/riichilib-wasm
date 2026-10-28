@@ -463,6 +463,10 @@ impl<'a> DivWorker<'a> {
             && !matches_tu8!(self.pair_tile, P | F | C)
             && self.pair_tile != self.sup.bakaze
             && self.pair_tile != self.sup.jikaze
+            // An unknown wind could be any wind, so no wind pair is
+            // a safe pinfu pair.
+            && !(matches_tu8!(self.pair_tile, E | S | W | N)
+                && (self.sup.bakaze == NO_WIND || self.sup.jikaze == NO_WIND))
             && self.menzen_shuntsu.iter().any(|&s| {
                 let num = s % 9 + 1;
                 num <= 6 && s == self.sup.winning_tile || num >= 2 && s + 2 == self.sup.winning_tile
@@ -991,6 +995,11 @@ mod test {
         assert_eq!(pair(NO_WIND), pair(tu8!(W)));
         assert_eq!(pair(NO_WIND), Some(Agari::Normal { fu: 30, han: 1 }));
         assert_eq!(pair(tu8!(S)), Some(Agari::Normal { fu: 40, han: 1 }));
+        // But a wind pair is no pinfu pair, since the wind might
+        // be anyone's, as the value layer reads it.
+        let pinfu = |wind| score("123m 456p 789s 234s 11z", tu8!(4s), wind);
+        assert_eq!(pinfu(tu8!(W)), Some(Agari::Normal { fu: 20, han: 2 }));
+        assert_eq!(pinfu(NO_WIND), Some(Agari::Normal { fu: 30, han: 1 }));
     }
 
     #[test]
