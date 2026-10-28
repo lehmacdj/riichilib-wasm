@@ -1,7 +1,12 @@
+use super::yaku::{Context, Yaku};
 use crate::algo::shanten;
+use ahash::AHashMap;
 use serde::Serialize;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use tinyvec::TinyVec;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub enum Block {
@@ -687,7 +692,7 @@ fn seeded_split(nodes: &[Node], share: (u8, u8), budget: u8, cache: &mut SeedCac
 /// promotions first); within each tier [`plan_cmp`] orders,
 /// scoring plans over a lookahead of `horizon` draws — the
 /// draws the player has left, which is what decides whether a
-/// slow shape has time to pay off (see [`plan_score`]).
+/// slow shape has time to pay off (see [`PlanScorer`]).
 pub fn enumerate_plans_multi(
     lists: &[&[Node]],
     goals: &[(u8, u8)],
@@ -713,11 +718,9 @@ pub fn enumerate_plans_multi(
     let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
     let tile_count: u16 = total.iter().map(|&c| u16::from(c)).sum();
 
-    let n_unseen = f64::from(unseen).max(1.);
-    let mut cache = CellCache::new();
+    let mut scorer = PlanScorer::new(live, unseen, horizon);
     let mut seeded = SeedCache::new();
     let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
-    let mut per_list_counts: Vec<Vec<[u8; 34]>> = Vec::with_capacity(lists.len());
     for nodes in lists {
         let child_counts: Vec<[u8; 34]> = nodes.iter().map(|n| counts_of(&node_tiles(n))).collect();
         let candidates = plan_candidates(nodes, &child_counts, max_budget, live, Some(&mut seeded));
@@ -753,16 +756,12 @@ pub fn enumerate_plans_multi(
             let mut scored: Vec<(f64, Plan)> = plans
                 .split_off(start)
                 .into_iter()
-                .map(|p| {
-                    let score = plan_score(&p, &child_counts, live, n_unseen, horizon, &mut cache);
-                    (score, p)
-                })
+                .map(|p| (scorer.completion(nodes, &p), p))
                 .collect();
             scored.sort_by(plan_cmp);
             plans.extend(scored.into_iter().map(|(_, p)| p));
         }
         per_list.push(plans);
-        per_list_counts.push(child_counts);
     }
     if slack == 0 {
         return per_list;
@@ -811,24 +810,12 @@ pub fn enumerate_plans_multi(
                 }
             }
         }
-        let score_of = |li: usize, pi: usize, cache: &mut CellCache| {
-            plan_score(
-                &per_list[li][pi],
-                &per_list_counts[li],
-                live,
-                n_unseen,
-                horizon,
-                cache,
-            )
-        };
+        let mut score_of = |li: usize, pi: usize| scorer.completion(lists[li], &per_list[li][pi]);
         entries.sort_by(|a, b| {
             b.3.cmp(&a.3)
                 .then_with(|| {
-                    scores_cmp(
-                        score_of(a.0, a.1, &mut cache),
-                        score_of(b.0, b.1, &mut cache),
-                    )
-                    .then_with(|| per_list[a.0][a.1].shares.cmp(&per_list[b.0][b.1].shares))
+                    scores_cmp(score_of(a.0, a.1), score_of(b.0, b.1))
+                        .then_with(|| per_list[a.0][a.1].shares.cmp(&per_list[b.0][b.1].shares))
                 })
                 .then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
         });
@@ -874,11 +861,6 @@ pub fn enumerate_plans_multi(
 /// converged to 1.
 pub const DEFAULT_PLAN_HORIZON: u8 = 12;
 
-/// Memo of completion probabilities, keyed by a cell's tiles
-/// and the share it is committed to. Cells recur constantly
-/// across the plans of one view, so this does most of the work.
-type CellCache = HashMap<([u8; 34], (u8, u8)), f64>;
-
 /// How far a shape may be from its goal before the analyzer
 /// declines to score it — a cell from its share, or a whole
 /// hand from a yaku.
@@ -921,6 +903,7 @@ pub trait GoalShape {
 }
 
 /// The unconstrained goal: any blocks at all.
+#[derive(Debug, Clone, Copy)]
 pub struct PlainShape;
 
 impl GoalShape for PlainShape {
@@ -933,106 +916,535 @@ impl GoalShape for PlainShape {
     }
 }
 
-/// Probability that a cell holding `counts` reaches `share`
-/// within `k` draws, drawing uniformly from `n_unseen` tiles
-/// of which `live` gives the copies of each type still out.
-///
-/// The recursion is the point: a draw is worth whatever the
-/// shape it produces is worth, so a tile leaving an eight-copy
-/// wait counts for more than one leaving four. That is exactly
-/// what a flat count of accepting tiles throws away — it is why
-/// `15m` (whose `3m` bridges it into a ryankan) scores well
-/// clear of `19s` despite the two being only 26 tiles to 22
-/// apart on acceptance.
-///
-/// The wall shrinks by one with every draw, kept or thrown:
-/// `n_unseen` is what is left of it now. A thrown tile is not
-/// struck from `live`, though, since which tile it was is not
-/// tracked, so the tiles that would advance the cell can come to
-/// outnumber the wall; they are then taken to be all of it.
-fn completion_prob(
-    shape: &mut dyn GoalShape,
-    counts: &mut [u8; 34],
-    live: &mut [u8; 34],
-    share: (u8, u8),
-    n_unseen: f64,
-    k: u8,
-    memo: &mut HashMap<([u8; 34], u8), f64>,
-) -> f64 {
-    let dist = shape.distance(counts, share);
-    if dist == 0 {
-        return 1.;
-    }
-    // Out of draws, further from the share than the draws left
-    // could cover, or further out than we are willing to score.
-    if k == 0 || dist > k || dist > shape.exact_limit() {
-        return 0.;
-    }
-    if let Some(&hit) = memo.get(&(*counts, k)) {
-        return hit;
-    }
-
-    let accepted: Vec<u8> = shape
-        .acceptance(counts, share, dist)
-        .into_iter()
-        .filter(|&tile| live[tile as usize] > 0)
-        .collect();
-    let weight: f64 = accepted.iter().map(|&t| f64::from(live[t as usize])).sum();
-    let wall = n_unseen.max(weight).max(1.);
-    let mut advance = 0.;
-    for tile in accepted {
-        let copies = f64::from(live[tile as usize]);
-        counts[tile as usize] += 1;
-        live[tile as usize] -= 1;
-        advance +=
-            copies / wall * completion_prob(shape, counts, live, share, n_unseen - 1., k - 1, memo);
-        counts[tile as usize] -= 1;
-        live[tile as usize] += 1;
-    }
-    let stay = (1. - weight / wall)
-        * completion_prob(shape, counts, live, share, n_unseen - 1., k - 1, memo);
-
-    let res = advance + stay;
-    memo.insert((*counts, k), res);
-    res
+/// What measures a cell's distance, as the odds caches know it:
+/// cells with the same tiles, share and shape id have the same
+/// odds against the same wall.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShapeId {
+    /// [`PlainShape`]: any blocks at all.
+    Plain,
+    /// Exactly the block of these tiles, as
+    /// [`ConstrainedShape::of_block`] asks for it.
+    ///
+    /// [`ConstrainedShape::of_block`]: super::yaku::ConstrainedShape::of_block
+    Block([u8; 34]),
+    /// The blocks every one of a set of yaku allows in a
+    /// context, with the blocks this cell must supply, as
+    /// [`ConstrainedShape::intersect`] builds it.
+    ///
+    /// [`ConstrainedShape::intersect`]: super::yaku::ConstrainedShape::intersect
+    Yaku(Vec<Yaku>, Vec<[u8; 34]>, Context),
 }
 
-/// [`completion_prob`] for one cell over `horizon` draws,
-/// memoized across the plans that share the cell.
-fn cell_completion(
-    counts: &[u8; 34],
-    share: (u8, u8),
-    live: &[u8; 34],
-    n_unseen: f64,
-    horizon: u8,
-    cache: &mut CellCache,
-) -> f64 {
-    if let Some(&hit) = cache.get(&(*counts, share)) {
-        return hit;
+/// One cell of a joint question: the tiles it holds, the share
+/// it is to reach, and the shape that measures how far it is.
+pub struct ShapedCell<'a> {
+    pub id: ShapeId,
+    pub shape: &'a mut dyn GoalShape,
+    pub counts: [u8; 34],
+    pub share: (u8, u8),
+}
+
+/// Every state a cell reaches by keeping the tiles that advance
+/// it, as a graph, so that a shape is asked about each state
+/// once however often the draws pass through it.
+struct CellGraph {
+    /// Each state's distance from the share; state 0 is the cell
+    /// as held.
+    dist: Vec<u8>,
+    /// The draws that advance each state, and the states they
+    /// lead to.
+    next: Vec<Vec<(u8, u32)>>,
+    /// Every tile type some state accepts: the cell's pool.
+    pool: [bool; 34],
+}
+
+impl CellGraph {
+    /// The graph of `counts` toward `share`, never drawing more
+    /// copies of a tile than `live` holds. A cell further out
+    /// than its shape's [`GoalShape::exact_limit`] is left one
+    /// state that nothing advances, so it scores 0.
+    fn new(shape: &mut dyn GoalShape, counts: &[u8; 34], share: (u8, u8), live: &[u8; 34]) -> Self {
+        let mut graph = Self {
+            dist: vec![shape.distance(counts, share)],
+            next: Vec::new(),
+            pool: [false; 34],
+        };
+        if graph.dist[0] > shape.exact_limit() {
+            graph.next.push(Vec::new());
+            return graph;
+        }
+        let mut states = vec![*counts];
+        let mut index: AHashMap<[u8; 34], u32> = AHashMap::new();
+        index.insert(*counts, 0);
+        while let Some(&state) = states.get(graph.next.len()) {
+            let dist = graph.dist[graph.next.len()];
+            let mut next = Vec::new();
+            let mut held = state;
+            let accepted = if dist == 0 {
+                Vec::new()
+            } else {
+                shape.acceptance(&mut held, share, dist)
+            };
+            for tile in accepted {
+                let t = tile as usize;
+                if held[t] - counts[t] >= live[t] {
+                    continue;
+                }
+                held[t] += 1;
+                let to = *index.entry(held).or_insert_with(|| {
+                    graph.dist.push(shape.distance(&held, share));
+                    states.push(held);
+                    states.len() as u32 - 1
+                });
+                held[t] -= 1;
+                graph.pool[t] = true;
+                next.push((tile, to));
+            }
+            graph.next.push(next);
+        }
+        graph
     }
-    let (mut counts_buf, mut live_buf) = (*counts, *live);
-    let res = completion_prob(
-        &mut PlainShape,
-        &mut counts_buf,
-        &mut live_buf,
-        share,
-        n_unseen,
-        horizon,
-        &mut HashMap::new(),
-    );
-    cache.insert((*counts, share), res);
-    res
+}
+
+/// One run of the completion recursion over the joint state of
+/// some cells, drawing from a pool of `wall` tiles that shrinks
+/// by one with each draw, kept or thrown. It answers for every
+/// number of draws from `lo` to `hi` at once: a state's memo
+/// holds its odds for each number of draws it may have left.
+///
+/// A draw that advances a cell is kept, and one several cells
+/// want goes to whichever leaves the better odds over the draws
+/// the pool has left; everything else is thrown. A thrown tile
+/// is not struck from `live`, since which tile it was is not
+/// tracked, so the tiles that would advance the cells can come
+/// to outnumber the pool; they are then taken to be all of it.
+struct Run<'a> {
+    cells: &'a [&'a CellGraph],
+    /// The tiles the cells draw from, for checking that no state
+    /// accepts a tile outside them.
+    pool: [bool; 34],
+    wall: f64,
+    lo: u8,
+    hi: u8,
+    /// Where each joint state's odds start in `odds`, by the
+    /// states and the draws already taken.
+    memo: AHashMap<u128, usize>,
+    /// The odds of each memoized state after `taken` draws, for
+    /// `lo − taken` (or none) up to `hi − taken` draws more.
+    odds: Vec<f64>,
+}
+
+impl Run<'_> {
+    /// The draws left a state reached after `taken` draws is
+    /// asked about: the first and the last.
+    const fn left(&self, taken: u8) -> (u8, u8) {
+        (self.lo.saturating_sub(taken), self.hi - taken)
+    }
+
+    /// Where the odds of the cells in states `ids`, `taken`
+    /// draws in, start in `self.odds`; see [`Self::left`].
+    fn reach(&mut self, ids: &mut [u32], live: &mut [u8; 34], taken: u8) -> usize {
+        debug_assert!(ids.len() <= 5 && ids.iter().all(|&s| s < 1 << 24));
+        let key = ids
+            .iter()
+            .fold(u128::from(taken), |key, &s| key << 24 | u128::from(s));
+        if let Some(&at) = self.memo.get(&key) {
+            return at;
+        }
+        let cells = self.cells;
+        let owed: u32 = ids
+            .iter()
+            .zip(cells)
+            .map(|(&s, c)| u32::from(c.dist[s as usize]))
+            .sum();
+        let (first, last) = self.left(taken);
+        let span = usize::from(last - first) + 1;
+        let mut res = [0_f64; MAX_DRAWS];
+        let res = &mut res[..span];
+        if owed == 0 {
+            res.fill(1.);
+        } else if owed <= u32::from(last) {
+            // Each tile that advances some cell, with the states
+            // it can lead to.
+            let mut moves: TinyVec<[(u8, u8, u32); 48]> = TinyVec::new();
+            for (at, cell) in cells.iter().enumerate() {
+                for &(tile, to) in &cell.next[ids[at] as usize] {
+                    if live[tile as usize] > 0 {
+                        debug_assert!(self.pool[tile as usize], "{tile} accepted outside the pool");
+                        moves.push((tile, at as u8, to));
+                    }
+                }
+            }
+            moves.sort_unstable();
+            let mut weight = 0.;
+            for (i, &(tile, ..)) in moves.iter().enumerate() {
+                if i == 0 || moves[i - 1].0 != tile {
+                    weight += f64::from(live[tile as usize]);
+                }
+            }
+            let wall = (self.wall - f64::from(taken)).max(weight).max(1.);
+            // One more draw in, the odds for `left − 1` draws
+            // left are at `left − 1 − next_first`.
+            let next_first = self.left(taken + 1).0;
+            let mut at = 0;
+            while at < moves.len() {
+                let tile = moves[at].0;
+                let mut best = [0_f64; MAX_DRAWS];
+                while at < moves.len() && moves[at].0 == tile {
+                    let (_, cell, to) = moves[at];
+                    let cell = usize::from(cell);
+                    let from = ids[cell];
+                    ids[cell] = to;
+                    live[tile as usize] -= 1;
+                    let next = self.reach(ids, live, taken + 1);
+                    live[tile as usize] += 1;
+                    ids[cell] = from;
+                    for (left, b) in
+                        (first.max(1)..=last).zip(&mut best[usize::from(first.max(1) - first)..])
+                    {
+                        *b = b.max(self.odds[next + usize::from(left - 1 - next_first)]);
+                    }
+                    at += 1;
+                }
+                let p = f64::from(live[tile as usize]) / wall;
+                for (r, b) in res.iter_mut().zip(&best) {
+                    *r += p * b;
+                }
+            }
+            let next = self.reach(ids, live, taken + 1);
+            let stay = 1. - weight / wall;
+            for (left, r) in
+                (first.max(1)..=last).zip(&mut res[usize::from(first.max(1) - first)..])
+            {
+                *r += stay * self.odds[next + usize::from(left - 1 - next_first)];
+            }
+        }
+        let at = self.odds.len();
+        self.odds.extend_from_slice(res);
+        self.memo.insert(key, at);
+        at
+    }
+}
+
+/// The most draws a run is asked about, plus one.
+const MAX_DRAWS: usize = 32;
+
+/// Odds `cells` all complete within each number of draws from
+/// `lo` to `hi`, from a pool of `wall` tiles, and the recursion
+/// states that took.
+fn run(cells: &[&CellGraph], live: &[u8; 34], wall: f64, lo: u8, hi: u8) -> (Vec<f64>, usize) {
+    assert!(lo <= hi && usize::from(hi) < MAX_DRAWS);
+    let mut pool = [false; 34];
+    for cell in cells {
+        for (p, &c) in pool.iter_mut().zip(&cell.pool) {
+            *p |= c;
+        }
+    }
+    let mut run = Run {
+        cells,
+        pool,
+        wall,
+        lo,
+        hi,
+        memo: AHashMap::new(),
+        odds: Vec::new(),
+    };
+    let at = run.reach(&mut vec![0; cells.len()], &mut live.clone(), 0);
+    let odds = run.odds[at..=at + usize::from(hi - lo)].to_vec();
+    (odds, run.memo.len())
+}
+
+/// `n` choose `k`, as a float: the split's counts outgrow
+/// integers long before they lose precision that matters.
+fn choose(n: f64, k: usize) -> f64 {
+    (0..k)
+        .fold(1., |acc, i| acc * (n - i as f64) / (i as f64 + 1.))
+        .max(0.)
+}
+
+/// A cell as the tables know it: its shape, tiles and share.
+type CellKey = (ShapeId, [u8; 34], (u8, u8));
+
+/// What the scorer remembers about one wall's live counts.
+#[derive(Default)]
+struct Tables {
+    cells: Vec<CellGraph>,
+    index: AHashMap<CellKey, usize>,
+    /// One cell's odds over the whole wall, by cell, wall size
+    /// and draws.
+    alone: AHashMap<(usize, u16, u8), f64>,
+    /// A component's odds after `n` draws into its pool, for
+    /// each `n` asked so far, by its cells in order.
+    parts: AHashMap<Vec<usize>, Vec<f64>>,
+    /// Recursion states evaluated, as a measure of the work done.
+    work: usize,
+}
+
+impl Tables {
+    fn cell(&mut self, cell: &mut ShapedCell<'_>, live: &[u8; 34]) -> usize {
+        let key = (cell.id.clone(), cell.counts, cell.share);
+        if let Some(&at) = self.index.get(&key) {
+            return at;
+        }
+        self.cells
+            .push(CellGraph::new(cell.shape, &cell.counts, cell.share, live));
+        self.index.insert(key, self.cells.len() - 1);
+        self.cells.len() - 1
+    }
+
+    fn alone(&mut self, at: usize, live: &[u8; 34], unseen: u16, draws: u8) -> f64 {
+        if let Some(&hit) = self.alone.get(&(at, unseen, draws)) {
+            return hit;
+        }
+        let (odds, work) = run(&[&self.cells[at]], live, f64::from(unseen), draws, draws);
+        let odds = odds[0];
+        self.work += work;
+        self.alone.insert((at, unseen, draws), odds);
+        odds
+    }
+
+    /// Odds the cells `ats` all complete within `draws` draws.
+    ///
+    /// Cells whose pools overlap compete for the same tiles and
+    /// are one component, scored by one recursion over their
+    /// joint state; components draw from disjoint tiles, so they
+    /// interact only through how many of the draws land in each
+    /// pool. Those counts are multivariate hypergeometric, which
+    /// makes the odds
+    /// `Σ ∏ᵢ C(Qᵢ, nᵢ)·Pᵢ(nᵢ) · C(N − ΣQ, D − Σn) / C(N, D)`
+    /// over the ways `n` of dividing the `D` draws, where `Pᵢ(n)`
+    /// is component `i`'s odds after `n` draws from its `Qᵢ`
+    /// tiles, drawn in a random order.
+    fn split(&mut self, ats: &[usize], live: &[u8; 34], unseen: u16, draws: u8) -> f64 {
+        let mut root: Vec<usize> = (0..ats.len()).collect();
+        fn find(root: &mut [usize], i: usize) -> usize {
+            if root[i] != i {
+                root[i] = find(root, root[i]);
+            }
+            root[i]
+        }
+        for i in 0..ats.len() {
+            for j in i + 1..ats.len() {
+                let (a, b) = (&self.cells[ats[i]].pool, &self.cells[ats[j]].pool);
+                if a.iter().zip(b).any(|(&x, &y)| x && y) {
+                    let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+                    root[ri] = rj;
+                }
+            }
+        }
+        let d = usize::from(draws);
+        let mut poly = vec![0.; d + 1];
+        poly[0] = 1.;
+        let mut pooled = 0.;
+        for r in 0..ats.len() {
+            let mut members: Vec<usize> = (0..ats.len())
+                .filter(|&i| find(&mut root, i) == r)
+                .map(|i| ats[i])
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            members.sort_unstable();
+            let size: f64 = (0..34)
+                .filter(|&t| members.iter().any(|&m| self.cells[m].pool[t]))
+                .map(|t| f64::from(live[t]))
+                .sum();
+            pooled += size;
+            let mut have = self.parts.remove(&members).unwrap_or_default();
+            if have.len() <= d {
+                let cells: Vec<&CellGraph> = members.iter().map(|&m| &self.cells[m]).collect();
+                let (odds, work) = run(&cells, live, size, 0, draws);
+                self.work += work;
+                have = odds;
+            }
+            let mut product = vec![0.; d + 1];
+            for (a, &p) in poly.iter().enumerate() {
+                for (b, &odds) in have.iter().enumerate().take(d + 1 - a) {
+                    product[a + b] += p * choose(size, b) * odds;
+                }
+            }
+            poly = product;
+            self.parts.insert(members, have);
+        }
+        let rest = f64::from(unseen) - pooled;
+        let total: f64 = poly
+            .iter()
+            .enumerate()
+            .map(|(a, &p)| p * choose(rest, d - a))
+            .sum();
+        total / choose(f64::from(unseen), d)
+    }
+}
+
+thread_local! {
+    /// The scorers' tables, by live counts. Odds depend on
+    /// nothing else a scorer is asked, so every scorer of the
+    /// same wall shares them: the groups of one tree, the
+    /// enumeration that orders their plans and the pass that
+    /// prices them all ask about the same cells.
+    static TABLES: RefCell<AHashMap<[u8; 34], Rc<RefCell<Tables>>>> =
+        RefCell::new(AHashMap::new());
+}
+
+/// Live counts whose tables are kept before they are all let
+/// go: a hand asks about a few dozen walls, and a session about
+/// many hands.
+const KEPT_WALLS: usize = 64;
+
+/// Odds that cells reach their shares within the draws left,
+/// together.
+///
+/// The cells share one stream of draws, from a wall that
+/// shrinks by one with each draw; a tile that advances a cell is
+/// kept, and the rest are thrown. The odds are exact for that
+/// play (see [`Tables::split`]), with two simplifications inside
+/// the recursion: a tile two cells both want goes to the cell
+/// that is better given the draws its pool will still receive,
+/// which a player cannot know, and a thrown tile is not struck
+/// from the live counts. Against the joint recursion over every
+/// cell at once — which has only the second — the first reads at
+/// most about 1.5% high.
+///
+/// What the model leaves out is the hand's size: it never makes
+/// a cell give back a tile it keeps, so a plan holding spare
+/// tiles inside its cells reads high, and none of its tiles is
+/// held on speculation, so a cell several draws out reads low.
+///
+/// Odds depend only on the wall, so every scorer of the same
+/// live counts shares one set of caches.
+pub struct PlanScorer {
+    live: [u8; 34],
+    unseen: u16,
+    horizon: u8,
+    tables: Rc<RefCell<Tables>>,
+}
+
+impl PlanScorer {
+    /// `unseen` is every tile you might still draw, which is not
+    /// the sum of `live` when a goal has marked tiles unusable;
+    /// see [`unseen_of`].
+    pub fn new(live: &[u8; 34], unseen: u16, horizon: u8) -> Self {
+        let tables = TABLES.with(|all| {
+            let mut all = all.borrow_mut();
+            if all.len() >= KEPT_WALLS && !all.contains_key(live) {
+                all.clear();
+            }
+            Rc::clone(all.entry(*live).or_default())
+        });
+        Self {
+            live: *live,
+            unseen: unseen.max(1),
+            horizon,
+            tables,
+        }
+    }
+
+    /// The copies of each tile the scorer's wall holds.
+    pub const fn live(&self) -> &[u8; 34] {
+        &self.live
+    }
+
+    /// Odds that every cell of `plan` over `nodes` reaches its
+    /// share; see [`Self::joint`].
+    pub fn completion(&mut self, nodes: &[Node], plan: &Plan) -> f64 {
+        let mut plain = vec![PlainShape; nodes.len()];
+        let mut cells: Vec<ShapedCell<'_>> = plain
+            .iter_mut()
+            .zip(nodes)
+            .zip(&plan.shares)
+            .map(|((shape, node), &share)| ShapedCell {
+                id: ShapeId::Plain,
+                shape,
+                counts: node.counts(),
+                share,
+            })
+            .collect();
+        self.joint(&mut cells)
+    }
+
+    /// Odds that every one of `cells` reaches its share within
+    /// the draws left, together.
+    pub fn joint(&mut self, cells: &mut [ShapedCell<'_>]) -> f64 {
+        self.joint_over(cells, self.horizon)
+    }
+
+    fn joint_over(&mut self, cells: &mut [ShapedCell<'_>], draws: u8) -> f64 {
+        let mut tables = self.tables.borrow_mut();
+        let mut open = Vec::with_capacity(cells.len());
+        for cell in cells.iter_mut() {
+            let at = tables.cell(cell, &self.live);
+            let graph = &tables.cells[at];
+            if graph.dist[0] == 0 {
+                continue;
+            }
+            if graph.next[0].is_empty() {
+                return 0.;
+            }
+            open.push(at);
+        }
+        let draws = draws.min(u8::try_from(self.unseen).unwrap_or(u8::MAX));
+        match open.as_slice() {
+            [] => 1.,
+            &[at] => tables.alone(at, &self.live, self.unseen, draws),
+            ats => tables.split(ats, &self.live, self.unseen, draws),
+        }
+    }
+
+    /// See [`cell_wait_equivalent`].
+    pub fn wait_equivalent(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
+        let odds = self.odds(counts, share);
+        wait_width(odds, f64::from(self.unseen), self.horizon)
+    }
+
+    /// The raw odds of one cell reaching `share` within the
+    /// draws left: those of a plan of that one cell. Prefer
+    /// [`Self::wait_equivalent`] for anything a person reads.
+    pub fn odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
+        self.joint_over(
+            &mut [ShapedCell {
+                id: ShapeId::Plain,
+                shape: &mut PlainShape,
+                counts: *counts,
+                share,
+            }],
+            self.horizon,
+        )
+    }
+
+    /// Recursion states the scorer's tables have evaluated.
+    #[cfg(test)]
+    fn work(&self) -> usize {
+        self.tables.borrow().work
+    }
+
+    /// The odds of `plan` from one recursion over the joint state
+    /// of every cell, the whole wall its pool: what the split
+    /// factorises, less its one piece of hindsight.
+    #[cfg(test)]
+    fn whole_joint(&self, nodes: &[Node], plan: &Plan) -> f64 {
+        let graphs: Vec<CellGraph> = nodes
+            .iter()
+            .zip(&plan.shares)
+            .map(|(node, &share)| {
+                CellGraph::new(&mut PlainShape, &node.counts(), share, &self.live)
+            })
+            .filter(|g| g.dist[0] > 0)
+            .collect();
+        let cells: Vec<&CellGraph> = graphs.iter().collect();
+        let draws = self.horizon;
+        run(&cells, &self.live, f64::from(self.unseen), draws, draws).0[0]
+    }
 }
 
 /// Odds that `counts` reaches `share` within `horizon` draws,
-/// measured against an arbitrary [`GoalShape`].
+/// measured against an arbitrary [`GoalShape`]: one cell over
+/// the whole wall, as [`PlanScorer`] scores a plan of one cell.
 ///
-/// This is the whole-hand form of [`completion_prob`]: one
-/// shape, no cells, and so none of the independence
-/// approximation that [`plan_score`] makes. It is what a goal
-/// with no plan tree — a yaku whose blocks are constrained — is
-/// scored with, and what the plain goal is scored with when the
-/// two must be compared on the same footing.
+/// It is what a goal with no plan tree — a yaku whose blocks are
+/// constrained, a form — is scored with, and what the plain
+/// goal is scored with when the two must be compared on the same
+/// footing.
 pub fn shape_completion(
     shape: &mut dyn GoalShape,
     counts: &[u8; 34],
@@ -1041,102 +1453,17 @@ pub fn shape_completion(
     unseen: u16,
     horizon: u8,
 ) -> f64 {
-    let (mut counts_buf, mut live_buf) = (*counts, *live);
-    completion_prob(
-        shape,
-        &mut counts_buf,
-        &mut live_buf,
-        share,
-        f64::from(unseen).max(1.),
-        horizon,
-        &mut HashMap::new(),
-    )
-}
-
-/// Probability that every cell of the plan reaches its share
-/// within [`PLAN_HORIZON`] draws, with the cells treated as
-/// independent.
-///
-/// The independence is a real approximation: the cells share
-/// one draw per turn rather than each drawing privately, so the
-/// absolute value is meaningless. It is only ever used to
-/// compare plans over the same cells, where the error is common
-/// to both sides.
-fn plan_score(
-    plan: &Plan,
-    child_counts: &[[u8; 34]],
-    live: &[u8; 34],
-    n_unseen: f64,
-    horizon: u8,
-    cache: &mut CellCache,
-) -> f64 {
-    plan.shares
-        .iter()
-        .zip(child_counts)
-        .map(|(&share, counts)| cell_completion(counts, share, live, n_unseen, horizon, cache))
-        .product()
-}
-
-/// Scores plans, reusing one cell cache across every plan it is
-/// asked about.
-///
-/// Cells recur relentlessly — the same block appears in most of
-/// a view's plans, and most plans of a goal share most of their
-/// cells — so a scorer that outlives a single question does far
-/// less work than repeated calls to the standalone functions,
-/// each of which starts from an empty cache.
-pub struct PlanScorer {
-    live: [u8; 34],
-    n_unseen: f64,
-    horizon: u8,
-    cache: CellCache,
-}
-
-impl PlanScorer {
-    /// `unseen` is every tile you might still draw, which is not
-    /// the sum of `live` when a goal has marked tiles unusable;
-    /// see [`unseen_of`].
-    pub fn new(live: &[u8; 34], unseen: u16, horizon: u8) -> Self {
-        Self {
-            live: *live,
-            n_unseen: f64::from(unseen).max(1.),
-            horizon,
-            cache: CellCache::new(),
-        }
+    let dist = shape.distance(counts, share);
+    if dist == 0 {
+        return 1.;
     }
-
-    /// See [`plan_completion`].
-    pub fn completion(&mut self, nodes: &[Node], plan: &Plan) -> f64 {
-        plan.shares
-            .iter()
-            .zip(nodes)
-            .map(|(&share, node)| self.wait_odds(&counts_of(&node_tiles(node)), share))
-            .product()
+    // Asked further out than the draws left, the graph of every
+    // state on the way would be built for nothing.
+    if dist > horizon || dist > shape.exact_limit() {
+        return 0.;
     }
-
-    /// See [`cell_wait_equivalent`].
-    pub fn wait_equivalent(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
-        let odds = self.wait_odds(counts, share);
-        wait_width(odds, self.n_unseen, self.horizon)
-    }
-
-    /// The raw odds of a cell reaching `share` within the
-    /// horizon. Prefer [`Self::wait_equivalent`] for anything a
-    /// person reads; this is for combining cells.
-    pub fn odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
-        self.wait_odds(counts, share)
-    }
-
-    fn wait_odds(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
-        cell_completion(
-            counts,
-            share,
-            &self.live,
-            self.n_unseen,
-            self.horizon,
-            &mut self.cache,
-        )
-    }
+    let graph = CellGraph::new(shape, counts, share, live);
+    run(&[&graph], live, f64::from(unseen.max(1)), horizon, horizon).0[0]
 }
 
 /// The number of live copies `c` a cell one draw from its share
@@ -1173,9 +1500,8 @@ fn wait_width(odds: f64, unseen: f64, horizon: u8) -> f64 {
 /// one-draw-away wait with the same odds over `horizon` draws.
 ///
 /// The raw probability is hard to read: it means nothing
-/// without knowing the horizon, and its per-cell form quietly
-/// assumes the cell has every draw to itself. Inverting it onto
-/// the tile-count scale players already use fixes both. A cell
+/// without knowing the horizon. Inverting it onto the
+/// tile-count scale players already use fixes that. A cell
 /// one draw from its share with four live copies reads as
 /// exactly 4.0, so the unit is calibrated against the familiar
 /// four-tile kanchan and eight-tile ryanmen; a cell further out
@@ -1323,19 +1649,6 @@ impl Draws {
 /// size instead, or every draw looks likelier than it is.
 pub fn unseen_of(live: &[u8; 34]) -> u16 {
     live.iter().map(|&c| u16::from(c)).sum()
-}
-
-/// The plan's own completion odds — the product [`plan_score`]
-/// sorts on. Meaningful only as a ratio against the other plans
-/// over the same cells; see [`plan_score`] for why.
-pub fn plan_completion(
-    nodes: &[Node],
-    plan: &Plan,
-    live: &[u8; 34],
-    unseen: u16,
-    horizon: u8,
-) -> f64 {
-    PlanScorer::new(live, unseen, horizon).completion(nodes, plan)
 }
 
 /// Order of two scored plans serving the same goal, best first:
@@ -2557,26 +2870,11 @@ mod tests {
             );
         }
         // Plans come likeliest-to-complete first within a goal.
-        let child_counts: Vec<[u8; 34]> = root.views[0]
-            .nodes
-            .iter()
-            .map(|n| counts_of(&node_tiles(n)))
-            .collect();
         let live = live_counts(&tiles);
-        let n_unseen = f64::from(unseen_of(&live));
-        let mut cache = CellCache::new();
+        let mut scorer = PlanScorer::new(&live, unseen_of(&live), DEFAULT_PLAN_HORIZON);
         let scores: Vec<f64> = plans
             .iter()
-            .map(|p| {
-                plan_score(
-                    p,
-                    &child_counts,
-                    &live,
-                    n_unseen,
-                    DEFAULT_PLAN_HORIZON,
-                    &mut cache,
-                )
-            })
+            .map(|p| scorer.completion(&root.views[0].nodes, p))
             .collect();
         assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
     }
@@ -2986,6 +3284,188 @@ mod tests {
             }
         }
         check(&root);
+    }
+
+    /// The odds of `cells` (tiles, share) of `hand` completing
+    /// together on turn 6.
+    fn joint_odds(hand_str: &str, cells: &[(&[u8], (u8, u8))]) -> f64 {
+        let draws = Draws::for_hand(&hand(hand_str).unwrap(), draws_left(6));
+        let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+        let mut plain = vec![PlainShape; cells.len()];
+        let mut cells: Vec<ShapedCell<'_>> = cells
+            .iter()
+            .zip(&mut plain)
+            .map(|(&(tiles, share), shape)| ShapedCell {
+                id: ShapeId::Plain,
+                shape,
+                counts: counts_of(tiles),
+                share,
+            })
+            .collect();
+        scorer.joint(&mut cells)
+    }
+
+    /// `n` choose `k`, exactly.
+    fn binom(n: u64, k: u64) -> f64 {
+        (0..k).fold(1., |acc, i| acc * (n - i) as f64 / (i + 1) as f64)
+    }
+
+    #[test]
+    fn cells_that_share_no_tile_complete_by_inclusion_exclusion() {
+        // 135m wants 2m or 4m (eight copies), 79p a 7p or 9p for
+        // its pair (six): both in twelve draws from 131 tiles.
+        let odds = joint_odds(
+            "135m79p",
+            &[(&tu8![1m, 3m, 5m], (1, 0)), (&tu8![7p, 9p], (0, 1))],
+        );
+        let miss = |copies: u64| binom(131 - copies, 12) / binom(131, 12);
+        let expected = 1. - miss(8) - miss(6) + miss(14);
+        assert!((expected - 0.232_955).abs() < 1e-6, "{expected}");
+        assert!((odds - expected).abs() < 1e-9, "{odds}");
+    }
+
+    #[test]
+    fn cells_waiting_on_the_same_tile_share_its_copies() {
+        // In 22m6688p79s, (68p) (68p) both wait on the four 7p: two
+        // of them in twelve draws from 128.
+        let both = joint_odds(
+            "22m6688p79s",
+            &[(&tu8![6p, 8p], (1, 0)), (&tu8![6p, 8p], (1, 0))],
+        );
+        let expected: f64 = (2..=4)
+            .map(|k| binom(4, k) * binom(124, 12 - k) / binom(128, 12))
+            .sum();
+        assert!((expected - 0.043_704).abs() < 1e-6, "{expected}");
+        assert!((both - expected).abs() < 1e-9, "{both}");
+        // (66p) (88p) want one of the two 6p and one of the two 8p.
+        let pairs = joint_odds(
+            "22m6688p79s",
+            &[(&tu8![6p, 6p], (1, 0)), (&tu8![8p, 8p], (1, 0))],
+        );
+        let miss = |copies: u64| binom(128 - copies, 12) / binom(128, 12);
+        let expected = 1. - miss(2) - miss(2) + miss(4);
+        assert!((expected - 0.029_949).abs() < 1e-6, "{expected}");
+        assert!((pairs - expected).abs() < 1e-9, "{pairs}");
+    }
+
+    #[test]
+    fn a_plan_of_one_open_cell_has_that_cells_odds() {
+        let tiles = hand("12345678m99m11p5s").unwrap();
+        let root = analyze_hand(&tiles, 4, 1);
+        let draws = Draws::for_hand(&tiles, draws_left(6));
+        let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+        let mut seen = 0;
+        for view in &root.views {
+            for plan in enumerate_plans_with_live(&view.nodes, &root.goals, &draws.live) {
+                let open: Vec<usize> = (0..plan.dists.len())
+                    .filter(|&i| plan.dists[i] > 0)
+                    .collect();
+                let &[at] = open.as_slice() else {
+                    continue;
+                };
+                let cell = scorer.odds(&view.nodes[at].counts(), plan.shares[at]);
+                assert_eq!(
+                    scorer.completion(&view.nodes, &plan).to_bits(),
+                    cell.to_bits()
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 0);
+    }
+
+    /// Calls `f` on every exact plan of the tree of `tg`, nested
+    /// ones included, as the plan view lists them.
+    fn each_plan(
+        tg: &TileGroup,
+        committed: Option<(u8, u8)>,
+        tree: crate::algo::plan_view::TreeOpts,
+        f: &mut impl FnMut(&[Node], &Plan),
+    ) {
+        let views = tree.plan_views(tg, committed);
+        let goals = committed.map_or_else(|| tg.goals.clone(), |s| vec![s]);
+        for (view, list) in views.iter().zip(tree.plans(&views, &goals)) {
+            for plan in list.iter().filter(|p| p.goal != (0, 0)) {
+                f(&view.nodes, plan);
+                let row = crate::algo::value::Row::new(&view.nodes, plan, tree);
+                for sub in row.subtrees(None) {
+                    each_plan(sub.group, Some(sub.share), row.below, f);
+                }
+            }
+        }
+    }
+
+    /// The plan tree of `hand_str` as the plan view reads it on
+    /// `turn`.
+    fn plan_tree(hand_str: &str, turn: u8) -> (TileGroup, crate::algo::plan_view::TreeOpts) {
+        let tiles = hand(hand_str).unwrap();
+        let (mg, pg) = hand_goal(&tiles, None, None).unwrap();
+        let root = analyze_hand_slack(&tiles, mg, pg, ViewStyle::Refined, 0);
+        let draws = Draws::for_hand(&tiles, draws_left(turn));
+        (root, crate::algo::plan_view::TreeOpts::new(draws, false, 0))
+    }
+
+    #[test]
+    fn the_split_reads_at_most_a_little_above_the_whole_joint() {
+        // The split hands a tile two cells want to the one better
+        // off given the draws its pool will still receive, which
+        // the whole joint recursion cannot see; nothing else
+        // differs. So it is never lower, and only a little higher.
+        let mut worst: f64 = 1.;
+        for hand_str in [
+            "135m79p",
+            "22m6688p79s",
+            "12345678m99m11p5s",
+            "679m35678p99s235z",
+            "133788m7899p12s17z",
+            "34789m77p2355779s",
+            "345m345p34s678p99s",
+            "23445m234p33667s",
+            "1345678m2456p9s11z",
+            "3m123456p2278s11z",
+            "123m789m123p99p35s",
+            "12345m79m234p55s3p",
+            "23456m345p11234s7z",
+        ] {
+            for turn in [6, 12] {
+                let (root, tree) = plan_tree(hand_str, turn);
+                let d = tree.draws;
+                let mut scorer = PlanScorer::new(&d.live, d.unseen, d.horizon);
+                each_plan(&root, None, tree, &mut |nodes, plan| {
+                    let split = scorer.completion(nodes, plan);
+                    let whole = scorer.whole_joint(nodes, plan);
+                    assert!(
+                        split >= whole * (1. - 1e-9),
+                        "{hand_str}: {split} < {whole}"
+                    );
+                    if whole > 0. {
+                        worst = worst.max(split / whole);
+                    }
+                });
+            }
+        }
+        assert!((1.001..=1.015).contains(&worst), "{worst}");
+    }
+
+    #[test]
+    fn scoring_the_widest_tree_stays_cheap() {
+        // 2566m159p17s2346z has the most plans in the corpus;
+        // scoring all of them, on turn 1, is the worst case for
+        // the split's components. Counted in recursion states, so
+        // the pin does not depend on the machine.
+        let (root, tree) = plan_tree("2566m159p17s2346z", 1);
+        let d = tree.draws;
+        let mut scorer = PlanScorer::new(&d.live, d.unseen, d.horizon);
+        let before = scorer.work();
+        let mut plans = 0;
+        each_plan(&root, None, tree, &mut |nodes, plan| {
+            scorer.completion(nodes, plan);
+            plans += 1;
+        });
+        let work = scorer.work() - before;
+        assert!(plans > 1000, "{plans}");
+        // 14,824 states for 4,290 plans when this was written.
+        assert!(work < 20_000, "{plans} plans, {work} states");
     }
 
     #[test]

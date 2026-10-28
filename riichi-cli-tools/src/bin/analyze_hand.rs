@@ -3174,7 +3174,7 @@ mod tests {
         let out = shape_value_report(&["2345678p11z227s3m"]);
         assert!(
             out.lines()
-                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=178 ")),
+                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=177 ")),
             "{out}"
         );
         assert!(

@@ -42,7 +42,7 @@
 
 use super::forms::{Form, FormShape};
 use super::point::Point;
-use super::structure::GoalShape;
+use super::structure::{GoalShape, PlanScorer, ShapeId, ShapedCell};
 use crate::tile::Tile;
 use std::collections::HashMap;
 
@@ -1824,24 +1824,32 @@ impl PlannedBlock {
     pub fn want_tiles(&self) -> Vec<u8> {
         expand(&self.want)
     }
+}
 
-    /// The odds this block arrives within `horizon` draws.
-    ///
-    /// It is asked as its own goal, for the same reason a
-    /// yakuhai triplet is: this block wants these tiles, and
-    /// scoring it as "some block" would let the whole wall
-    /// count toward it.
-    pub fn odds(&self, live: &[u8; 34], unseen: u16, horizon: u8) -> f64 {
-        if self.need() == 0 {
-            return 1.;
-        }
-        let Some(mut shape) = ConstrainedShape::of_block(&self.want, live) else {
+/// The odds every one of `blocks` arrives in the draws `scorer`
+/// has left, together.
+///
+/// Each is asked as its own goal, for the same reason a yakuhai
+/// triplet is: this block wants these tiles, and scoring it as
+/// "some block" would let the whole wall count toward it.
+pub fn blocks_odds(blocks: &[PlannedBlock], scorer: &mut PlanScorer) -> f64 {
+    let mut shapes = Vec::with_capacity(blocks.len());
+    for block in blocks.iter().filter(|b| b.need() > 0) {
+        let Some(shape) = ConstrainedShape::of_block(&block.want, scorer.live()) else {
             return 0.;
         };
-        super::structure::shape_completion(
-            &mut shape, &self.held, self.share, live, unseen, horizon,
-        )
+        shapes.push((block, shape));
     }
+    let mut cells: Vec<ShapedCell<'_>> = shapes
+        .iter_mut()
+        .map(|(block, shape)| ShapedCell {
+            id: ShapeId::Block(block.want),
+            shape,
+            counts: block.held,
+            share: block.share,
+        })
+        .collect();
+    scorer.joint(&mut cells)
 }
 
 /// One complete way to read a hand under a block-constrained
@@ -1883,16 +1891,12 @@ impl Arrangement {
         (tiles, count)
     }
 
-    /// The odds every block of it arrives within `horizon`
-    /// draws, with the blocks treated as independent — the same
-    /// approximation an ordinary plan makes between its cells,
-    /// and used the same way: to divide one goal's odds between
-    /// the arrangements that serve it.
-    pub fn odds(&self, live: &[u8; 34], unseen: u16, horizon: u8) -> f64 {
-        self.blocks
-            .iter()
-            .map(|b| b.odds(live, unseen, horizon))
-            .product()
+    /// The odds every block of it arrives in the draws `scorer`
+    /// has left, as an ordinary plan's cells are scored, and used
+    /// the same way: to divide one goal's odds between the
+    /// arrangements that serve it.
+    pub fn odds(&self, scorer: &mut PlanScorer) -> f64 {
+        blocks_odds(&self.blocks, scorer)
     }
 
     fn key(&self) -> Vec<(Vec<u8>, (u8, u8))> {

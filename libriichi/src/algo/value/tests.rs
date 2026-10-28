@@ -450,7 +450,8 @@ fn a_family_is_represented_by_its_best_member_after_selection() {
     // Six iipeiko tie at the family's distance. Choosing before
     // pricing picked iipeiko(234p), which the furiten rule then
     // dropped, and the family vanished; the best survivor is
-    // iipeiko(123s).
+    // iipeiko(345p). (Not iipeiko(123s): its two runs each owe a
+    // 1s and a 3s, from the same four copies of each.)
     let goals = goals("2345678p11z227s3m", &[]);
     let tied = goals
         .goals
@@ -466,7 +467,7 @@ fn a_family_is_represented_by_its_best_member_after_selection() {
         .filter_map(|g| g.goal.yaku)
         .filter(|y| matches!(y, Yaku::Iipeiko(_)))
         .collect();
-    assert_eq!(iipeiko, [Yaku::Iipeiko(18)]);
+    assert_eq!(iipeiko, [Yaku::Iipeiko(11)]);
 }
 
 #[test]

@@ -150,9 +150,10 @@ pub struct ScoredPlan {
     pub view: usize,
     /// Index of the plan in its view's plan list.
     pub plan: usize,
-    /// Its completion odds over its own cells, scored as if each
-    /// cell had the draws to itself: a ratio against the other
-    /// plans of the group, not a probability.
+    /// The chance its own cells all complete in the draws left,
+    /// if every tile that helps them is kept at once (see
+    /// [`PlanScorer`]). A nested plan's cells are not the whole
+    /// hand, so it is read against the other plans of its group.
     pub odds: f64,
     pub price: Option<Price>,
 }

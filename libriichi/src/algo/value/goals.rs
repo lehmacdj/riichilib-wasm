@@ -6,10 +6,12 @@ use super::price::{Pricing, count_aka};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{
-    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
-    analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
+    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, PlanScorer, TileGroup,
+    ViewStyle, analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
-use crate::algo::yaku::{ConstrainedShape, Context, Found, PlannedBlock, Yaku, count_dora, points};
+use crate::algo::yaku::{
+    ConstrainedShape, Context, Found, PlannedBlock, Yaku, blocks_odds, count_dora, points,
+};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -81,15 +83,12 @@ impl Goal {
 /// The odds that a goal is reached within the horizon, as one
 /// whole-hand recursion rather than a product over cells.
 ///
-/// The plan trees score their cells independently, which is
-/// right for ranking plans over the same cells — the error is
-/// common to both sides — and wrong for ranking one goal
-/// against another, because a distant goal has more unfinished
-/// cells for the error to accumulate over. The reading list
-/// compares goals, so it asks the whole hand at once, and asks
-/// every goal the same way: the only difference between a plain
-/// goal and a chanta one is which [`GoalShape`] measures the
-/// distance.
+/// A plan's odds are those of its own cells, which a nested
+/// plan shares with the rest of the hand it does not see. The
+/// reading list compares goals, so it asks the whole hand at
+/// once, and asks every goal the same way: the only difference
+/// between a plain goal and a chanta one is which [`GoalShape`]
+/// measures the distance.
 fn goal_odds(shape: &mut dyn GoalShape, counts: &[u8; 34], share: (u8, u8), draws: Draws) -> f64 {
     shape_completion(
         shape,
@@ -543,11 +542,18 @@ fn value_goals(
         // draw from the unrestricted wall, so their odds
         // multiply the odds of the tree that answers for the
         // rest of the hand.
-        let held_odds: f64 = reduction
-            .committed
-            .iter()
-            .map(|block| block.odds(&t.draws.live, t.draws.unseen, t.draws.horizon))
-            .product();
+        //
+        // That product is the one place two parts of a hand are
+        // not scored jointly. The reduction has already given
+        // them separate copies — it strikes what each block
+        // still wants from the rest's live counts — so what the
+        // product misses is only that they share the draws, and
+        // asking it jointly would cost the whole hand's states
+        // times the blocks'.
+        let held_odds = blocks_odds(
+            &reduction.committed,
+            &mut PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon),
+        );
         //
         // Each is scored over the whole horizon, though, so a goal
         // further off than the draws left can still multiply out

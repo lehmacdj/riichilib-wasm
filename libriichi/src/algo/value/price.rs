@@ -2,11 +2,12 @@
 //! divide between the yaku they land.
 
 use crate::algo::structure::{
-    Draws, MAX_EXACT_DISTANCE, PlainShape, shape_completion, shape_distance, tiles_of,
+    Draws, MAX_EXACT_DISTANCE, PlainShape, PlanScorer, ShapeId, ShapedCell, shape_distance,
+    tiles_of,
 };
 use crate::algo::yaku::{
-    Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, concealed_triplets, count_dora,
-    credit_outcome, points_at, two_sided_win,
+    Cell, ConstrainedShape, Context, Pricer, Yaku, concealed_triplets, count_dora, credit_outcome,
+    points_at, two_sided_win,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -49,14 +50,13 @@ impl Pricing {
 /// value, and the readings below a nested row sum to that row.
 ///
 /// The split is the approximate part. A reading's relative
-/// completion multiplies its cells' odds as if each cell had the
-/// draws to itself — sound for dividing one goal between its own
-/// readings, where the error is common to all of them, and not
-/// for comparing a reading of one goal with a reading of
-/// another. `odds` is a share of its goal, divided among the
-/// readings that were enumerated; the goal-level figure is the
-/// one to compare goals by. See
-/// [`plan_completion`](crate::algo::structure::plan_completion).
+/// completion is the chance its cells complete together
+/// ([`PlanScorer`]), but readings overlap — several complete on
+/// the same draws — so their chances sum past the goal's, and
+/// dividing by that sum is a share rather than a probability.
+/// `odds` is a share of its goal, divided among the readings
+/// that were enumerated; the goal-level figure is the one to
+/// compare goals by.
 #[derive(Debug, Clone)]
 pub struct Price {
     /// How this reading's completions divide between the yaku
@@ -250,57 +250,74 @@ fn odds_landing(
             None => return 0.,
         }
     };
-    cells
-        .iter()
-        .zip(&placed)
-        .map(|(cell, demands)| {
-            if cell.share == (0, 0) {
-                return 1.;
-            }
-            if let Some(want) = cell.block {
-                if !set.iter().all(|y| y.permits_block(ctx, &want, cell.share)) {
-                    return 0.;
-                }
-                return PlannedBlock {
-                    want,
-                    held: cell.counts,
-                    share: cell.share,
-                }
-                .odds(&draws.live, draws.unseen, draws.horizon);
-            }
-            let mut counts = cell.counts;
-            for (tile, held) in counts.iter_mut().enumerate() {
-                if !rest.iter().all(|y| y.allows(tile as u8)) {
-                    *held = 0;
-                }
-            }
-            let key = (rest.clone(), demands.clone());
-            let mut shape = valuer
-                .shapes
-                .remove(&key)
-                .unwrap_or_else(|| ConstrainedShape::intersect(&rest, demands, ctx, &live));
-            let res = match shape.as_mut() {
-                Some(shape) => shape_completion(
-                    shape,
-                    &counts,
-                    cell.share,
-                    &live,
-                    draws.unseen,
-                    draws.horizon,
-                ),
-                None => shape_completion(
-                    &mut PlainShape,
-                    &counts,
-                    cell.share,
-                    &live,
-                    draws.unseen,
-                    draws.horizon,
-                ),
+    let permitted = |cell: &Cell| {
+        cell.block
+            .is_none_or(|want| set.iter().all(|y| y.permits_block(ctx, &want, cell.share)))
+    };
+    if !cells.iter().all(permitted) {
+        return 0.;
+    }
+    // Each cell's shape, built or taken from the cache before the
+    // cells borrow them for one joint question, and put back
+    // after.
+    let mut asked = Vec::with_capacity(cells.len());
+    for (cell, demands) in cells.iter().zip(&placed) {
+        if cell.share == (0, 0) {
+            continue;
+        }
+        if let Some(want) = cell.block {
+            let Some(shape) = ConstrainedShape::of_block(&want, &live) else {
+                return 0.;
             };
-            valuer.shapes.insert(key, shape);
-            res
+            asked.push((
+                ShapeId::Block(want),
+                cell.counts,
+                cell.share,
+                Some(shape),
+                None,
+            ));
+            continue;
+        }
+        let mut counts = cell.counts;
+        for (tile, held) in counts.iter_mut().enumerate() {
+            if !rest.iter().all(|y| y.allows(tile as u8)) {
+                *held = 0;
+            }
+        }
+        let key = (rest.clone(), demands.clone());
+        let shape = valuer
+            .shapes
+            .remove(&key)
+            .unwrap_or_else(|| ConstrainedShape::intersect(&rest, demands, ctx, &live));
+        let id = if shape.is_some() {
+            ShapeId::Yaku(rest.clone(), demands.clone(), ctx)
+        } else {
+            ShapeId::Plain
+        };
+        asked.push((id, counts, cell.share, shape, Some(key)));
+    }
+    let mut plain = vec![PlainShape; asked.len()];
+    let mut joint: Vec<ShapedCell<'_>> = asked
+        .iter_mut()
+        .zip(&mut plain)
+        .map(|((id, counts, share, shape, _), plain)| ShapedCell {
+            id: id.clone(),
+            shape: match shape {
+                Some(shape) => shape,
+                None => plain,
+            },
+            counts: *counts,
+            share: *share,
         })
-        .product()
+        .collect();
+    let res = PlanScorer::new(&live, draws.unseen, draws.horizon).joint(&mut joint);
+    drop(joint);
+    for (_, _, _, shape, key) in asked {
+        if let Some(key) = key {
+            valuer.shapes.insert(key, shape);
+        }
+    }
+    res
 }
 
 /// How a reading's completions divide between the yaku they

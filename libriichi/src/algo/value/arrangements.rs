@@ -8,7 +8,7 @@
 //! [`ConstrainedShape::arrangements`]: crate::algo::yaku::ConstrainedShape::arrangements
 
 use super::price::{Price, Pricing, Split, Valuers, outcomes_of, unscored};
-use crate::algo::structure::Draws;
+use crate::algo::structure::{Draws, PlanScorer};
 use crate::algo::yaku::{Arrangement, Cell, Found, Yaku};
 
 /// The readings a block-constrained yaku offers, priced.
@@ -27,10 +27,8 @@ pub(super) fn priced_arrangements<'a>(
 ) -> Vec<BlockReading<'a>> {
     let arrangements = &found.arrangements;
     let valuer = valuers.get(pricing, &draws.live);
-    let odds: Vec<f64> = arrangements
-        .iter()
-        .map(|a| a.odds(&draws.live, draws.unseen, draws.horizon))
-        .collect();
+    let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+    let odds: Vec<f64> = arrangements.iter().map(|a| a.odds(&mut scorer)).collect();
     let total: f64 = odds.iter().sum();
     let priced: Vec<(&Arrangement, Price, bool)> = arrangements
         .iter()
