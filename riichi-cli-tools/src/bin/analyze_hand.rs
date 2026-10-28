@@ -219,7 +219,8 @@ Reading the output:
                  summary row among readings outranked the rows
                  that beat it, but here every rank key is a goal
                  total.) A goal with a tree (tanyao, the flushes,
-                 yakuhai, ittsu, sanshoku, iipeiko) names the rest
+                 tsuuiisou, chinroutou, yakuhai, ittsu, sanshoku,
+                 iipeiko) names the rest
                  of the hand as the one group it commits
                  (~11z  3m2345678p227s→4m+1p:4) and lists its
                  readings only when it leads the list; the first
@@ -285,8 +286,8 @@ Reading the output:
                  their odds are measured at any distance, never
                  ev=0*. Chiitoitsu holds thirteen tiles, so each
                  pair it finds costs it a single, and it is
-                 credited tanyao, the flushes and honroutou only
-                 where they cost it no extra draw
+                 credited tanyao, the flushes, honroutou and
+                 tsuuiisou only where they cost it no extra draw
   yaku (N%)      a yaku a reading reaches without paying a draw
                  is reachable, not certain: 123m23m789p111s99s
                  is one tile from junchan and one tile from a
@@ -338,10 +339,11 @@ Reading the output:
                  menzen tsumo, ippatsu, ura
                  dora, double riichi and the situational yaku
                  (haitei, houtei, rinshan, chankan) are not
-                 counted; every yakuman but suuankou and kokushi
-                 is not modelled (kokushi is a single yakuman,
-                 its thirteen-sided wait included), nor are
-                 sankantsu or shousangen; sanankou
+                 counted; every yakuman but suuankou, kokushi,
+                 tsuuiisou and chinroutou is not modelled, and
+                 each of those is a single yakuman (kokushi's
+                 thirteen-sided wait included; two at once pay
+                 one); nor are sankantsu or shousangen; sanankou
                  and suuankou count only triplets already
                  complete in hand, since under ron a triplet the
                  winning tile completes is open (exact one tile
@@ -3297,12 +3299,14 @@ mod tests {
         // own: holding out for it keeps the same thirteen tiles
         // while accepting fewer of them, which is furiten. What
         // it is worth is in the readings that take it when it
-        // comes — including which tile brings it.
+        // comes — including which tile brings it. Chinroutou is
+        // a goal of its own: it gives up the 3m and the 7s, so
+        // it is a different thirteen tiles.
         let out = value_report(&["1113999m1117999s"]);
         assert_eq!(
             headings(&out),
             out.lines()
-                .filter(|l| l.starts_with("as it stands:"))
+                .filter(|l| l.starts_with("as it stands:") || l.starts_with("chinroutou: ~3m7s"))
                 .collect::<Vec<_>>(),
             "junchan is no goal of its own: {out}"
         );

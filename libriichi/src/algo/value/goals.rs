@@ -193,9 +193,9 @@ impl std::fmt::Display for YakuArgError {
             Self::Unknown(name) => write!(
                 f,
                 "unknown yaku: {name}. Known: tanyao, pinfu, chanta, junchan, \
-                 toitoi, honroutou, honitsu, chinitsu and ittsu (optionally with a suit, as \
-                 honitsu(s)), yakuhai (or yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), \
-                 doukou(1-9), iipeiko (or iipeiko(123m)), chiitoitsu and kokushi"
+                 toitoi, honroutou, tsuuiisou, chinroutou, honitsu, chinitsu and \
+                 ittsu (optionally with a suit, as honitsu(s)), yakuhai (or \
+                 yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), doukou(1-9), iipeiko (or iipeiko(123m)), chiitoitsu and kokushi"
             ),
             Self::ScoresNothing { name, needs_closed } => {
                 let why = if *needs_closed {

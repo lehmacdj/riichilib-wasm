@@ -8,7 +8,7 @@ use super::goals::Goal;
 use super::price::{Price, Pricing, Split, chain_split, count_aka, outcome};
 use crate::algo::forms::{Form, FormReading, FormShape};
 use crate::algo::structure::{Draws, shape_completion, tiles_of};
-use crate::algo::yaku::{Yaku, count_dora, points, points_at};
+use crate::algo::yaku::{Yaku, count_dora, credit_outcome, points, points_at};
 
 /// The goal of reading `tehai` as `yaku`'s form, or `None` when it
 /// is out of reach.
@@ -64,7 +64,8 @@ fn form_odds(form: Form, counts: &[u8; 34], live: &[u8; 34], draws: Draws) -> f6
 ///
 /// Kokushi is a yakuman and nothing else. Chiitoitsu carries the
 /// yaku that restrict tiles alone — tanyao, the flushes,
-/// honroutou — and, as a standard reading does, only those it
+/// honroutou, tsuuiisou, which as a yakuman is then the whole
+/// credit — and, as a standard reading does, only those it
 /// reaches without an extra draw: the hand restricted to their
 /// tiles is no further from seven pairs. Its completions then
 /// divide between them as a standard reading's do
@@ -101,8 +102,7 @@ pub(super) fn form_price(
                 .into_iter()
                 .map(|(mut set, share)| {
                     set.push(Yaku::Chiitoitsu);
-                    set.sort_unstable();
-                    outcome(set, share, ctx, dora, aka)
+                    outcome(credit_outcome(&set, 0), share, ctx, dora, aka)
                 })
                 .collect();
             outcomes.sort_by(|a, b| b.points.cmp(&a.points));

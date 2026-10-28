@@ -89,6 +89,13 @@ pub enum Yaku {
     /// each. In four mentsu and a pair that is all triplets, so
     /// it always comes with toitoi.
     Honroutou,
+    /// Tsuuiisou: honors only. A yakuman, in four mentsu and a
+    /// pair or as seven honor pairs.
+    Tsuuiisou,
+    /// Chinroutou: terminals only. A yakuman, and only ever four
+    /// triplets and a pair: six terminal kinds are too few for
+    /// seven pairs.
+    Chinroutou,
     /// All runs, a pair that scores no yakuhai, and a two-sided
     /// wait. The wait is only known one draw from home, so
     /// further out pinfu is credited on its blocks alone.
@@ -198,6 +205,8 @@ impl Yaku {
                 Self::Pinfu,
                 Self::Toitoi,
                 Self::Honroutou,
+                Self::Tsuuiisou,
+                Self::Chinroutou,
             ])
             .chain((0..3).map(Self::Ittsu))
             .chain((0..7).map(Self::Sanshoku))
@@ -245,6 +254,8 @@ impl Yaku {
             Self::Junchan => "junchan".to_owned(),
             Self::Toitoi => "toitoi".to_owned(),
             Self::Honroutou => "honroutou".to_owned(),
+            Self::Tsuuiisou => "tsuuiisou".to_owned(),
+            Self::Chinroutou => "chinroutou".to_owned(),
             Self::Pinfu => "pinfu".to_owned(),
             Self::Ittsu(s) => format!("ittsu({})", SUITS[s as usize]),
             Self::Sanshoku(n) => format!("sanshoku({}{}{})", n + 1, n + 2, n + 3),
@@ -271,6 +282,8 @@ impl Yaku {
             "junchan" => return Some(vec![Self::Junchan]),
             "toitoi" => return Some(vec![Self::Toitoi]),
             "honroutou" => return Some(vec![Self::Honroutou]),
+            "tsuuiisou" => return Some(vec![Self::Tsuuiisou]),
+            "chinroutou" => return Some(vec![Self::Chinroutou]),
             "kokushi" => return Some(vec![Self::Kokushi]),
             "chiitoitsu" => return Some(vec![Self::Chiitoitsu]),
             "pinfu" => return Some(vec![Self::Pinfu]),
@@ -344,6 +357,8 @@ impl Yaku {
             Self::Honitsu(s) => tile >= 27 || suit == s,
             Self::Chinitsu(s) => tile < 27 && suit == s,
             Self::Honroutou => tile >= 27 || num % 8 == 0,
+            Self::Tsuuiisou => tile >= 27,
+            Self::Chinroutou => tile < 27 && num % 8 == 0,
             // Yakuhai and chanta constrain which *blocks* may
             // be built, not which tiles may be held, so neither
             // forbids a tile outright; see
@@ -666,7 +681,7 @@ impl Yaku {
             Self::Kokushi => 13 * u8::from(ctx.closed),
             // A yakuman is priced at the han that reach the
             // yakuman limit; see [`Yaku::yakuman`].
-            Self::Suuankou => 13,
+            Self::Suuankou | Self::Tsuuiisou | Self::Chinroutou => 13,
         }
     }
 
@@ -730,9 +745,9 @@ impl Yaku {
     ///
     /// A set is credited with this yaku only where the reading
     /// cannot just as freely finish as each of those hands. The
-    /// hand it finishes as instead is one this module does not
-    /// model, or one credited apart — a yakuman, or honroutou —
-    /// so dropping the credit keeps the price a floor.
+    /// hand it finishes as instead is credited apart — tsuuiisou
+    /// and chinroutou are yaku of their own, honroutou too — so
+    /// dropping the credit loses nothing.
     pub(crate) fn degenerate(self) -> Vec<Vec<Self>> {
         match self {
             Self::Honitsu(s) => vec![vec![Self::Honitsu((s + 1) % 3)]],
@@ -777,7 +792,10 @@ impl Yaku {
     /// Whether this is a yakuman: it pays the limit by itself,
     /// and nothing else in the hand is counted beside it.
     pub const fn yakuman(self) -> bool {
-        matches!(self, Self::Suuankou | Self::Kokushi)
+        matches!(
+            self,
+            Self::Suuankou | Self::Kokushi | Self::Tsuuiisou | Self::Chinroutou
+        )
     }
 
     /// The irregular form this yaku is, for the two that are one.
@@ -794,7 +812,12 @@ impl Yaku {
     pub const fn tile_mask(self) -> bool {
         matches!(
             self,
-            Self::Tanyao | Self::Honitsu(_) | Self::Chinitsu(_) | Self::Honroutou
+            Self::Tanyao
+                | Self::Honitsu(_)
+                | Self::Chinitsu(_)
+                | Self::Honroutou
+                | Self::Tsuuiisou
+                | Self::Chinroutou
         )
     }
 }
@@ -1304,16 +1327,22 @@ pub fn two_sided_win(counts: &[u8; 34], share: (u8, u8), tile: u8) -> bool {
 /// reading lands and the triplets it holds concealed
 /// ([`concealed_triplets`]): two iipeiko are one ryanpeiko,
 /// three concealed triplets add sanankou, and four are a
-/// suuankou, which replaces everything else.
+/// suuankou. A yakuman replaces every yaku that is not one, as
+/// agari reports it: tsuuiisou is not also toitoi and yakuhai.
 ///
 /// Four concealed triplets in a complete reading can only be won
 /// on the pair, since every triplet was complete before the
 /// winning tile: that is the tanki wait suuankou asks for on ron.
 pub fn credit_outcome(set: &[Yaku], concealed: u8) -> Vec<Yaku> {
-    if concealed >= 4 {
-        return vec![Yaku::Suuankou];
-    }
     let mut res: Vec<Yaku> = set.to_vec();
+    if concealed >= 4 {
+        res.push(Yaku::Suuankou);
+    }
+    if res.iter().any(|y| y.yakuman()) {
+        res.retain(|y| y.yakuman());
+        res.sort_unstable();
+        return res;
+    }
     if res.iter().filter(|y| matches!(y, Yaku::Iipeiko(_))).count() >= 2 {
         res.retain(|y| !matches!(y, Yaku::Iipeiko(_)));
         res.push(Yaku::Ryanpeiko);
@@ -3604,9 +3633,9 @@ mod tests {
     #[test]
     fn an_all_honor_reading_is_no_flush() {
         // 111z 222z 333z 555z 66z holds no suited tile, so it is
-        // a honitsu in no suit — tsuuiisou, which is not
-        // modelled — rather than a honitsu in all three, which
-        // is what the three tile masks each say on their own.
+        // a honitsu in no suit — tsuuiisou — rather than a
+        // honitsu in all three, which is what the three tile
+        // masks each say on their own.
         let cells = reading(&[
             ("111z", 1, 0),
             ("222z", 1, 0),
@@ -3622,8 +3651,11 @@ mod tests {
             "{got:?}"
         );
         assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        assert!(got.contains(&Yaku::Tsuuiisou), "{got:?}");
         // Nor is it honroutou: with no terminal it is tsuuiisou.
         assert!(!got.contains(&Yaku::Honroutou), "{got:?}");
+        // And the yakuman is the whole credit, as agari has it.
+        assert_eq!(credit_outcome(&got, 0), vec![Yaku::Tsuuiisou]);
         // One manzu triplet makes it the manzu honitsu, and only
         // that one.
         let cells = reading(&[
@@ -3672,6 +3704,7 @@ mod tests {
         assert!(!got.contains(&Yaku::Junchan), "{got:?}");
         assert!(!got.contains(&Yaku::Honroutou), "{got:?}");
         assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        assert!(got.contains(&Yaku::Chinroutou), "{got:?}");
         // Swap a triplet for a run and it is chanta again.
         let cells = reading(&[
             ("123m", 1, 0),
@@ -3693,27 +3726,36 @@ mod tests {
         // pricer credits must be no more than agari scores the
         // same hand, less the yaku the pricer does not model:
         // the price is a floor. The pools lean toward flushes
-        // and terminal hands, where the masks admit the most.
+        // and terminal hands, where the masks admit the most,
+        // and include honors alone and terminals alone, so that
+        // tsuuiisou and chinroutou are landed and checked too.
         use crate::algo::agari::{Agari, AgariCalculator};
         let ctx = Context {
             closed: true,
             seat: Some(28),
             round: Some(27),
         };
-        let pools: [Vec<u8>; 4] = [
+        let terminals = [0, 8, 9, 17, 18, 26];
+        let pools: [Vec<u8>; 6] = [
             (0..34).collect(),
             (0..9).chain(27..34).collect(),
-            [0, 8, 9, 17, 18, 26].into_iter().chain(27..34).collect(),
+            terminals.into_iter().chain(27..34).collect(),
             (0..27).collect(),
+            (27..34).collect(),
+            terminals.to_vec(),
         ];
         let mut rng = Lcg(0x5eed);
         let mut pricer = Pricer::new(ctx, &[4; 34]);
-        for _ in 0..3000 {
-            let pool = &pools[(rng.next() % 4) as usize];
+        let mut landed = [0; 2];
+        for _ in 0..4000 {
+            let at = (rng.next() % 6) as usize;
+            let pool = &pools[at];
             let mut pick = || pool[rng.next() as usize % pool.len()];
             let mut blocks: Vec<Cell> = Vec::new();
             for share in [(1, 0), (1, 0), (1, 0), (1, 0), (0, 1)] {
-                let (t, run) = (pick(), pick() % 2 == 0);
+                // A run would take the terminals pool out of
+                // terminals, so it builds triplets alone.
+                let (t, run) = (pick(), at != 5 && pick() % 2 == 0);
                 let mut want = [0_u8; 34];
                 if share.1 == 1 {
                     want[t as usize] = 2;
@@ -3756,6 +3798,9 @@ mod tests {
                         set.retain(|&y| y != Yaku::Pinfu);
                     }
                     let credited = credit_outcome(&set, concealed_triplets(&before));
+                    for (n, yakuman) in [Yaku::Tsuuiisou, Yaku::Chinroutou].iter().enumerate() {
+                        landed[n] += usize::from(credited.contains(yakuman));
+                    }
                     let han: u8 = credited.iter().map(|y| y.han(ctx)).sum();
                     let calc = AgariCalculator {
                         tehai: &counts,
@@ -3782,5 +3827,6 @@ mod tests {
                 }
             }
         }
+        assert!(landed.iter().all(|&n| n > 0), "{landed:?}");
     }
 }

@@ -842,6 +842,120 @@ fn chiitoitsu_is_credited_only_the_yaku_it_reaches_with_no_extra_draw() {
 }
 
 #[test]
+fn honors_alone_are_tsuuiisou_a_single_yakuman() {
+    // A shanpon on two honor pairs: whichever comes, it is
+    // tsuuiisou, and the yakuman is the whole credit — no riichi,
+    // no toitoi, no sanankou beside it, as agari reports it.
+    let best = best_outcome("111z222z333z44z55z");
+    assert_eq!(best.yaku, [Yaku::Tsuuiisou]);
+    assert_eq!((best.points, best.dora), (32000, 0));
+    // Won on the pair, four concealed honor triplets are
+    // suuankou too. Agari scores two yakuman; the price is one,
+    // as every yakuman here is.
+    let tanki = best_outcome("111222333444z5z");
+    assert_eq!(tanki.yaku, [Yaku::Tsuuiisou, Yaku::Suuankou]);
+    assert_eq!(tanki.points, 32000);
+    // Seven honor pairs are tsuuiisou as well, through the
+    // chiitoitsu chain as honroutou is.
+    let goals = goals("112233445566z7z", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = &ranked.goals[0];
+    assert_eq!(chiitoitsu.goal.yaku, Some(Yaku::Chiitoitsu));
+    assert_eq!(chiitoitsu.goal.distance, 1);
+    let outcomes = &chiitoitsu.price.outcomes;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        (outcomes[0].yaku.as_slice(), outcomes[0].points),
+        (&[Yaku::Tsuuiisou][..], 32000)
+    );
+}
+
+#[test]
+fn terminals_alone_are_chinroutou() {
+    let best = best_outcome("111999m111p99s11s");
+    assert_eq!(best.yaku, [Yaku::Chinroutou]);
+    assert_eq!(best.points, 32000);
+    // Six terminal kinds are too few for seven pairs.
+    let tehai = hand("11m99m11p99p11s99s1z").unwrap();
+    let live = Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON).live;
+    let ctx = closed_in(None, None, true);
+    assert_eq!(Yaku::Chinroutou.distance(ctx, &tehai, &live, 4, 1), Some(4));
+    let goals = goals("11m99m11p99p11s99s1z", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    assert!(
+        chiitoitsu
+            .price
+            .outcomes
+            .iter()
+            .all(|o| !o.yaku.contains(&Yaku::Chinroutou)),
+        "{:?}",
+        chiitoitsu.price.outcomes
+    );
+}
+
+#[test]
+fn honroutou_one_draw_from_chinroutou_is_priced_both_ways() {
+    // Four terminal triplets and an honor pair: the hand as it
+    // stands is honroutou, and swapping the 1z for a terminal
+    // pair is chinroutou, a line of its own a draw further out.
+    let goals = goals("111999m111p99s11z9p", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let plain = ranked.plain().unwrap();
+    let best = plain.price.best();
+    assert!(best.yaku.contains(&Yaku::Honroutou), "{:?}", best.yaku);
+    assert!(!best.yaku.contains(&Yaku::Chinroutou), "{:?}", best.yaku);
+    assert_eq!((best.han, best.points), (7, 12000));
+    let chinroutou = offered(&ranked, Yaku::Chinroutou).unwrap();
+    assert_eq!(chinroutou.goal.distance, 2);
+    assert_eq!(chinroutou.goal.cut, tiles("11z"));
+    let outcomes = &chinroutou.price.outcomes;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        (outcomes[0].yaku.as_slice(), outcomes[0].points),
+        (&[Yaku::Chinroutou][..], 32000)
+    );
+    // Slower, so less likely, and worth enough to be shown.
+    assert!(chinroutou.price.odds < plain.price.odds);
+    assert!(chinroutou.ev() > 1000., "{}", chinroutou.ev());
+}
+
+#[test]
+fn an_all_honor_hand_far_from_tenpai_is_measured_where_it_can_be() {
+    // Four honor pairs and three singles: tsuuiisou is five
+    // tiles out, too far to measure, while seven pairs is
+    // measured and finishes as tsuuiisou about half the time.
+    let goals = goals("1234567z1234z59m", &[]);
+    let tsuuiisou = goals
+        .goals
+        .iter()
+        .find(|g| g.yaku == Some(Yaku::Tsuuiisou))
+        .unwrap();
+    assert_eq!(tsuuiisou.distance, 5);
+    assert_eq!(tsuuiisou.cut, tiles("59m"));
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    // The hand as it stands has unmeasured readings that keep
+    // the honors alone, so it lands tsuuiisou as surely as the
+    // goal would: the goal is no line of its own.
+    assert!(offered(&ranked, Yaku::Tsuuiisou).is_none());
+    let plain = ranked.plain().unwrap();
+    assert!(plain.readings.iter().any(|r| lands(r, Yaku::Tsuuiisou)));
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    let share: f64 = chiitoitsu
+        .price
+        .outcomes
+        .iter()
+        .filter(|o| o.yaku == [Yaku::Tsuuiisou])
+        .map(|o| o.share)
+        .sum();
+    assert!((0.3..0.7).contains(&share), "{share}");
+}
+
+#[test]
 fn a_chiitoitsu_tenpai_is_not_dominated_by_a_slower_reading_of_its_tiles() {
     // Standard readings of these thirteen tiles can take the 7z
     // too, three tiles further off; that does not make waiting
@@ -871,14 +985,15 @@ fn the_forms_are_goals_only_of_a_closed_hand() {
 fn a_goal_worth_under_the_least_is_not_offered_whatever_the_bar() {
     // No reading of the hand as it stands pays anything measured,
     // so the bar is the policy's least: chiitoitsu, measured at
-    // 1.12, clears half a point and not 1.2.
+    // 1.66 (its seven honours are tsuuiisou, a twentieth of the
+    // time), clears half a point and not 1.7.
     let hand = goals("13m24p579s1234567z", &[]);
     let valued = hand.value();
     let ranked = valued.ranked(&Policy::default());
     let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
-    assert!((1.0..1.2).contains(&chiitoitsu.ev()), "{}", chiitoitsu.ev());
+    assert!((1.6..1.7).contains(&chiitoitsu.ev()), "{}", chiitoitsu.ev());
     let strict = valued.ranked(&Policy {
-        least_ev: 1.2,
+        least_ev: 1.7,
         ..Policy::default()
     });
     assert!(offered(&strict, Yaku::Chiitoitsu).is_none());
