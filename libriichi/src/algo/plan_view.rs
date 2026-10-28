@@ -20,6 +20,12 @@ use super::structure::{
 use super::yaku::{Cell, Context, Yaku, count_dora};
 use std::collections::BTreeMap;
 
+/// What a node of a view is for, as its view's exact plans agree
+/// (see [`TreeOpts::roles`]): the share every plan keeping it
+/// gives it, `(0, 0)` where every plan cuts it, or `None` where
+/// the plans keeping it disagree.
+pub type Role = Option<(u8, u8)>;
+
 /// What decides which parts of a plan tree exist: the draws,
 /// and how much of the tree is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +157,33 @@ impl TreeOpts {
             plans.retain(|_| keep.next().unwrap_or(true));
         }
         per_view
+    }
+
+    /// The [`Role`] of each node of each of `views`, by the exact
+    /// plans of those views against `goals`, per view and node:
+    /// `None` also where the view has no plan, and 55s, the pair
+    /// in one plan and a mentsu seed in another, has none.
+    /// A plan cutting a node says nothing about what it is for
+    /// when kept. Upside plans don't count: a share reached only
+    /// by spending slack is not what the hand forces.
+    pub fn roles(self, views: &[&View], goals: &[(u8, u8)]) -> Vec<Vec<Role>> {
+        let exact = Self { budget: 0, ..self };
+        let per_view = exact.plans(views, goals);
+        views
+            .iter()
+            .zip(&per_view)
+            .map(|(view, plans)| {
+                (0..view.nodes.len())
+                    .map(|i| {
+                        let mut kept = plans.iter().map(|p| p.shares[i]).filter(|&s| s != (0, 0));
+                        match kept.next() {
+                            None => (!plans.is_empty()).then_some((0, 0)),
+                            Some(share) => kept.all(|s| s == share).then_some(share),
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -721,6 +754,71 @@ mod tests {
             }
         }
         out
+    }
+
+    /// What each node of each of `tg`'s shown views is for, by
+    /// the node's tiles.
+    fn roles_of(tg: &TileGroup, t: TreeOpts) -> Vec<Vec<(Vec<u8>, Role)>> {
+        let views = t.shown_views(tg, None);
+        views
+            .iter()
+            .zip(t.roles(&views, &tg.goals))
+            .map(|(view, roles)| {
+                view.nodes
+                    .iter()
+                    .map(|n| match n {
+                        Node::Group(sub) => sub.tiles.clone(),
+                        Node::Block(b) => b.tiles(),
+                        Node::Class(tiles) => tiles.clone(),
+                    })
+                    .zip(roles)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_role_is_what_every_plan_keeping_the_node_agrees_on() {
+        let tiles = |s: &str| crate::algo::structure::tiles_of(&hand(s).unwrap());
+        let (root, t) = tree("2355779s123m456p1z");
+        let roles = roles_of(&root, t);
+        let [view] = roles.as_slice() else {
+            panic!("{roles:?}")
+        };
+        let role = |s: &str| {
+            view.iter()
+                .find(|(held, _)| *held == tiles(s))
+                .unwrap_or_else(|| panic!("{s} in {view:?}"))
+                .1
+        };
+        // A complete mentsu and a taatsu every plan reads as one.
+        assert_eq!(role("123m"), Some((1, 0)));
+        assert_eq!(role("23s"), Some((1, 0)));
+        // The pair of one plan and a mentsu seed of another.
+        assert_eq!(role("55s"), None);
+        // Every plan throws it.
+        assert_eq!(role("1z"), Some((0, 0)));
+
+        let Some(Node::Group(sub)) = root.views[0]
+            .nodes
+            .iter()
+            .find(|n| matches!(n, Node::Group(g) if g.tiles == tiles("779s")))
+        else {
+            panic!("no 779s group")
+        };
+        let roles = roles_of(sub, t);
+        // View 1 keeps 79s for a mentsu; View 2 keeps 77s as
+        // the pair for one goal and a mentsu seed for the other.
+        let kanchan = roles
+            .iter()
+            .flatten()
+            .find(|(held, _)| *held == tiles("79s"));
+        assert_eq!(kanchan.map(|r| r.1), Some(Some((1, 0))), "{roles:?}");
+        let pair = roles
+            .iter()
+            .flatten()
+            .find(|(held, _)| *held == tiles("77s"));
+        assert_eq!(pair.map(|r| r.1), Some(None), "{roles:?}");
     }
 
     fn is_taatsu(node: &Node) -> bool {

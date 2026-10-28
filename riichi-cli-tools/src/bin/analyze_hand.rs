@@ -1,7 +1,8 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use riichi::algo::plan_view::{
-    TreeOpts, committed_single_block, fold_interchangeable, group_holds, plain_role, upside_plans,
+    Role, TreeOpts, committed_single_block, fold_interchangeable, group_holds, plain_role,
+    upside_plans,
 };
 use riichi::algo::shanten;
 use riichi::algo::structure::{
@@ -38,9 +39,15 @@ Reading the output:
                    cut one of its tiles, unless the hand must
                    throw a tile before it draws and nothing else
                    is cut: then {4m} ~6m names that discard)
-    5m             lone tile claiming no target (uncommitted
-                   contexts only)
+    5m 55m 46m     a block claiming no target: in shape mode,
+                   one the plans keeping it put to different
+                   targets (55m the pair in one, a mentsu seed
+                   in another)
     ~46m ~5m       cut: tiles contributing nothing
+  In shape mode, which commits nothing, a bracket is the target
+  every plan of the view that keeps the block agrees on, and ~
+  marks a block or group every plan cuts; lone tiles a plan cannot tell
+  apart are bare unless every plan cuts them all.
     (3m+24m)       under --value, a block a yaku reading has
                    pinned to one completion: the tiles held, then
                    + and the tiles still to draw. Written only
@@ -78,8 +85,9 @@ Reading the output:
                  only when it has more than one share; otherwise
                  it reads as a plain block. In shape mode every
                  unfinished block (a taatsu, or a group's lone
-                 tile with a share) shows its uke/imp; finished
-                 blocks show nothing extra.
+                 tile with a share) shows its uke/imp unless
+                 every plan cuts it; finished blocks show
+                 nothing extra.
   goals cut|2m|2m+1p:1
                  valid (mentsu, pair) shares this group may contribute
                  to its parent; several can be optimal simultaneously.
@@ -143,7 +151,9 @@ Reading the output:
                  and classes never unfold. --mode=shape omits plans and follows
                  the shapes instead: each group renders once with
                  all of its views uncommitted — the structural
-                 complement to the plan tree — and each View
+                 complement to the plan tree, bracketing each
+                 block by the role its view's plans agree on
+                 (see above) — and each View
                  header names the shares that view serves,
                  written as in the goals list (View 2 (1p|1m:1)). Under --value it is
                  that same tree with every goal the list would
@@ -1100,10 +1110,11 @@ fn render_shape_goal(
                 opts,
                 None,
                 None,
+                None,
                 &Attached::NONE,
             );
         } else {
-            let views = opts.tree.goal_views(root);
+            let views = with_roles(&opts.tree.goal_views(root), &root.goals, opts);
             render_views(out, root, &views, indent_level, opts, &Attached::NONE);
         }
         return;
@@ -1215,6 +1226,7 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
         root,
         0,
         opts,
+        None,
         None,
         None,
         &Attached {
@@ -1493,7 +1505,7 @@ fn main() {
         }
     }
     let Some(goals) = goals else {
-        render_group(&mut out, root, 0, opts, None, None, &Attached::NONE);
+        render_group(&mut out, root, 0, opts, None, None, None, &Attached::NONE);
         print!("{out}");
         return;
     };
@@ -1747,12 +1759,18 @@ impl RowExtras<'_> {
     }
 }
 
+/// `role` is what the enclosing view's plans agree the group is
+/// for (see [`TreeOpts::roles`]), `None` where they disagree or
+/// there is no enclosing view; it brackets a group that is one
+/// block.
+#[allow(clippy::too_many_arguments)]
 fn render_group(
     out: &mut String,
     tg: &TileGroup,
     indent_level: usize,
     opts: RenderOpts,
     committed: Option<(u8, u8)>,
+    role: Role,
     price: Option<&PriceCtx>,
     attach: &Attached,
 ) {
@@ -1780,12 +1798,12 @@ fn render_group(
     if let [view] = views[..]
         && let [Node::Block(b)] = view.nodes.as_slice()
     {
-        // Plan mode reads an uncommitted group with a single
-        // goal — the root — as committed to it, so a lone tile
-        // there wears its target's brackets like any plan cell.
+        // An uncommitted group with a single goal — the root —
+        // is read as committed to it, so a lone tile there wears
+        // its target's brackets like any plan cell.
         let role = match (committed, &tg.goals[..]) {
-            (None, &[goal]) if opts.mode == Mode::Plan => Some(goal),
-            _ => committed,
+            (Some(share), _) | (None, &[share]) => Some(share),
+            (None, _) => role,
         };
         aka::begin_plain_line();
         let token = format_block_token(b, role);
@@ -1825,22 +1843,38 @@ fn render_group(
         return;
     }
 
-    let mut views = views;
+    let mut views = with_roles(&views, &tg.goals, opts);
     // The extra readings the hung goals bring: ways to
     // interpret these tiles that only make sense once the rest
     // of the hand is thrown away, so they belong beside the
-    // group's own views rather than under a heading.
+    // group's own views rather than under a heading. Their
+    // roles are read against the goal that brings them.
     for sub in attach.goals.iter().filter(|sg| sg.tiles == tg.tiles) {
         let Some(root) = sub.goal.root.as_ref() else {
             continue;
         };
-        for view in opts.tree.goal_views(root) {
-            if !views.iter().any(|had| had.nodes == view.nodes) {
-                views.push(view);
+        let theirs = with_roles(&opts.tree.goal_views(root), &root.goals, opts);
+        for (view, roles) in theirs {
+            if !views.iter().any(|(had, _)| had.nodes == view.nodes) {
+                views.push((view, roles));
             }
         }
     }
     render_views(out, tg, &views, indent_level, opts, attach);
+}
+
+/// Each of `views` with what its nodes are for against `goals`
+/// (see [`TreeOpts::roles`]).
+fn with_roles<'a>(
+    views: &[&'a View],
+    goals: &[(u8, u8)],
+    opts: RenderOpts,
+) -> Vec<(&'a View, Vec<Role>)> {
+    views
+        .iter()
+        .copied()
+        .zip(opts.tree.roles(views, goals))
+        .collect()
 }
 
 /// A group's visible views, uncommitted: the structural
@@ -1850,18 +1884,18 @@ fn render_group(
 fn render_views(
     out: &mut String,
     tg: &TileGroup,
-    views: &[&View],
+    views: &[(&View, Vec<Role>)],
     indent_level: usize,
     opts: RenderOpts,
     attach: &Attached,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
-    if let [view] = views {
-        render_nodes(out, &view.nodes, indent_level + 1, opts, attach);
+    if let [(view, roles)] = views {
+        render_nodes(out, &view.nodes, roles, indent_level + 1, opts, attach);
         return;
     }
     let counts = counts_of(&tg.tiles);
-    for (i, view) in views.iter().enumerate() {
+    for (i, (view, roles)) in views.iter().enumerate() {
         let serves: Vec<String> = view
             .goals
             .iter()
@@ -1885,7 +1919,7 @@ fn render_views(
             serves.join("|"),
             format_acceptance("uke", &view.acceptance, view.acceptance_count, opts.color),
         );
-        render_nodes(out, &view.nodes, indent_level + 2, opts, attach);
+        render_nodes(out, &view.nodes, roles, indent_level + 2, opts, attach);
     }
 }
 
@@ -1918,7 +1952,8 @@ fn render_group_plans(
     let (per_view, exact) = scored_plans(views, goals, opts.tree, price);
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
-            render_nodes(out, &v.nodes, indent_level, opts, &Attached::NONE);
+            let roles = vec![None; v.nodes.len()];
+            render_nodes(out, &v.nodes, &roles, indent_level, opts, &Attached::NONE);
         }
         return;
     }
@@ -2105,6 +2140,7 @@ fn render_plan_row(
             indent_level + 1,
             child_opts,
             Some(sub.share),
+            None,
             sub.price.as_ref(),
             &Attached::NONE,
         );
@@ -2196,11 +2232,13 @@ fn committed_stats(tg: &TileGroup, share: (u8, u8), opts: RenderOpts) -> String 
     )
 }
 
-/// Renders a view's nodes: consecutive blocks are coalesced
-/// onto shared lines while nested groups recurse.
+/// Renders a view's nodes, each bracketed by its role (see
+/// [`TreeOpts::roles`]): consecutive blocks are coalesced onto
+/// shared lines while nested groups recurse.
 fn render_nodes(
     out: &mut String,
     nodes: &[Node],
+    roles: &[Role],
     indent_level: usize,
     opts: RenderOpts,
     attach: &Attached,
@@ -2224,20 +2262,38 @@ fn render_nodes(
             let _ = writeln!(out, "{indent}{token}  {stats}");
         }
     };
-    for node in nodes {
+    for (node, &role) in nodes.iter().zip(roles) {
         // A token is formatted knowing whether it starts a line,
         // which a finished block shares with its neighbours and
         // a block with stats has to itself.
+        let cut = role == Some((0, 0));
         match node {
             Node::Block(b) => {
-                let stats = block_stats(b, opts);
+                let stats = if cut {
+                    String::new()
+                } else {
+                    block_stats(b, opts)
+                };
                 if pending.is_empty() || !stats.is_empty() {
                     aka::begin_plain_line();
                 }
-                block(out, &mut pending, format_block_token(b, None), stats);
+                block(out, &mut pending, format_block_token(b, role), stats);
             }
-            // Uncommitted, a class is just its lone tiles.
-            Node::Class(tiles) => pending.extend(tiles.iter().map(|&t| format_tiles(&[t]))),
+            // Uncommitted, a class is just its lone tiles: cut
+            // where every plan cuts it, and otherwise bare, since
+            // a share of one of them says nothing of the rest.
+            Node::Class(tiles) => pending.extend(
+                tiles
+                    .iter()
+                    .map(|&t| format!("{}{}", if cut { "~" } else { "" }, format_tiles(&[t]))),
+            ),
+            // A group every plan cuts is its tiles, cut.
+            Node::Group(sub) if cut => {
+                if pending.is_empty() {
+                    aka::begin_plain_line();
+                }
+                pending.push(format!("~{}", token_tiles(&sub.tiles, true)));
+            }
             Node::Group(sub) => {
                 if pending.is_empty() {
                     aka::begin_plain_line();
@@ -2247,7 +2303,7 @@ fn render_nodes(
                     continue;
                 }
                 flush(out, &mut pending);
-                render_group(out, sub, indent_level, opts, None, None, attach);
+                render_group(out, sub, indent_level, opts, None, role, None, attach);
             }
         }
     }
@@ -2331,7 +2387,7 @@ fn plain_block_token(
     } else {
         format_stats(&tg.stats, opts.color)
     };
-    Some((format_block_token(b, None), stats))
+    Some((format_block_token(b, Some(goal)), stats))
 }
 
 fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &Attached) -> String {
@@ -2619,35 +2675,23 @@ fn tile_to_info(tile: u8) -> (u8, &'static str) {
     }
 }
 
-/// A block committed to `role` (None = uncommitted). Brackets
-/// name the target — square/round work toward a mentsu,
-/// angle/curly toward a pair; straight brackets are complete,
-/// curved ones still forming — so the share and its distance
-/// are implied by the token alone. A cut block is unbracketed
-/// behind '~'; an uncommitted lone tile is bare, having no
-/// target to claim.
+/// A block committed to `role`, or with `None` one whose target
+/// is open. Brackets name the target — square/round work toward
+/// a mentsu, angle/curly toward a pair; straight brackets are
+/// complete, curved ones still forming — so the share and its
+/// distance are implied by the token alone. A cut block is
+/// unbracketed behind '~'; an open block is bare, claiming no
+/// target, unless it is a complete mentsu, which can be nothing
+/// else.
 fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
     let tiles = token_tiles(&block.tiles(), role == Some((0, 0)));
-    if role == Some((0, 0)) {
-        return format!("~{tiles}");
-    }
-    let pair_target = match role {
-        Some(share) => share == (0, 1),
-        None => matches!(block, Block::Pair(_)),
-    };
-    match block {
-        Block::Shuntsu(_) | Block::Kotsu(_) => format!("[{tiles}]"),
-        Block::Pair(_) if pair_target => format!("<{tiles}>"),
-        Block::Pair(_) => format!("({tiles})"),
-        Block::Ryanmen(..) | Block::Kanchan(..) | Block::Penchan(..) | Block::Isolated(_) => {
-            if pair_target {
-                format!("{{{tiles}}}")
-            } else if role.is_none() && matches!(block, Block::Isolated(_)) {
-                tiles
-            } else {
-                format!("({tiles})")
-            }
-        }
+    match (block, role) {
+        (_, Some((0, 0))) => format!("~{tiles}"),
+        (Block::Shuntsu(_) | Block::Kotsu(_), _) => format!("[{tiles}]"),
+        (_, None) => tiles,
+        (Block::Pair(_), Some((0, 1))) => format!("<{tiles}>"),
+        (_, Some((0, 1))) => format!("{{{tiles}}}"),
+        (_, Some(_)) => format!("({tiles})"),
     }
 }
 
@@ -3539,7 +3583,7 @@ mod tests {
         let mut out = String::new();
         let opts = test_opts(&tehai, all_views, mode, slack, Score::default());
         let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, slack, opts.tree.draws);
-        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
+        render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
         out
     }
 
@@ -3548,7 +3592,7 @@ mod tests {
         let mut out = String::new();
         let opts = test_opts(&tehai, false, Mode::Plan, 0, score);
         let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, 0, opts.tree.draws);
-        render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
+        render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
         out
     }
 
@@ -3774,7 +3818,7 @@ mod tests {
             "output:\n{out}"
         );
         assert!(
-            collapsed.contains("<77p> goals cut|1p|1m:1"),
+            collapsed.contains("77p goals cut|1p|1m:1"),
             "output:\n{out}"
         );
         assert!(!out.contains("Group: 34m"), "output:\n{out}");
@@ -3790,8 +3834,8 @@ mod tests {
     #[test]
     fn cut_only_views_are_hidden_by_default() {
         let out = render("34789m77p2355779s", 4, 1);
-        assert!(!out.contains("3m 4m"), "output:\n{out}");
-        assert!(!out.contains("7p 7p"), "output:\n{out}");
+        assert!(!out.contains("~3m ~4m"), "output:\n{out}");
+        assert!(!out.contains("~7p ~7p"), "output:\n{out}");
         // Complete plans legitimately show uke=-, but no
         // remaining view should (those were all cut-only).
         assert!(!out.contains("View 1  uke=-"), "output:\n{out}");
@@ -3805,8 +3849,9 @@ mod tests {
         );
 
         let all = render_opts("34789m77p2355779s", 4, 1, true, Mode::Shape);
-        assert!(all.contains("3m 4m"), "output:\n{all}");
-        assert!(all.contains("7p 7p"), "output:\n{all}");
+        // A view serving only the cut cuts every tile.
+        assert!(all.contains("~3m ~4m"), "output:\n{all}");
+        assert!(all.contains("~7p ~7p"), "output:\n{all}");
     }
 
     #[test]
@@ -3909,7 +3954,7 @@ mod tests {
             opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(turn));
             let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws);
             let mut out = String::new();
-            render_group(&mut out, &root, 0, opts, None, None, &Attached::NONE);
+            render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
             out
         };
         // Two draws left: every plan needs two tiles, and can.
@@ -3948,6 +3993,25 @@ mod tests {
         let out = render_slack("2355779s123m456p1z", 4, 1, false, Mode::Shape, 0);
         assert!(out.contains("View 1 (1m:1)  uke=8s×4"), "{out}");
         assert!(out.contains("View 2 (1p|1m:1)  uke=7s×2"), "{out}");
+    }
+
+    #[test]
+    fn shape_mode_brackets_only_the_role_every_plan_agrees_on() {
+        let out = render_slack("2355779s123m456p1z", 4, 1, false, Mode::Shape, 0);
+        let collapsed = collapse(&out);
+        // 23s is a mentsu seed whenever it is kept; 55s is the
+        // pair in one plan and a mentsu seed in another; every
+        // plan throws 1z.
+        assert!(collapsed.contains("\n(23s) uke=14s×8"), "{out}");
+        assert!(collapsed.contains("\n55s\n"), "{out}");
+        assert!(collapsed.ends_with("\n~1z"), "{out}");
+        // Within 779s: View 1 keeps 79s for a mentsu and throws
+        // 7s; View 2 keeps 77s as the pair or a mentsu seed.
+        assert!(
+            collapsed.contains("(79s) uke=8s×4 imp=5679s×11\n~7s"),
+            "{out}"
+        );
+        assert!(collapsed.contains("\n77s ~9s"), "{out}");
     }
 
     #[test]
@@ -4100,9 +4164,9 @@ mod tests {
     fn a_lone_root_tile_wears_its_target() {
         let out = render_opts("5m", 0, 1, false, Mode::Plan);
         assert!(out.starts_with("{5m}  goals 1p:1"), "output:\n{out}");
-        // Shape mode commits nothing, so the tile stays bare.
+        // So does shape mode's: its one goal is its tile's role.
         let out = render_opts("5m", 0, 1, false, Mode::Shape);
-        assert!(out.starts_with("5m  goals 1p:1"), "output:\n{out}");
+        assert!(out.starts_with("{5m}  goals 1p:1"), "output:\n{out}");
     }
 
     #[test]
