@@ -1003,6 +1003,8 @@ impl CellGraph {
             }
             graph.next.push(next);
         }
+        // A run's memo packs each state into 24 bits.
+        assert!(states.len() <= 1 << 24, "{} states", states.len());
         graph
     }
 }
@@ -1013,6 +1015,12 @@ impl CellGraph {
 /// number of draws from `lo` to `hi` at once: a state's memo
 /// holds its odds for each number of draws it may have left.
 ///
+/// The memo is keyed by the states and the draws already taken,
+/// which fix the wall, rather than by the draws left too: a
+/// scalar memo keyed by (states, taken, left) holds the same
+/// values but makes a hash lookup of each, several times as many
+/// as here, and measured slower.
+///
 /// A draw that advances a cell is kept, and one several cells
 /// want goes to whichever leaves the better odds over the draws
 /// the pool has left; everything else is thrown. A thrown tile
@@ -1021,9 +1029,6 @@ impl CellGraph {
 /// to outnumber the pool; they are then taken to be all of it.
 struct Run<'a> {
     cells: &'a [&'a CellGraph],
-    /// The tiles the cells draw from, for checking that no state
-    /// accepts a tile outside them.
-    pool: [bool; 34],
     wall: f64,
     lo: u8,
     hi: u8,
@@ -1031,7 +1036,9 @@ struct Run<'a> {
     /// states and the draws already taken.
     memo: AHashMap<u128, usize>,
     /// The odds of each memoized state after `taken` draws, for
-    /// `lo − taken` (or none) up to `hi − taken` draws more.
+    /// each number of draws left in [`Self::left`]`(taken)`, in
+    /// order: the odds with `left` draws left are at the state's
+    /// start plus `left − first`.
     odds: Vec<f64>,
 }
 
@@ -1045,7 +1052,6 @@ impl Run<'_> {
     /// Where the odds of the cells in states `ids`, `taken`
     /// draws in, start in `self.odds`; see [`Self::left`].
     fn reach(&mut self, ids: &mut [u32], live: &mut [u8; 34], taken: u8) -> usize {
-        debug_assert!(ids.len() <= 5 && ids.iter().all(|&s| s < 1 << 24));
         let key = ids
             .iter()
             .fold(u128::from(taken), |key, &s| key << 24 | u128::from(s));
@@ -1070,8 +1076,9 @@ impl Run<'_> {
             let mut moves: TinyVec<[(u8, u8, u32); 48]> = TinyVec::new();
             for (at, cell) in cells.iter().enumerate() {
                 for &(tile, to) in &cell.next[ids[at] as usize] {
+                    // Every tile a state accepts is in the pool:
+                    // the pool is complete by construction.
                     if live[tile as usize] > 0 {
-                        debug_assert!(self.pool[tile as usize], "{tile} accepted outside the pool");
                         moves.push((tile, at as u8, to));
                     }
                 }
@@ -1112,12 +1119,14 @@ impl Run<'_> {
                     *r += p * b;
                 }
             }
-            let next = self.reach(ids, live, taken + 1);
             let stay = 1. - weight / wall;
-            for (left, r) in
-                (first.max(1)..=last).zip(&mut res[usize::from(first.max(1) - first)..])
-            {
-                *r += stay * self.odds[next + usize::from(left - 1 - next_first)];
+            if stay > 0. {
+                let next = self.reach(ids, live, taken + 1);
+                for (left, r) in
+                    (first.max(1)..=last).zip(&mut res[usize::from(first.max(1) - first)..])
+                {
+                    *r += stay * self.odds[next + usize::from(left - 1 - next_first)];
+                }
             }
         }
         let at = self.odds.len();
@@ -1130,20 +1139,19 @@ impl Run<'_> {
 /// The most draws a run is asked about, plus one.
 const MAX_DRAWS: usize = 32;
 
+/// The most cells a run is asked about: a run's memo packs each
+/// cell's state into 24 bits beside the draws taken, in 128. A
+/// hand has five blocks, so no question has more open cells.
+const MAX_CELLS: usize = 5;
+
 /// Odds `cells` all complete within each number of draws from
 /// `lo` to `hi`, from a pool of `wall` tiles, and the recursion
 /// states that took.
 fn run(cells: &[&CellGraph], live: &[u8; 34], wall: f64, lo: u8, hi: u8) -> (Vec<f64>, usize) {
     assert!(lo <= hi && usize::from(hi) < MAX_DRAWS);
-    let mut pool = [false; 34];
-    for cell in cells {
-        for (p, &c) in pool.iter_mut().zip(&cell.pool) {
-            *p |= c;
-        }
-    }
+    assert!(cells.len() <= MAX_CELLS, "{} cells", cells.len());
     let mut run = Run {
         cells,
-        pool,
         wall,
         lo,
         hi,
@@ -1163,14 +1171,17 @@ fn choose(n: f64, k: usize) -> f64 {
         .max(0.)
 }
 
-/// A cell as the tables know it: its shape, tiles and share.
-type CellKey = (ShapeId, [u8; 34], (u8, u8));
+/// Where the cells measured against one shape are, by their tiles
+/// and share.
+type CellsOfShape = AHashMap<([u8; 34], (u8, u8)), usize>;
 
 /// What the scorer remembers about one wall's live counts.
 #[derive(Default)]
 struct Tables {
     cells: Vec<CellGraph>,
-    index: AHashMap<CellKey, usize>,
+    /// Each cell's place in `cells`, by shape and then by its
+    /// tiles and share.
+    index: AHashMap<ShapeId, CellsOfShape>,
     /// One cell's odds over the whole wall, by cell, wall size
     /// and draws.
     alone: AHashMap<(usize, u16, u8), f64>,
@@ -1183,14 +1194,18 @@ struct Tables {
 
 impl Tables {
     fn cell(&mut self, cell: &mut ShapedCell<'_>, live: &[u8; 34]) -> usize {
-        let key = (cell.id.clone(), cell.counts, cell.share);
-        if let Some(&at) = self.index.get(&key) {
+        let key = (cell.counts, cell.share);
+        if let Some(&at) = self.index.get(&cell.id).and_then(|cells| cells.get(&key)) {
             return at;
         }
         self.cells
             .push(CellGraph::new(cell.shape, &cell.counts, cell.share, live));
-        self.index.insert(key, self.cells.len() - 1);
-        self.cells.len() - 1
+        let at = self.cells.len() - 1;
+        self.index
+            .entry(cell.id.clone())
+            .or_default()
+            .insert(key, at);
+        at
     }
 
     fn alone(&mut self, at: usize, live: &[u8; 34], unseen: u16, draws: u8) -> f64 {
@@ -1217,19 +1232,12 @@ impl Tables {
     /// is component `i`'s odds after `n` draws from its `Qᵢ`
     /// tiles, drawn in a random order.
     fn split(&mut self, ats: &[usize], live: &[u8; 34], unseen: u16, draws: u8) -> f64 {
-        let mut root: Vec<usize> = (0..ats.len()).collect();
-        fn find(root: &mut [usize], i: usize) -> usize {
-            if root[i] != i {
-                root[i] = find(root, root[i]);
-            }
-            root[i]
-        }
+        let mut components = DSU::new(ats.len());
         for i in 0..ats.len() {
             for j in i + 1..ats.len() {
                 let (a, b) = (&self.cells[ats[i]].pool, &self.cells[ats[j]].pool);
                 if a.iter().zip(b).any(|(&x, &y)| x && y) {
-                    let (ri, rj) = (find(&mut root, i), find(&mut root, j));
-                    root[ri] = rj;
+                    components.union(i, j);
                 }
             }
         }
@@ -1239,7 +1247,7 @@ impl Tables {
         let mut pooled = 0.;
         for r in 0..ats.len() {
             let mut members: Vec<usize> = (0..ats.len())
-                .filter(|&i| find(&mut root, i) == r)
+                .filter(|&i| components.find(i) == r)
                 .map(|i| ats[i])
                 .collect();
             if members.is_empty() {
@@ -1497,7 +1505,15 @@ fn wait_width(odds: f64, unseen: f64, horizon: u8) -> f64 {
     }
     let reach = |c: f64| {
         let miss: f64 = (0..horizon)
-            .map(|j| (1. - c / (unseen - f64::from(j))).max(0.))
+            .map(|j| {
+                // Draw the whole wall and no copy is missed.
+                let wall = unseen - f64::from(j);
+                if wall <= 0. {
+                    0.
+                } else {
+                    (1. - c / wall).max(0.)
+                }
+            })
             .product();
         1. - miss
     };

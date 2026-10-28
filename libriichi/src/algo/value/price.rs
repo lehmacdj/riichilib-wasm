@@ -160,7 +160,11 @@ impl Outcome {
 /// asked to build. Kept because the same questions recur across
 /// every cell of every reading and because each shape's own
 /// cost tables stay warm inside it.
-type ShapeCache = HashMap<(Vec<Yaku>, Vec<[u8; 34]>), Option<ConstrainedShape>>;
+type ShapeCache = HashMap<ShapeKey, Option<ConstrainedShape>>;
+
+/// The yaku a cell's shape constrains it by, and the blocks it
+/// must supply.
+type ShapeKey = (Vec<Yaku>, Vec<[u8; 34]>);
 
 /// The working state that pricing a hand's readings shares
 /// between them: what credits a reading, the shapes its outcome
@@ -269,13 +273,13 @@ fn odds_landing(
             let Some(shape) = ConstrainedShape::of_block(&want, &live) else {
                 return 0.;
             };
-            asked.push((
-                ShapeId::Block(want),
-                cell.counts,
-                cell.share,
-                Some(shape),
-                None,
-            ));
+            asked.push(Asked {
+                id: ShapeId::Block(want),
+                counts: cell.counts,
+                share: cell.share,
+                shape: Some(shape),
+                cached: None,
+            });
             continue;
         }
         let mut counts = cell.counts;
@@ -284,6 +288,11 @@ fn odds_landing(
                 *held = 0;
             }
         }
+        // The cache is keyed by `rest` and the demands, not by the
+        // live counts a shape is built with — `live_for(set)`, the
+        // scorer's too. Sets with the same `rest` agree on those
+        // because what else they hold is anchored yaku, which
+        // forbid no tile.
         let key = (rest.clone(), demands.clone());
         let shape = valuer
             .shapes
@@ -294,30 +303,50 @@ fn odds_landing(
         } else {
             ShapeId::Plain
         };
-        asked.push((id, counts, cell.share, shape, Some(key)));
+        asked.push(Asked {
+            id,
+            counts,
+            share: cell.share,
+            shape,
+            cached: Some(key),
+        });
     }
-    let mut plain = vec![PlainShape; asked.len()];
-    let mut joint: Vec<ShapedCell<'_>> = asked
-        .iter_mut()
-        .zip(&mut plain)
-        .map(|((id, counts, share, shape, _), plain)| ShapedCell {
-            id: id.clone(),
-            shape: match shape {
-                Some(shape) => shape,
-                None => plain,
-            },
-            counts: *counts,
-            share: *share,
-        })
-        .collect();
-    let res = PlanScorer::new(&live, draws.unseen, draws.horizon).joint(&mut joint);
-    drop(joint);
-    for (_, _, _, shape, key) in asked {
-        if let Some(key) = key {
-            valuer.shapes.insert(key, shape);
+    let res = {
+        let mut plain = vec![PlainShape; asked.len()];
+        let mut joint: Vec<ShapedCell<'_>> = asked
+            .iter_mut()
+            .zip(&mut plain)
+            .map(|(cell, plain)| ShapedCell {
+                id: cell.id.clone(),
+                shape: match &mut cell.shape {
+                    Some(shape) => shape,
+                    None => plain,
+                },
+                counts: cell.counts,
+                share: cell.share,
+            })
+            .collect();
+        PlanScorer::new(&live, draws.unseen, draws.horizon).joint(&mut joint)
+    };
+    for cell in asked {
+        if let Some(key) = cell.cached {
+            valuer.shapes.insert(key, cell.shape);
         }
     }
     res
+}
+
+/// One cell of an outcome split's joint question.
+struct Asked {
+    id: ShapeId,
+    counts: [u8; 34],
+    share: (u8, u8),
+    /// What the cell is measured against; `None` for any blocks
+    /// at all.
+    shape: Option<ConstrainedShape>,
+    /// Where in the valuer's cache the shape goes back to, if it
+    /// came from there.
+    cached: Option<ShapeKey>,
 }
 
 /// How a reading's completions divide between the yaku they
