@@ -1,10 +1,13 @@
 //! The reading list's rules, asserted on data. The CLI's tests
 //! assert the same rules on rendered text.
 
+use super::price::combined_price;
 use super::readings::family_order;
 use super::*;
-use crate::algo::plan_view::TreeOpts;
-use crate::algo::structure::{DEFAULT_PLAN_HORIZON, Draws, ViewStyle, analyze_hand_slack};
+use crate::algo::plan_view::{FlatCell, TreeOpts, flatten_plan_cells, member_choices};
+use crate::algo::structure::{
+    DEFAULT_PLAN_HORIZON, Draws, Node, ViewStyle, analyze_hand_slack, tiles_of,
+};
 use crate::algo::yaku::{Context, Yaku};
 use crate::hand::hand;
 
@@ -22,27 +25,39 @@ fn goals_with_dora(hand_str: &str, yaku: &[&str], dora: &str) -> Goals {
 /// As [`goals`], with dora indicators, open or closed, with
 /// `horizon` draws left.
 fn goals_in(hand_str: &str, yaku: &[&str], dora: &str, closed: bool, horizon: u8) -> Goals {
-    goals_over(hand_str, yaku, dora, closed, horizon, false)
+    goals_over(
+        hand_str,
+        yaku,
+        dora,
+        closed_in(None, None, closed),
+        horizon,
+        false,
+    )
 }
 
-/// As [`goals_in`], the hand's tree folded as [`Goals::new`]
-/// folds it when `fold`.
+/// A context with these winds, closed or open.
+const fn closed_in(seat: Option<u8>, round: Option<u8>, closed: bool) -> Context {
+    Context {
+        closed,
+        seat,
+        round,
+    }
+}
+
+/// As [`goals_in`], in `ctx`, the hand's tree folded as
+/// [`Goals::new`] folds it when `fold`.
 fn goals_over(
     hand_str: &str,
     yaku: &[&str],
     dora: &str,
-    closed: bool,
+    ctx: Context,
     horizon: u8,
     fold: bool,
 ) -> Goals {
     let tehai = hand(hand_str).unwrap();
     let tree = TreeOpts::new(Draws::for_hand(&tehai, horizon), false, 0);
     let situation = Situation {
-        ctx: Context {
-            closed,
-            seat: None,
-            round: None,
-        },
+        ctx,
         dora_indicators: if dora.is_empty() {
             Vec::new()
         } else {
@@ -423,7 +438,7 @@ fn a_folded_class_is_compared_as_the_rows_it_folds() {
             "13m24p579s1234567z",
             &[],
             "",
-            true,
+            closed_in(None, None, true),
             DEFAULT_PLAN_HORIZON,
             fold,
         );
@@ -927,4 +942,343 @@ fn a_hand_worth_nothing_says_why() {
     let valued = hand.value();
     let ranked = valued.ranked(&Policy::default());
     assert_eq!(ranked.plain().unwrap().verdict, None);
+}
+
+/// Each exact row of a goal's tree at its root: its cells as the
+/// row shows them, and its price.
+fn priced_rows<'a>(entry: &'a GoalPlans<'a>) -> Vec<(Vec<FlatCell<'a>>, &'a Price)> {
+    entry
+        .exact
+        .iter()
+        .map(|e| {
+            let plan = &entry.per_view[e.view][e.plan];
+            let cells = flatten_plan_cells(&entry.views[e.view].nodes, plan, entry.tree);
+            (cells, e.price.as_ref().unwrap())
+        })
+        .collect()
+}
+
+/// One row as what each of its cells holds and the share it
+/// takes, sorted.
+type RowKey = Vec<(Vec<u8>, (u8, u8))>;
+
+/// The rows a row of cells stands for: one for a row without a
+/// class, and one per member choice for a row with one.
+fn row_keys(cells: &[FlatCell<'_>]) -> Vec<RowKey> {
+    let mut rows = vec![Vec::new()];
+    for cell in cells {
+        let parts: Vec<RowKey> = match cell.node {
+            Node::Class(members) => member_choices(members, cell.share, cell.dist)
+                .into_iter()
+                .map(|choice| members.iter().map(|&m| vec![m]).zip(choice).collect())
+                .collect(),
+            node => vec![vec![(tiles_of(&node.counts()), cell.share)]],
+        };
+        rows = rows
+            .iter()
+            .flat_map(|row| {
+                parts.iter().map(move |part| {
+                    let mut row = row.clone();
+                    row.extend(part.iter().cloned());
+                    row
+                })
+            })
+            .collect();
+    }
+    for row in &mut rows {
+        row.sort();
+    }
+    rows
+}
+
+fn has_class(cells: &[FlatCell<'_>]) -> bool {
+    cells.iter().any(|c| matches!(c.node, Node::Class(_)))
+}
+
+/// Outcomes in a fixed order, so two lists can be compared.
+fn sorted_outcomes(price: &Price) -> Vec<&Outcome> {
+    let mut res: Vec<&Outcome> = price.outcomes.iter().collect();
+    res.sort_by(|a, b| (a.points, &a.yaku, a.dora).cmp(&(b.points, &b.yaku, b.dora)));
+    res
+}
+
+#[test]
+fn a_class_row_is_priced_as_the_rows_it_folds() {
+    // A class keeps as many of its members as its share has
+    // blocks, and stands for every choice of which. Read as
+    // keeping them all it was credited every member's dora, and
+    // the first member's yakuhai alone: one reading lands one of
+    // three dragon triplets, not all three. Priced as the rows
+    // it folds, its outcomes are their odds-weighted mix.
+    let cases = [
+        ("123m456p78s11s567z", "", None, None),
+        ("123m123456p2356z", "", Some(28), Some(27)),
+        ("123m456p78s11s134z", "23z", None, None),
+        ("13555m789p2s2457z", "", Some(28), Some(27)),
+    ];
+    for (hand_str, dora, seat, round) in cases {
+        let ctx = closed_in(seat, round, true);
+        let folded = goals_over(hand_str, &[], dora, ctx, DEFAULT_PLAN_HORIZON, true);
+        let unfolded = goals_over(hand_str, &[], dora, ctx, DEFAULT_PLAN_HORIZON, false);
+        let (folded, unfolded) = (folded.value(), unfolded.value());
+        let classes = priced_as_folded_rows(folded.plain().unwrap(), unfolded.plain().unwrap());
+        assert!(classes > 0, "{hand_str} has no class row");
+    }
+}
+
+/// Asserts that each class row of `folded` is priced as the
+/// odds-weighted mix of the rows of `unfolded`, the same goal's
+/// tree unfolded, that it folds; returns how many there were.
+fn priced_as_folded_rows(folded: &GoalPlans<'_>, unfolded: &GoalPlans<'_>) -> usize {
+    let unfolded_rows = priced_rows(unfolded);
+    let mut classes = 0;
+    for (cells, price) in priced_rows(folded) {
+        if !has_class(&cells) {
+            continue;
+        }
+        classes += 1;
+        let keys = row_keys(&cells);
+        let members: Vec<&Price> = unfolded_rows
+            .iter()
+            .filter(|(c, _)| keys.contains(&row_keys(c)[0]))
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(members.len(), keys.len(), "{cells:?}");
+        let mix = combined_price(members.into_iter());
+        // Rows that cannot finish take no share, and weigh
+        // nothing in a mix.
+        if mix.odds == 0. {
+            assert!(price.odds <= 0.);
+            continue;
+        }
+        let (got, want) = (sorted_outcomes(price), sorted_outcomes(&mix));
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert_eq!(
+                (&g.yaku, g.dora, g.aka, g.points),
+                (&w.yaku, w.dora, w.aka, w.points)
+            );
+            assert!((g.share - w.share).abs() < 1e-9, "{g:?} vs {w:?}");
+        }
+        let total: f64 = price.outcomes.iter().map(|o| o.share).sum();
+        assert!((total - 1.).abs() < 1e-9);
+    }
+    classes
+}
+
+/// The plain goal's ev, its tree folded or not.
+fn plain_ev(hand_str: &str, dora: &str, ctx: Context, fold: bool) -> f64 {
+    let goals = goals_over(hand_str, &[], dora, ctx, DEFAULT_PLAN_HORIZON, fold);
+    goals.value().plain().unwrap().ev()
+}
+
+#[test]
+fn a_folded_hand_is_worth_what_it_is_unfolded() {
+    // Folded, these were 97, 144, 65 and 244: the first member's
+    // yakuhai alone, or every member's dora.
+    let seated = closed_in(Some(28), Some(27), true);
+    let closed = closed_in(None, None, true);
+    let cases = [
+        ("123m456p78s11s567z", "", closed, 115.),
+        ("123m456p789s11s56z", "", closed, 163.),
+        ("123m123456p2356z", "", seated, 89.),
+        ("123m456p78s11s134z", "23z", closed, 142.),
+    ];
+    for (hand_str, dora, ctx, near) in cases {
+        let folded = plain_ev(hand_str, dora, ctx, true);
+        let unfolded = plain_ev(hand_str, dora, ctx, false);
+        assert!(
+            (folded / unfolded - 1.).abs() < 0.03,
+            "{hand_str}: {folded} vs {unfolded}"
+        );
+        assert!((folded / near - 1.).abs() < 0.03, "{hand_str}: {folded}");
+    }
+
+    let goals = goals_over(
+        "123m456p789s11s56z",
+        &[],
+        "",
+        closed,
+        DEFAULT_PLAN_HORIZON,
+        true,
+    );
+    let valued = goals.value();
+    let rows = priced_rows(valued.plain().unwrap());
+    for (cells, price) in &rows {
+        assert!(has_class(cells));
+        let share = |t: u8| {
+            price
+                .outcomes
+                .iter()
+                .find(|o| o.yaku.contains(&Yaku::Yakuhai(t)))
+                .map_or(0., |o| o.share)
+        };
+        assert!((share(31) - share(32)).abs() < 1e-9);
+    }
+
+    // Every completion of 256z→1m+1p:3 is a triplet of one of
+    // its members, each a yaku, so a third each.
+    let goals = goals_over(
+        "123m123456p2356z",
+        &[],
+        "",
+        seated,
+        DEFAULT_PLAN_HORIZON,
+        true,
+    );
+    let valued = goals.value();
+    let rows = priced_rows(valued.plain().unwrap());
+    let (_, price) = rows
+        .iter()
+        .find(|(cells, _)| {
+            cells
+                .iter()
+                .any(|c| matches!(c.node, Node::Class(_)) && c.share == (1, 1))
+        })
+        .unwrap();
+    assert_eq!(price.outcomes.len(), 3);
+    for o in &price.outcomes {
+        assert_eq!(o.yaku.len(), 1);
+        assert!(matches!(o.yaku[0], Yaku::Yakuhai(_)));
+        assert!((o.share - 1. / 3.).abs() < 1e-9);
+    }
+
+    // Two dora winds folded keep one of them: one dora, and the
+    // hand ranks below pinfu, as it does unfolded.
+    let goals = goals_over(
+        "123m456p78s11s134z",
+        &[],
+        "23z",
+        closed,
+        DEFAULT_PLAN_HORIZON,
+        true,
+    );
+    let valued = goals.value();
+    for (cells, price) in priced_rows(valued.plain().unwrap()) {
+        let keeps_class = cells
+            .iter()
+            .any(|c| matches!(c.node, Node::Class(_)) && c.share != (0, 0));
+        if keeps_class {
+            assert!(price.outcomes.iter().all(|o| o.dora == 1), "{price:?}");
+        }
+    }
+    let ranked = valued.ranked(&Policy::default());
+    assert_eq!(ranked.goals[0].goal.yaku, Some(Yaku::Pinfu));
+}
+
+/// `counts` as a hand string, `123m11z`.
+fn notation(counts: &[u8; 34]) -> String {
+    let mut res = String::new();
+    for (suit, letter) in ["m", "p", "s", "z"].iter().enumerate() {
+        let digits: String = tiles_of(counts)
+            .iter()
+            .filter(|&&t| usize::from(t / 9) == suit)
+            .map(|&t| char::from(b'1' + t % 9))
+            .collect();
+        if !digits.is_empty() {
+            res.push_str(&digits);
+            res.push_str(letter);
+        }
+    }
+    res
+}
+
+#[test]
+fn a_class_row_credits_what_one_member_choice_keeps() {
+    // On hands with lone honours, dora among them and winds
+    // worth a yakuhai: every outcome of a class row holds the
+    // dora of one choice of members and at most as many of
+    // their yakuhai as its share has mentsu.
+    let mut seed = 0x2545_f491_u32;
+    let mut next = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    let mut classes = 0;
+    for _ in 0..12 {
+        let mut counts = [0_u8; 34];
+        let honours = 2 + next(3) as usize;
+        let mut lone = Vec::new();
+        while lone.len() < honours {
+            let t = 27 + next(7) as u8;
+            if !lone.contains(&t) {
+                lone.push(t);
+                counts[t as usize] = 1;
+            }
+        }
+        let mut held = honours;
+        while held < 13 {
+            let t = next(27) as usize;
+            if counts[t] < 3 {
+                counts[t] += 1;
+                held += 1;
+            }
+        }
+        // The tile before a lone honour indicates it.
+        let dora_of = lone[0];
+        let indicator = match dora_of {
+            27 => 30,
+            31 => 33,
+            t => t - 1,
+        };
+        let hand_str = notation(&counts);
+        let mut indicated = [0_u8; 34];
+        indicated[indicator as usize] = 1;
+        let dora = notation(&indicated);
+        let ctx = closed_in(Some(27), Some(28), true);
+        let goals = goals_over(&hand_str, &[], &dora, ctx, DEFAULT_PLAN_HORIZON, true);
+        let valued = goals.value();
+        for entry in valued.plans() {
+            for (cells, price) in priced_rows(entry) {
+                if !has_class(&cells) {
+                    continue;
+                }
+                classes += 1;
+                let mut kept = [0_u8; 34];
+                let mut mentsu = 0;
+                let mut members: Vec<u8> = Vec::new();
+                for cell in cells.iter().filter(|c| c.share != (0, 0)) {
+                    match cell.node {
+                        Node::Class(m) => {
+                            let choices = member_choices(m, cell.share, cell.dist);
+                            let Some(choice) = choices.first() else {
+                                panic!("{hand_str}: {cell:?} {cells:?}");
+                            };
+                            for (&t, s) in m.iter().zip(choice) {
+                                kept[t as usize] += u8::from(*s != (0, 0));
+                            }
+                            mentsu += cell.share.0;
+                            members.extend(m);
+                        }
+                        node => {
+                            for (k, c) in kept.iter_mut().zip(node.counts()) {
+                                *k += c;
+                            }
+                        }
+                    }
+                }
+                for block in &entry.goal.committed {
+                    for (k, h) in kept.iter_mut().zip(block.held) {
+                        *k += h;
+                    }
+                }
+                let dora = crate::algo::yaku::count_dora(&kept, &[indicator]);
+                for o in &price.outcomes {
+                    if o.yaku.iter().any(|y| y.yakuman()) {
+                        continue;
+                    }
+                    assert_eq!(o.dora, dora, "{hand_str} {o:?}");
+                    let theirs = o
+                        .yaku
+                        .iter()
+                        .filter(|y| matches!(y, Yaku::Yakuhai(t) if members.contains(t)))
+                        .count();
+                    assert!(theirs <= usize::from(mentsu), "{hand_str} {o:?}");
+                }
+            }
+        }
+    }
+    assert!(classes > 0);
 }

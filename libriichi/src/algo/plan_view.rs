@@ -507,6 +507,124 @@ impl FlatCell<'_> {
             block: None,
         }
     }
+
+    /// The cells this one stands for, as the rows the tree would
+    /// have listed had it not folded: a [`Node::Class`] is each
+    /// of its [`member_choices`], every member a lone-tile cell
+    /// of its own taking its part of the share or cut; any other
+    /// cell is just itself.
+    ///
+    /// A class keeps only as many members as its share has
+    /// blocks, so read whole it would hold every member at once:
+    /// all their dora, and a choice of yakuhai of which one
+    /// reading can credit only the first. Its members are alike
+    /// in everything the fold looks at, so choices that hand out
+    /// the same shares are one row priced once and relabelled
+    /// (see [`Choice::relabels`]).
+    pub fn alternatives(&self) -> Vec<Choice> {
+        let Node::Class(members) = self.node else {
+            return vec![Choice {
+                cells: vec![self.cell()],
+                relabels: vec![Vec::new()],
+            }];
+        };
+        let mut res: Vec<(Vec<(u8, u8)>, Choice)> = Vec::new();
+        for choice in member_choices(members, self.share, self.dist) {
+            let mut pattern = choice.clone();
+            pattern.sort_unstable();
+            if let Some((_, first)) = res.iter_mut().find(|(p, _)| *p == pattern) {
+                // Each member of the first such choice stands for
+                // the member taking the same share here, in turn.
+                let mut taken = vec![false; members.len()];
+                let relabel = first
+                    .cells
+                    .iter()
+                    .zip(members)
+                    .filter(|(cell, _)| cell.share != (0, 0))
+                    .map(|(cell, &from)| {
+                        let at = (0..members.len())
+                            .find(|&at| !taken[at] && choice[at] == cell.share)
+                            .expect("the same shares");
+                        taken[at] = true;
+                        (from, members[at])
+                    })
+                    .collect();
+                first.relabels.push(relabel);
+                continue;
+            }
+            let cells = members
+                .iter()
+                .zip(choice)
+                .map(|(&m, share)| {
+                    let counts = counts_of(&[m]);
+                    Cell {
+                        counts,
+                        share,
+                        dist: shape_distance(&counts, share.0, share.1),
+                        block: None,
+                    }
+                })
+                .collect();
+            res.push((
+                pattern,
+                Choice {
+                    cells,
+                    relabels: vec![Vec::new()],
+                },
+            ));
+        }
+        res.into_iter().map(|(_, choice)| choice).collect()
+    }
+}
+
+/// One row a cell stands for, as the pricer reads it, and every
+/// other row that differs from it only in which members of a
+/// class take its shares.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    pub cells: Vec<Cell>,
+    /// One entry per row this choice prices: the members it
+    /// renames, from the member this choice keeps to the one
+    /// that row keeps in its place. The first is this row
+    /// itself, renaming nothing.
+    pub relabels: Vec<Vec<(u8, u8)>>,
+}
+
+/// The rows a class cell committed to `share` at `dist` draws
+/// folds: every way of handing the share's blocks to its members
+/// that owes those draws, as the share each member takes, in
+/// member order. A member is a lone tile, so while there are
+/// members enough each takes at most one block, and the members
+/// left over are cut.
+pub fn member_choices(members: &[u8], share: (u8, u8), dist: u8) -> Vec<Vec<(u8, u8)>> {
+    fn go(
+        members: &[u8],
+        share: (u8, u8),
+        dist: u8,
+        taken: &mut Vec<(u8, u8)>,
+        out: &mut Vec<Vec<(u8, u8)>>,
+    ) {
+        let Some((&m, rest)) = members.split_first() else {
+            if share == (0, 0) && dist == 0 {
+                out.push(taken.clone());
+            }
+            return;
+        };
+        for a in 0..=share.0 {
+            for b in 0..=share.1 {
+                let owed = shape_distance(&counts_of(&[m]), a, b);
+                if owed > dist {
+                    continue;
+                }
+                taken.push((a, b));
+                go(rest, (share.0 - a, share.1 - b), dist - owed, taken, out);
+                taken.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(members, share, dist, &mut Vec::new(), &mut out);
+    out
 }
 
 /// A plan's cells exactly as the plan states them, one per node.

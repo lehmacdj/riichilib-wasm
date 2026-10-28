@@ -129,10 +129,12 @@ Reading the output:
                  guest wind; number tiles never qualify) — are
                  one cell, written like a group cell:
                  1234567z→1p:1 is one of them pairing while the
-                 rest go. Its numbers are computed over all of
-                 its tiles (in a hand that must discard first,
-                 its acceptance still counts the one thrown),
-                 and it never unfolds. So an arrow always marks
+                 rest go. Its odds and acceptance are computed
+                 over all of its tiles (in a hand that must
+                 discard first, its acceptance still counts the
+                 one thrown), and what it pays as the rows it
+                 folds, so its outcomes name each member's
+                 yakuhai. It never unfolds. So an arrow always marks
                  the committed share of a cell of several tiles:
                  a group's, whose readings unfold below the row
                  (under --value, below the leading rows only),

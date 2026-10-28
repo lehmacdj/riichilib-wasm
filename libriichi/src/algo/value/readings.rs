@@ -13,7 +13,7 @@ use super::goals::{Goal, Goals};
 use super::plans::{PriceCtx, ScoredPlan, scored_plans};
 use super::price::{Price, Valuers, combined_price};
 use crate::algo::forms::FormReading;
-use crate::algo::plan_view::{TreeOpts, flatten_plan_cells, reach};
+use crate::algo::plan_view::{TreeOpts, flatten_plan_cells, member_choices, reach};
 use crate::algo::structure::{Node, Plan, View};
 use crate::algo::yaku::Yaku;
 use std::cell::RefCell;
@@ -1009,9 +1009,9 @@ type Shape = ([u8; 34], Vec<u8>);
 /// same thirteen tiles then looked like different hands.
 ///
 /// A [`Node::Class`] cell keeps only as many of its members as
-/// its share has blocks, and stands for every choice of which:
-/// rows the tree would have listed apart had it not folded
-/// them. Each choice is a shape of its own, keeping its members
+/// its share has blocks, and stands for every choice of which
+/// ([`member_choices`]): rows the tree would have listed apart
+/// had it not folded them. Each choice is a shape of its own, keeping its members
 /// and accepting what the plan accepts less what only the
 /// members it passes would (no other cell reaches a member's
 /// tiles), so the rows are compared just as unfolded ones are.
@@ -1034,16 +1034,23 @@ fn plan_shapes(nodes: &[Node], plan: &Plan, goal: &Goal, t: TreeOpts) -> Vec<Sha
                 continue;
             }
         };
-        let n = members.len();
-        let keeps = u32::from(cell.share.0 + cell.share.1);
-        let choices = (0_u32..1 << n).filter(|chosen| chosen.count_ones() == keeps);
+        // Which members a choice keeps is all a shape sees, so
+        // choices handing the same members different blocks are
+        // one shape.
+        let mut choices: Vec<Vec<bool>> = member_choices(members, cell.share, cell.dist)
+            .into_iter()
+            .map(|choice| choice.into_iter().map(|s| s != (0, 0)).collect())
+            .collect();
+        choices.sort_unstable();
+        choices.dedup();
         shapes = choices
+            .iter()
             .flat_map(|chosen| {
                 shapes.iter().map(move |(kept, acc)| {
                     let mut kept = *kept;
                     let mut acc = acc.clone();
-                    for (at, &m) in members.iter().enumerate() {
-                        if chosen & 1 << at != 0 {
+                    for (&m, &keeps) in members.iter().zip(chosen) {
+                        if keeps {
                             kept[m as usize] += 1;
                         } else {
                             let passed = reach(m);

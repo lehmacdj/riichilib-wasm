@@ -1,13 +1,19 @@
 //! Scoring and pricing the plans of one group of a plan tree.
 
-use super::price::{Price, Pricing, Valuers, outcomes_of, unscored};
+use super::price::{Outcome, Price, Pricing, Valuers, combined_price, outcomes_of, unscored};
 use crate::algo::plan_view::{
-    FlatCell, TreeOpts, committed_needs_expansion, holds_complete, plan_cells, row_cells,
+    Choice, FlatCell, TreeOpts, committed_needs_expansion, flatten_plan_cells, holds_complete,
+    plan_cells, row_cells,
 };
 use crate::algo::structure::{Node, Plan, PlanScorer, TileGroup, View};
-use crate::algo::yaku::{Cell, Context, PlannedBlock};
+use crate::algo::yaku::{Cell, Context, PlannedBlock, Yaku};
 use std::cell::RefCell;
 use std::rc::Rc;
+
+/// One part of a reading as the pricer reads it: the rows it
+/// stands for (see [`FlatCell::alternatives`]). Anything but a
+/// class is one row of one cell.
+type Part = Vec<Choice>;
 
 /// What it takes to price the rows of one subtree: the
 /// situation, and the rest of the reading those rows are read
@@ -26,7 +32,7 @@ use std::rc::Rc;
 pub struct PriceCtx {
     pricing: Pricing,
     /// Cells of the reading that lie outside this subtree.
-    outside: Vec<Cell>,
+    outside: Vec<Part>,
     /// Copies of each tile left in the wall, unrestricted. Held
     /// apart from the tree's own live counts, which a yaku goal
     /// has already spent on the blocks it holds back: those
@@ -54,11 +60,16 @@ impl PriceCtx {
     ) -> Self {
         let outside = held
             .iter()
-            .map(|block| Cell {
-                counts: block.held,
-                share: block.share,
-                dist: block.need(),
-                block: Some(block.want),
+            .map(|block| {
+                vec![Choice {
+                    cells: vec![Cell {
+                        counts: block.held,
+                        share: block.share,
+                        dist: block.need(),
+                        block: Some(block.want),
+                    }],
+                    relabels: vec![Vec::new()],
+                }]
             })
             .collect();
         Self {
@@ -72,9 +83,9 @@ impl PriceCtx {
     /// What one cell's subtree is read against: every other
     /// cell of the row joins the fixed remainder, and the
     /// row's own odds become the odds its subtree divides.
-    fn nested(&self, siblings: &[Cell], odds: f64) -> Self {
+    fn nested(&self, siblings: Vec<Part>, odds: f64) -> Self {
         let mut outside = self.outside.clone();
-        outside.extend_from_slice(siblings);
+        outside.extend(siblings);
         Self {
             pricing: Pricing {
                 odds_to_divide: odds,
@@ -91,13 +102,13 @@ impl PriceCtx {
     /// joins the fixed remainder, and the row's odds become the
     /// odds its subtree divides.
     pub(super) fn nested_at(&self, row: &[FlatCell<'_>], at: usize, odds: f64) -> Self {
-        let siblings: Vec<Cell> = row
+        let siblings: Vec<Part> = row
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != at)
-            .map(|(_, c)| c.cell())
+            .map(|(_, c)| c.alternatives())
             .collect();
-        self.nested(&siblings, odds)
+        self.nested(siblings, odds)
     }
 
     /// The situation the hand is priced in.
@@ -108,8 +119,10 @@ impl PriceCtx {
     /// Draws owed by the cells outside this subtree, which its
     /// own plans do not count but its reading still owes.
     pub fn extra_draws(&self) -> u8 {
+        // Every row a part folds owes the same draws.
         self.outside
             .iter()
+            .flat_map(|part| &part[0].cells)
             .fold(0_u8, |acc, c| acc.saturating_add(c.dist))
     }
 
@@ -127,7 +140,7 @@ impl PriceCtx {
     /// from its 9m would otherwise say it accepts nothing.
     pub fn acceptance(&self, tiles: &[u8], count: u8) -> (Vec<u8>, u8) {
         let (mut tiles, mut count) = (tiles.to_vec(), count);
-        for cell in &self.outside {
+        for cell in self.outside.iter().flat_map(|part| &part[0].cells) {
             let Some(want) = cell.block else { continue };
             for tile in 0..34_u8 {
                 let at = tile as usize;
@@ -227,6 +240,79 @@ impl<'a> Row<'a> {
     }
 }
 
+/// Every row `parts` stand for: one choice from each part, their
+/// cells together, standing for every way of relabelling each.
+fn rows_of(parts: &[Part]) -> Vec<Choice> {
+    let whole = Choice {
+        cells: Vec::new(),
+        relabels: vec![Vec::new()],
+    };
+    parts.iter().fold(vec![whole], |rows, part| {
+        rows.iter()
+            .flat_map(|row| {
+                part.iter().map(move |choice| {
+                    let mut cells = row.cells.clone();
+                    cells.extend_from_slice(&choice.cells);
+                    let relabels = row
+                        .relabels
+                        .iter()
+                        .flat_map(|a| {
+                            choice.relabels.iter().map(move |b| {
+                                let mut both = a.clone();
+                                both.extend_from_slice(b);
+                                both
+                            })
+                        })
+                        .collect();
+                    Choice { cells, relabels }
+                })
+            })
+            .collect()
+    })
+}
+
+/// Whether a class is among `nodes` or anywhere below them.
+fn holds_class(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Class(_) => true,
+        Node::Group(tg) => tg.views.iter().any(|v| holds_class(&v.nodes)),
+        Node::Block(_) => false,
+    })
+}
+
+/// `price` with the class members `relabel` renames renamed: the
+/// same row, but with other members of its classes taking the
+/// shares.
+fn relabelled(price: &Price, relabel: &[(u8, u8)]) -> Price {
+    let to = |t: u8| relabel.iter().find(|r| r.0 == t).map_or(t, |r| r.1);
+    let outcomes = price
+        .outcomes
+        .iter()
+        .map(|o| {
+            let mut yaku: Vec<Yaku> = o
+                .yaku
+                .iter()
+                .map(|&y| match y {
+                    Yaku::Yakuhai(t) => Yaku::Yakuhai(to(t)),
+                    y => y,
+                })
+                .collect();
+            yaku.sort_unstable();
+            let mut tiles: Vec<u8> = o.tiles.iter().map(|&t| to(t)).collect();
+            tiles.sort_unstable();
+            Outcome {
+                yaku,
+                tiles,
+                ..o.clone()
+            }
+        })
+        .collect();
+    Price {
+        outcomes,
+        ..price.clone()
+    }
+}
+
 /// Draws a plan still owes across all of its cells. It counts
 /// nothing outside the tree — a goal holding blocks back owes
 /// those on top; see [`PriceCtx::extra_draws`].
@@ -298,24 +384,33 @@ pub fn scored_plans(
     let total: f64 = exact.iter().filter(|e| reachable(e)).map(|e| e.odds).sum();
     let mut valuers = price.valuers.borrow_mut();
     let valuer = valuers.get(pricing, &t.draws.live);
+    let folded: Vec<bool> = views.iter().map(|v| holds_class(&v.nodes)).collect();
     for entry in &mut exact {
         let plan = &per_view[entry.view][entry.plan];
-        let mut cells: Vec<Cell> = plan_cells(&views[entry.view].nodes, plan)
-            .iter()
-            .map(FlatCell::cell)
-            .collect();
+        let nodes = &views[entry.view].nodes;
+        // A row holding a class is priced as the rows it folds,
+        // on the cells it shows, since a class can sit inside a
+        // committed group spliced into the row.
+        let flat = folded[entry.view].then(|| flatten_plan_cells(nodes, plan, t));
+        let mut parts: Vec<Part> = if let Some(flat) =
+            flat.filter(|flat| flat.iter().any(|c| matches!(c.node, Node::Class(_))))
+        {
+            flat.iter().map(FlatCell::alternatives).collect()
+        } else {
+            plan_cells(nodes, plan)
+                .iter()
+                .map(|c| {
+                    vec![Choice {
+                        cells: vec![c.cell()],
+                        relabels: vec![Vec::new()],
+                    }]
+                })
+                .collect()
+        };
         // The cells the rows above this one have already
         // fixed. Without them a nested plan is not a hand and
         // the pricer has nothing to say about it.
-        cells.extend_from_slice(&price.outside);
-        let yaku = valuer.pricer.yaku_of(&cells);
-        // Dora in a cell the plan cuts are dora you discard.
-        let mut kept = [0_u8; 34];
-        for cell in cells.iter().filter(|c| c.share != (0, 0)) {
-            for (k, c) in kept.iter_mut().zip(cell.counts.iter()) {
-                *k += c;
-            }
-        }
+        parts.extend_from_slice(&price.outside);
         let share = if total > 0. { entry.odds / total } else { 0. };
         let distance = plan_distance(plan).saturating_add(price.extra_draws());
         // A reading owing more tiles than there are draws left
@@ -325,7 +420,43 @@ pub fn scored_plans(
         } else {
             pricing.odds_to_divide * share
         };
-        let (outcomes, split) = outcomes_of(&cells, &yaku, pricing, t.draws, &kept, odds, valuer);
+        let mut priced: Vec<Price> = rows_of(&parts)
+            .iter()
+            .flat_map(|row| {
+                let cells = &row.cells;
+                let yaku = valuer.pricer.yaku_of(cells);
+                // Dora in a cell the plan cuts are dora you
+                // discard.
+                let mut kept = [0_u8; 34];
+                for cell in cells.iter().filter(|c| c.share != (0, 0)) {
+                    for (k, c) in kept.iter_mut().zip(cell.counts.iter()) {
+                        *k += c;
+                    }
+                }
+                let (outcomes, split) =
+                    outcomes_of(cells, &yaku, pricing, t.draws, &kept, odds, valuer);
+                let price = Price {
+                    outcomes,
+                    odds: 1.,
+                    ev: 0.,
+                    floored: false,
+                    split,
+                };
+                row.relabels
+                    .iter()
+                    .map(|relabel| relabelled(&price, relabel))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // The rows a class folds are equally likely: its members
+        // are alike in everything the fold looks at.
+        let Price {
+            outcomes, split, ..
+        } = if priced.len() == 1 {
+            priced.remove(0)
+        } else {
+            combined_price(priced.iter())
+        };
         entry.price = Some(Price {
             ev: odds
                 * outcomes
