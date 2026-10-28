@@ -326,9 +326,13 @@ mod tests {
         assert_eq!(reading.distance, 1);
         assert_eq!(reading.acceptance.len(), 13);
         assert!(reading.cut.is_empty());
-        // 39 winners of 123 unseen tiles, twelve draws, the wall
-        // size held fixed as the recursion holds it.
-        let expected = 1. - (84_f64 / 123.).powi(12);
+        // 39 winners of 123 unseen tiles in twelve draws from a
+        // wall that shrinks with each: the hypergeometric miss
+        // is C(84, 12) / C(123, 12).
+        let expected = 1.
+            - (0..12)
+                .map(|j| f64::from(84 - j) / f64::from(123 - j))
+                .product::<f64>();
         assert!((odds - expected).abs() < 1e-9, "{odds}");
     }
 
@@ -338,8 +342,10 @@ mod tests {
         assert_eq!(reading.distance, 5);
         assert_eq!(reading.singles.len(), 9);
         assert_eq!(reading.cut.len(), 5);
-        // The prototype's figure (irr/odds.py): 0.755%.
-        assert!((odds - 0.007_55).abs() < 0.000_01, "{odds}");
+        // 0.755% with the wall held fixed (the prototype,
+        // irr/odds.py); a wall that shrinks with each draw makes
+        // every one of the five tiles likelier.
+        assert!((odds - 0.008_975).abs() < 0.000_002, "{odds}");
         let (paired, _) = read(Form::Kokushi, "119m19p19s123456z");
         assert_eq!(paired.pairs, vec![0]);
         assert_eq!(paired.distance, 1);
@@ -356,7 +362,7 @@ mod tests {
         assert_eq!(reading.singles.len(), 11);
         assert_eq!((reading.pairing, reading.fresh), (6, 0));
         assert_eq!(reading.distance, 6);
-        assert!((odds - 0.000_924).abs() < 0.000_002, "{odds}");
+        assert!((odds - 0.001_174).abs() < 0.000_002, "{odds}");
     }
 
     #[test]

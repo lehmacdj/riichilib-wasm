@@ -3174,7 +3174,7 @@ mod tests {
         let out = shape_value_report(&["2345678p11z227s3m"]);
         assert!(
             out.lines()
-                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=163 ")),
+                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=178 ")),
             "{out}"
         );
         assert!(
@@ -3234,7 +3234,7 @@ mod tests {
         let at = out
             .lines()
             .position(|l| {
-                l == "as it stands: tenpai  p=32.7%  ev=0  no yaku: an open hand needs one"
+                l == "as it stands: tenpai  p=34.0%  ev=0  no yaku: an open hand needs one"
             })
             .expect(&out);
         let next = out.lines().nth(at + 1).unwrap_or("");

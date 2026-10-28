@@ -945,10 +945,11 @@ impl GoalShape for PlainShape {
 /// clear of `19s` despite the two being only 26 tiles to 22
 /// apart on acceptance.
 ///
-/// `n_unseen` is held fixed as draws proceed rather than
-/// decremented; over a dozen draws out of a hundred-odd tiles
-/// the error is small and identical across the plans being
-/// compared.
+/// The wall shrinks by one with every draw, kept or thrown:
+/// `n_unseen` is what is left of it now. A thrown tile is not
+/// struck from `live`, though, since which tile it was is not
+/// tracked, so the tiles that would advance the cell can come to
+/// outnumber the wall; they are then taken to be all of it.
 fn completion_prob(
     shape: &mut dyn GoalShape,
     counts: &mut [u8; 34],
@@ -971,23 +972,25 @@ fn completion_prob(
         return hit;
     }
 
+    let accepted: Vec<u8> = shape
+        .acceptance(counts, share, dist)
+        .into_iter()
+        .filter(|&tile| live[tile as usize] > 0)
+        .collect();
+    let weight: f64 = accepted.iter().map(|&t| f64::from(live[t as usize])).sum();
+    let wall = n_unseen.max(weight).max(1.);
     let mut advance = 0.;
-    let mut weight = 0.;
-    for tile in shape.acceptance(counts, share, dist) {
-        let copies = live[tile as usize] as f64;
-        if copies == 0. {
-            continue;
-        }
-        weight += copies;
+    for tile in accepted {
+        let copies = f64::from(live[tile as usize]);
         counts[tile as usize] += 1;
         live[tile as usize] -= 1;
         advance +=
-            copies / n_unseen * completion_prob(shape, counts, live, share, n_unseen, k - 1, memo);
+            copies / wall * completion_prob(shape, counts, live, share, n_unseen - 1., k - 1, memo);
         counts[tile as usize] -= 1;
         live[tile as usize] += 1;
     }
-    let stay = (1. - weight / n_unseen).max(0.)
-        * completion_prob(shape, counts, live, share, n_unseen, k - 1, memo);
+    let stay = (1. - weight / wall)
+        * completion_prob(shape, counts, live, share, n_unseen - 1., k - 1, memo);
 
     let res = advance + stay;
     memo.insert((*counts, k), res);
@@ -1114,10 +1117,7 @@ impl PlanScorer {
     /// See [`cell_wait_equivalent`].
     pub fn wait_equivalent(&mut self, counts: &[u8; 34], share: (u8, u8)) -> f64 {
         let odds = self.wait_odds(counts, share);
-        if odds >= 1. {
-            return self.n_unseen;
-        }
-        self.n_unseen * (1. - (1. - odds).powf(1. / self.horizon.max(1) as f64))
+        wait_width(odds, self.n_unseen, self.horizon)
     }
 
     /// The raw odds of a cell reaching `share` within the
@@ -1137,6 +1137,36 @@ impl PlanScorer {
             &mut self.cache,
         )
     }
+}
+
+/// The number of live copies `c` a cell one draw from its share
+/// would need to complete with `odds` within `horizon` draws from
+/// a wall of `unseen` tiles that shrinks with each draw — the
+/// inverse of `1 − ∏ⱼ (1 − c / (unseen − j))` — found by
+/// bisection, since that rises with `c`.
+fn wait_width(odds: f64, unseen: f64, horizon: u8) -> f64 {
+    if odds <= 0. || horizon == 0 {
+        return 0.;
+    }
+    if odds >= 1. {
+        return unseen;
+    }
+    let reach = |c: f64| {
+        let miss: f64 = (0..horizon)
+            .map(|j| (1. - c / (unseen - f64::from(j))).max(0.))
+            .product();
+        1. - miss
+    };
+    let (mut lo, mut hi) = (0., unseen);
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.;
+        if reach(mid) < odds {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.
 }
 
 /// A cell's completion odds expressed as the width of a
@@ -2956,6 +2986,21 @@ mod tests {
             }
         }
         check(&root);
+    }
+
+    #[test]
+    fn a_four_copy_wait_reads_four_whatever_the_draws_left() {
+        // 13m waits on the four 2m. The wait-width inverts the
+        // same shrinking wall the odds are drawn from, so it is
+        // calibrated at every horizon, not only at one.
+        let tehai = hand("13m456p789s11z").unwrap();
+        let draws = Draws::for_hand(&tehai, 0);
+        let counts = counts_of(&tu8![1m, 3m]);
+        for turn in [1, 6, 12] {
+            let wait =
+                cell_wait_equivalent(&counts, (1, 0), &draws.live, draws.unseen, draws_left(turn));
+            assert!((wait - 4.).abs() < 1e-6, "turn {turn}: {wait}");
+        }
     }
 
     #[test]

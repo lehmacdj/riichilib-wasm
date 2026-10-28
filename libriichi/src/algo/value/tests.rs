@@ -779,7 +779,10 @@ fn a_kokushi_tenpai_is_a_goal_and_leads() {
         (best.yaku.as_slice(), best.points),
         (&[Yaku::Kokushi][..], 32000)
     );
-    let expected = 1. - (84_f64 / 123.).powi(12);
+    let expected = 1.
+        - (0..12)
+            .map(|j| f64::from(84 - j) / f64::from(123 - j))
+            .product::<f64>();
     assert!((kokushi.price.odds - expected).abs() < 1e-9);
     // Chiitoitsu keeps the same thirteen tiles, waits on nothing
     // kokushi does not, and is six tiles further: dominated.
@@ -857,14 +860,14 @@ fn the_forms_are_goals_only_of_a_closed_hand() {
 fn a_goal_worth_under_the_least_is_not_offered_whatever_the_bar() {
     // No reading of the hand as it stands pays anything measured,
     // so the bar is the policy's least: chiitoitsu, measured at
-    // 0.84, clears half a point and not 0.9.
+    // 1.12, clears half a point and not 1.2.
     let hand = goals("13m24p579s1234567z", &[]);
     let valued = hand.value();
     let ranked = valued.ranked(&Policy::default());
     let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
-    assert!((0.6..0.9).contains(&chiitoitsu.ev()), "{}", chiitoitsu.ev());
+    assert!((1.0..1.2).contains(&chiitoitsu.ev()), "{}", chiitoitsu.ev());
     let strict = valued.ranked(&Policy {
-        least_ev: 0.9,
+        least_ev: 1.2,
         ..Policy::default()
     });
     assert!(offered(&strict, Yaku::Chiitoitsu).is_none());
