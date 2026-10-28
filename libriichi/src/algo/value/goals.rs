@@ -303,9 +303,11 @@ impl Goals {
     /// chooses one of them.
     ///
     /// The plain goal's tree is the hand's, factored by
-    /// `situation.view_style` with `tree.slack` of upside, and its
-    /// lone tiles that are worth the same folded into one cell
-    /// each (see [`fold_interchangeable`]).
+    /// `situation.view_style` with `tree.slack` of upside. In it,
+    /// as in every yaku goal's tree, the lone tiles that are
+    /// worth the same are folded into one cell each (see
+    /// [`fold_interchangeable`]), each tree against what its
+    /// goal can draw.
     pub fn new(
         tehai: &[u8; 34],
         mg: u8,
@@ -319,9 +321,7 @@ impl Goals {
             return Err(GoalsError::Partial(count));
         }
         let root = analyze_hand_slack(tehai, mg, pg, situation.view_style, tree.slack);
-        let role = value_role(situation.ctx, &situation.dora_indicators);
-        let plain = fold_interchangeable(&root, tree.draws, &role);
-        Ok(Self::with_root(tehai, plain, mg, pg, situation, tree)?)
+        Ok(Self::with_root(tehai, root, mg, pg, situation, tree, true)?)
     }
 
     /// The plain goal: the hand as it stands.
@@ -333,7 +333,8 @@ impl Goals {
     }
 
     /// As [`Goals::new`], with the plain goal read from `plain`,
-    /// the hand's tree under `tree`.
+    /// the hand's tree under `tree`, and the trees folded only
+    /// when `fold`.
     pub(super) fn with_root(
         tehai: &[u8; 34],
         plain: TileGroup,
@@ -341,8 +342,9 @@ impl Goals {
         pg: u8,
         situation: &Situation,
         tree: TreeOpts,
+        fold: bool,
     ) -> Result<Self, YakuArgError> {
-        let goals = value_goals(tehai, plain, mg, pg, situation, tree)?;
+        let goals = value_goals(tehai, plain, mg, pg, situation, tree, fold)?;
         let mut dora = [0_u8; 34];
         for &tile in &situation.dora_indicators {
             dora[tile as usize] += 1;
@@ -374,11 +376,21 @@ fn value_goals(
     pg: u8,
     situation: &Situation,
     t: TreeOpts,
+    fold: bool,
 ) -> Result<Vec<Goal>, YakuArgError> {
     let ctx = situation.ctx;
     let closed = ctx.closed;
     let dora_indicators = &situation.dora_indicators;
     let forced = forced_yaku(&situation.yaku, ctx, tehai, &t.draws.live, mg, pg)?;
+    let role = value_role(ctx, dora_indicators);
+    let fold = |root: TileGroup, draws: Draws| {
+        if fold {
+            fold_interchangeable(&root, draws, &role)
+        } else {
+            root
+        }
+    };
+    let plain = fold(plain, t.draws);
 
     let plain_distance = plain.stats.distance;
     // A closed hand can always riichi, so the plain goal is
@@ -510,13 +522,16 @@ fn value_goals(
             });
             continue;
         };
-        let root = analyze_hand_with_live(
-            &reduction.tiles,
-            reduction.mg,
-            reduction.pg,
-            situation.view_style,
-            t.slack,
-            &reduction.live,
+        let root = fold(
+            analyze_hand_with_live(
+                &reduction.tiles,
+                reduction.mg,
+                reduction.pg,
+                situation.view_style,
+                t.slack,
+                &reduction.live,
+            ),
+            t.draws.with_live(reduction.live),
         );
         // Dora among the tiles this goal can actually use, plus
         // any sitting in the blocks it holds back.

@@ -44,8 +44,8 @@ const fn closed_in(seat: Option<u8>, round: Option<u8>, closed: bool) -> Context
     }
 }
 
-/// As [`goals_in`], in `ctx`, the hand's tree folded as
-/// [`Goals::new`] folds it when `fold`.
+/// As [`goals_in`], in `ctx`, every goal's tree folded as
+/// [`Goals::new`] folds them when `fold`.
 fn goals_over(
     hand_str: &str,
     yaku: &[&str],
@@ -71,11 +71,8 @@ fn goals_over(
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
     };
-    if fold {
-        return Goals::new(&tehai, 4, 1, &situation, tree).unwrap();
-    }
     let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-    Goals::with_root(&tehai, root, 4, 1, &situation, tree).unwrap()
+    Goals::with_root(&tehai, root, 4, 1, &situation, tree, fold).unwrap()
 }
 
 fn tiles(s: &str) -> Vec<u8> {
@@ -433,7 +430,9 @@ fn a_folded_class_is_compared_as_the_rows_it_folds() {
     // Read as holding all three, it held no yaku reading's
     // tiles, and yakuhai(F) and yakuhai(C), whose readings are
     // each one of those rows waiting on less, came back as goals.
-    let listed = |fold: bool| -> Vec<(Option<Yaku>, usize)> {
+    // The goals are an unfolded build's; their readings are
+    // fewer, their own trees being folded too.
+    let listed = |fold: bool| -> Vec<Option<Yaku>> {
         let goals = goals_over(
             "13m24p579s1234567z",
             &[],
@@ -448,15 +447,11 @@ fn a_folded_class_is_compared_as_the_rows_it_folds() {
             .goals
             .iter()
             .filter(|g| g.goal.yaku.is_some())
-            .map(|g| (g.goal.yaku, g.readings.len()))
+            .map(|g| g.goal.yaku)
             .collect()
     };
     let folded = listed(true);
-    assert!(
-        !folded
-            .iter()
-            .any(|(y, _)| matches!(y, Some(Yaku::Yakuhai(_))))
-    );
+    assert!(!folded.iter().any(|y| matches!(y, Some(Yaku::Yakuhai(_)))));
     assert_eq!(folded, listed(false));
 }
 
@@ -1281,4 +1276,59 @@ fn a_class_row_credits_what_one_member_choice_keeps() {
         }
     }
     assert!(classes > 0);
+}
+
+#[test]
+fn a_yaku_goal_tree_folds_as_the_plain_one_does() {
+    // Lone honours beside a yaku's tiles were one row per choice
+    // of which pairs. Folded, the yaku tree's rows are fewer and
+    // the goal is worth what it was: its odds are the whole
+    // hand's, and its class rows are priced as the rows they
+    // fold.
+    let closed = closed_in(None, None, true);
+    let mut classes = 0;
+    for hand_str in ["234m56p25s123457z", "249m117p4s123456z"] {
+        let folded = goals_over(hand_str, &[], "", closed, DEFAULT_PLAN_HORIZON, true);
+        let unfolded = goals_over(hand_str, &[], "", closed, DEFAULT_PLAN_HORIZON, false);
+        let (folded, unfolded) = (folded.value(), unfolded.value());
+        for entry in folded.plans().iter().filter(|e| e.goal.yaku.is_some()) {
+            let rows = priced_rows(entry);
+            if !rows.iter().any(|(cells, _)| has_class(cells)) {
+                continue;
+            }
+            classes += 1;
+            let other = unfolded
+                .plans()
+                .iter()
+                .find(|e| e.goal.yaku == entry.goal.yaku)
+                .unwrap();
+            assert_eq!(entry.goal.odds, other.goal.odds);
+            assert!(rows.len() < priced_rows(other).len(), "{hand_str}");
+            priced_as_folded_rows(entry, other);
+            let (f, u) = (entry.ev(), other.ev());
+            assert!(
+                (f - u).abs() < 1e-9 || (f / u - 1.).abs() < 0.05,
+                "{hand_str} {:?}: {f} vs {u}",
+                entry.goal.yaku
+            );
+        }
+        // The dragons of ittsu(m)'s tree are one class, and land
+        // each its own yakuhai, alike.
+        if hand_str == "249m117p4s123456z" {
+            let ranked = folded.ranked(&Policy::default());
+            let ittsu = offered(&ranked, Yaku::Ittsu(0)).unwrap();
+            let share = |t: u8| -> f64 {
+                ittsu
+                    .price
+                    .outcomes
+                    .iter()
+                    .filter(|o| o.yaku.contains(&Yaku::Yakuhai(t)))
+                    .map(|o| o.share)
+                    .sum()
+            };
+            assert!(share(31) > 0.);
+            assert!((share(31) - share(32)).abs() < 1e-9);
+        }
+    }
+    assert!(classes >= 2);
 }
