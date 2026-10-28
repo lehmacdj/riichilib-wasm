@@ -1,7 +1,7 @@
 //! Exact finite-horizon self-draw analysis. Decisions precede unknown draws;
 //! overlapping shape readings never serve as probability events.
 
-use super::agari::{Agari, AgariCalculator};
+use super::agari::{Agari, AgariCalculator, NO_WIND};
 use super::shanten;
 use crate::hand::hand_with_aka;
 use crate::tile::Tile;
@@ -26,8 +26,11 @@ pub struct Request {
     pub dora_indicators: String,
     /// Optional exact unseen pool, already excluding all known tiles.
     pub pool: Option<String>,
-    pub seat: String,
-    pub round: String,
+    /// Seat and round winds. Absent: that wind is nobody's, so
+    /// it scores no yakuhai or pair fu, and the seat is not the
+    /// dealer.
+    pub seat: Option<String>,
+    pub round: Option<String>,
     pub red_fives: [u8; 3],
     /// Own draws to search, 1 to [`MAX_HORIZON`]. Absent: chosen
     /// from the hand, see [`HorizonChoice`].
@@ -44,8 +47,8 @@ impl Default for Request {
             visible: String::new(),
             dora_indicators: String::new(),
             pool: None,
-            seat: "S".into(),
-            round: "E".into(),
+            seat: None,
+            round: None,
             red_fives: [1; 3],
             horizon: None,
             max_work: 5_000_000,
@@ -246,6 +249,7 @@ struct Choice {
 
 #[derive(Clone)]
 struct Engine {
+    /// Wind tile ids, or [`NO_WIND`].
     seat: u8,
     round: u8,
     dora: [u8; 34],
@@ -436,8 +440,8 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
         hand,
         pool,
         Engine {
-            seat: wind(&request.seat)?,
-            round: wind(&request.round)?,
+            seat: request.seat.as_deref().map_or(Ok(NO_WIND), wind)?,
+            round: request.round.as_deref().map_or(Ok(NO_WIND), wind)?,
             dora,
             budget: request.max_work,
             work: 0,
@@ -819,7 +823,7 @@ fn search(
         .fold(0., f64::max);
     let multiplier = if engine.seat == 27 { 1.5 } else { 1. };
     Ok(Report {
-        schema_version: 2,
+        schema_version: 3,
         model: "exact_closed_self_draw".into(),
         request: request.clone(),
         unseen_tiles: count(&pool),

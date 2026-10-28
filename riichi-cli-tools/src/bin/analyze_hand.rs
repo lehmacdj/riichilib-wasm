@@ -491,8 +491,8 @@ struct Args {
 
     /// Seat wind (E/S/W/N). Without it the wind yaku are simply
     /// not candidates: the analysis is blind to them rather than
-    /// guessing which wind scores. --fractal cannot be blind to
-    /// winds: it assumes seat S and round E, and says so
+    /// guessing which wind scores. Under --fractal an unknown
+    /// wind is nobody's: no yakuhai, no pair fu, not the dealer
     #[arg(long, value_parser = parse_wind)]
     seat: Option<u8>,
 

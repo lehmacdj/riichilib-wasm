@@ -132,12 +132,8 @@ pub fn run(
     if let Some(v) = dora {
         request.dora_indicators = v.into();
     }
-    if let Some(v) = seat {
-        request.seat = tile_name(v.into());
-    }
-    if let Some(v) = round {
-        request.round = tile_name(v.into());
-    }
+    request.seat = seat.map(|v| tile_name(v.into()));
+    request.round = round.map(|v| tile_name(v.into()));
     let report = analyze(&request).map_err(|e| {
         let hint = if e.downcast_ref::<OutOfReach>().is_some() {
             "; the plan tree (without --fractal) reads hands this far out"
@@ -151,13 +147,7 @@ pub fn run(
         return Ok(json + "\n");
     }
     let mut out = format!("Analyzing: {hand}\n");
-    out.push_str(&header(
-        &request,
-        opts,
-        &report,
-        seat.is_none(),
-        round.is_none(),
-    ));
+    out.push_str(&header(&request, opts, &report));
     if let Some(points) = report.tsumo_points {
         let _ = writeln!(
             out,
@@ -206,18 +196,14 @@ pub fn run(
 
 /// The context line above the table, in the reading list's
 /// style: what was assumed, then what the analysis is blind to.
-fn header(
-    request: &Request,
-    opts: &Options,
-    report: &Report,
-    no_seat: bool,
-    no_round: bool,
-) -> String {
-    let mut context = vec![
-        "closed self-draw".to_owned(),
-        format!("seat {}", wind_letter(&request.seat)),
-        format!("round {}", wind_letter(&request.round)),
-    ];
+fn header(request: &Request, opts: &Options, report: &Report) -> String {
+    let winds = [("seat", &request.seat), ("round", &request.round)];
+    let mut context = vec!["closed self-draw".to_owned()];
+    for (name, wind) in winds {
+        if let Some(wind) = wind {
+            context.push(format!("{name} {}", wind_letter(wind)));
+        }
+    }
     if !request.dora_indicators.is_empty() {
         context.push(format!("dora {}", request.dora_indicators));
     }
@@ -236,19 +222,17 @@ fn header(
         context.push(format!("pool {pool}"));
     }
     let mut out = format!("Discards ({}), best EV first", context.join(", "));
-    let assumed: Vec<String> = [
-        (no_seat, "seat", &request.seat),
-        (no_round, "round", &request.round),
-    ]
-    .into_iter()
-    .filter(|&(missing, _, _)| missing)
-    .map(|(_, name, wind)| format!("{name} {}", wind_letter(wind)))
-    .collect();
-    if !assumed.is_empty() {
+    let blind: Vec<&str> = winds
+        .into_iter()
+        .filter_map(|(name, wind)| wind.is_none().then_some(name))
+        .collect();
+    if !blind.is_empty() {
         let _ = write!(
             out,
-            "  [no --seat/--round given: assumed {}]",
-            assumed.join(", ")
+            "  [no --{} given: {} wind{} ignored]",
+            blind.join("/--"),
+            blind.join(" and "),
+            if blind.len() > 1 { "s" } else { "" }
         );
     }
     if request.dora_indicators.is_empty() {
@@ -702,7 +686,7 @@ mod tests {
     fn the_table_says_what_it_assumed_and_what_cannot_win() {
         let out = table("1357m2468p1357s11z");
         assert!(
-            out.contains("[no --seat/--round given: assumed seat S, round E]"),
+            out.contains("[no --seat/--round given: seat and round winds ignored]"),
             "{out}"
         );
         assert!(
@@ -713,6 +697,42 @@ mod tests {
         let out = table("234m456p678s22p345s");
         assert!(out.contains("Already complete: a tsumo"), "{out}");
         assert!(out.contains("tenpai") && out.contains("258s×10"), "{out}");
+    }
+
+    #[test]
+    fn an_unknown_wind_is_ignored_and_said() {
+        let hand = "111z234m567p88s34s9m";
+        let run = |seat, round| run(hand, &options(Some(1)), None, seat, round).unwrap();
+        let tenpai = |out: &str| {
+            out.lines()
+                .find(|l| l.contains("9m  tenpai"))
+                .unwrap()
+                .to_owned()
+        };
+        let blind = run(None, None);
+        assert!(blind.contains("(closed self-draw, red fives)"), "{blind}");
+        assert!(
+            blind.contains("[no --seat/--round given: seat and round winds ignored]"),
+            "{blind}"
+        );
+        // The east triplet scores once the round is east.
+        let east = run(None, Some(27));
+        assert!(
+            east.contains("(closed self-draw, round E, red fives)"),
+            "{east}"
+        );
+        assert!(
+            east.contains("[no --seat given: seat wind ignored]"),
+            "{east}"
+        );
+        assert_ne!(tenpai(&east), tenpai(&blind));
+        assert_eq!(tenpai(&run(Some(28), Some(27))), tenpai(&east));
+        let south = run(Some(28), None);
+        assert!(
+            south.contains("[no --round given: round wind ignored]"),
+            "{south}"
+        );
+        assert_eq!(tenpai(&south), tenpai(&blind));
     }
 
     #[test]

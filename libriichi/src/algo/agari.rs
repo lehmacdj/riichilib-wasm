@@ -21,6 +21,11 @@ use tinyvec::ArrayVec;
 
 const AGARI_TABLE_SIZE: usize = 9_362;
 
+/// A [`AgariCalculator::bakaze`] or [`AgariCalculator::jikaze`]
+/// for a wind that is not known: no wind tile is that wind, so
+/// none scores it a yakuhai or pair fu.
+pub const NO_WIND: u8 = 34;
+
 static AGARI_TABLE: LazyLock<BoomHashMap<u32, ArrayVec<[Div; 4]>>> = LazyLock::new(|| {
     let mut raw = GzDecoder::new(include_bytes!("data/agari.bin.gz").as_slice());
 
@@ -84,6 +89,7 @@ pub struct AgariCalculator<'a> {
     pub minkans: &'a [u8],
     pub ankans: &'a [u8],
 
+    /// Wind tile ids, or [`NO_WIND`].
     pub bakaze: u8,
     pub jikaze: u8,
 
@@ -680,11 +686,12 @@ impl<'a> DivWorker<'a> {
                         has_jihai[k as usize - 3 * 9] = true;
                     }
                 }
-                if has_jihai[self.sup.bakaze as usize - 3 * 9] {
+                let has = |wind: u8| has_jihai.get(wind as usize - 3 * 9) == Some(&true);
+                if has(self.sup.bakaze) {
                     // 役牌:門風牌
                     check_early_return! { han += 1 };
                 }
-                if has_jihai[self.sup.jikaze as usize - 3 * 9] {
+                if has(self.sup.jikaze) {
                     // 役牌:場風牌
                     check_early_return! { han += 1 };
                 }
@@ -954,6 +961,36 @@ mod test {
         // yaku into account.
         test_one("1113445678999m", "1m", 4, true, true);
         test_one("1113445678999m", "9m", 4, true, false);
+    }
+
+    #[test]
+    fn no_wind_scores_as_a_guest_wind() {
+        let score = |tehai: &str, winning_tile, wind| {
+            let tehai = hand(tehai).unwrap();
+            AgariCalculator {
+                tehai: &tehai,
+                is_menzen: true,
+                chis: &[],
+                pons: &[],
+                minkans: &[],
+                ankans: &[],
+                bakaze: wind,
+                jikaze: wind,
+                winning_tile,
+                is_ron: false,
+            }
+            .agari(1, 0)
+        };
+        // An east triplet is a yakuhai only to an east wind.
+        let triplet = |wind| score("111z 234m 567p 88s 345s", tu8!(3s), wind);
+        assert_eq!(triplet(NO_WIND), triplet(tu8!(W)));
+        assert_eq!(triplet(NO_WIND), Some(Agari::Normal { fu: 30, han: 1 }));
+        assert_eq!(triplet(tu8!(E)), Some(Agari::Normal { fu: 30, han: 3 }));
+        // A south pair is pair fu only to a south wind.
+        let pair = |wind| score("111m 456p 789s 234s 22z", tu8!(4s), wind);
+        assert_eq!(pair(NO_WIND), pair(tu8!(W)));
+        assert_eq!(pair(NO_WIND), Some(Agari::Normal { fu: 30, han: 1 }));
+        assert_eq!(pair(tu8!(S)), Some(Agari::Normal { fu: 40, han: 1 }));
     }
 
     #[test]

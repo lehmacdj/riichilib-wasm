@@ -42,7 +42,7 @@ avoiding an older Homebrew compiler shadowing it on PATH.
 
 The Rust entry point is `riichi::algo::discard_ev::analyze(&Request)`. The
 WASM entry point is `analyzeDiscardEv(requestJson): string`, returning a JSON
-report with `schema_version: 2`. Example:
+report with `schema_version: 3`. Example:
 
 ```js
 import init, { analyzeDiscardEv } from './ev-pkg/libriichi_wasm.js';

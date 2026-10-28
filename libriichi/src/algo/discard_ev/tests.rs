@@ -157,7 +157,7 @@ fn winning_tile_dora_red_fives_and_dealer_scoring() {
     req.dora_indicators = "4s".into();
     let (_, _, with_dora) = prepare(&req).unwrap();
     assert!(with_dora.score(&hand, 36).unwrap() > engine.score(&hand, 36).unwrap());
-    req.seat = "E".into();
+    req.seat = Some("E".into());
     let (_, _, dealer) = prepare(&req).unwrap();
     assert!(dealer.score(&hand, 36).unwrap() > with_dora.score(&hand, 36).unwrap());
 }
@@ -200,9 +200,9 @@ fn invalid_requests_are_errors_not_panics_or_clamps() {
     r.dora_indicators = "1z1z1z".into();
     analyze(&r).unwrap_err();
     r.dora_indicators.clear();
-    r.seat = "5z".into();
+    r.seat = Some("5z".into());
     analyze(&r).unwrap_err();
-    r.seat = "S".into();
+    r.seat = None;
     r.horizon = Some(7);
     analyze(&r).unwrap_err();
     analyze_json(r#"{"unexpected":true}"#).unwrap_err();
@@ -365,4 +365,28 @@ fn a_hand_too_far_to_win_is_refused_before_searching() {
     assert!(e.to_string().contains("at least 7 own draws"), "{e}");
     let e = analyze(&auto("1357m2468p1357s11z", "246m")).unwrap_err();
     assert!(e.to_string().contains("pool holds only 3 tiles"), "{e}");
+}
+
+#[test]
+fn an_unknown_wind_is_nobodys() {
+    let score = |hand: &str, winning, seat: Option<&str>, round: Option<&str>| {
+        let mut req = request(hand, "", 1);
+        req.pool = None;
+        req.seat = seat.map(Into::into);
+        req.round = round.map(Into::into);
+        let (_, _, engine) = prepare(&req).unwrap();
+        engine
+            .score(&hand_with_aka(hand).unwrap(), winning)
+            .unwrap()
+    };
+    // East triplet, won on 3s: a yakuhai only once a wind is east.
+    let triplet = "111z234m567p88s345s";
+    let blind = score(triplet, 20, None, None);
+    close(blind, score(triplet, 20, Some("W"), Some("W")));
+    assert!(score(triplet, 20, None, Some("E")) > blind);
+    // South pair, won on 4s: pair fu only once a wind is south.
+    let pair = "111m456p789s234s22z";
+    let blind = score(pair, 21, None, None);
+    close(blind, score(pair, 21, Some("W"), Some("W")));
+    assert!(score(pair, 21, Some("S"), None) > blind);
 }
