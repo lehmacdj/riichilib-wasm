@@ -76,9 +76,11 @@ pub enum Yaku {
     Chinitsu(u8),
     /// A triplet of a dragon, or of the seat or round wind.
     Yakuhai(u8),
-    /// Every block contains a terminal or an honor.
+    /// Every block contains a terminal or an honor, and one at
+    /// least is a run.
     Chanta,
-    /// Every block contains a terminal, and no honors appear.
+    /// Every block contains a terminal, no honors appear, and
+    /// one block at least is a run.
     Junchan,
     /// All triplets: four kotsu and a pair.
     Toitoi,
@@ -685,15 +687,19 @@ impl Yaku {
     /// not credit it on. A honitsu in a second suit leaves the
     /// honors alone: a hand of nothing else is tsuuiisou, a
     /// flush in no suit, and not a honitsu in every suit at
-    /// once.
+    /// once. Toitoi beside chanta leaves no run, and chanta
+    /// needs one: terminal and honor triplets alone are
+    /// honroutou, and without the honors chinroutou.
     ///
     /// A set is credited with this yaku only where the reading
     /// cannot just as freely finish as that hand. The hand it
-    /// finishes as instead is a yakuman this module does not
-    /// model, so dropping the credit keeps the price a floor.
+    /// finishes as instead is one this module does not model —
+    /// a yakuman, or honroutou — so dropping the credit keeps
+    /// the price a floor.
     const fn degenerate(self) -> Option<Self> {
         match self {
             Self::Honitsu(s) => Some(Self::Honitsu((s + 1) % 3)),
+            Self::Chanta | Self::Junchan => Some(Self::Toitoi),
             _ => None,
         }
     }
@@ -3553,5 +3559,46 @@ mod tests {
             .filter(|y| matches!(y, Yaku::Honitsu(_) | Yaku::Chinitsu(_)))
             .collect();
         assert_eq!(flushes, vec![Yaku::Honitsu(0)]);
+    }
+
+    #[test]
+    fn chanta_and_junchan_need_a_run() {
+        // 111m 999p 111s 111z 99s: every block holds a terminal
+        // or an honor, and not one is a run. That is honroutou
+        // beside toitoi, not chanta beside toitoi — which no
+        // hand can be, since chanta needs a run.
+        let cells = reading(&[
+            ("111m", 1, 0),
+            ("999p", 1, 0),
+            ("111s", 1, 0),
+            ("111z", 1, 0),
+            ("99s", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(!got.contains(&Yaku::Chanta), "{got:?}");
+        assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        // Without the honor it is chinroutou, not junchan.
+        let cells = reading(&[
+            ("111m", 1, 0),
+            ("999p", 1, 0),
+            ("111s", 1, 0),
+            ("999m", 1, 0),
+            ("99s", 0, 1),
+        ]);
+        let got = pricer.yaku_of(&cells);
+        assert!(!got.contains(&Yaku::Junchan), "{got:?}");
+        assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        // Swap a triplet for a run and it is chanta again.
+        let cells = reading(&[
+            ("123m", 1, 0),
+            ("999p", 1, 0),
+            ("111s", 1, 0),
+            ("111z", 1, 0),
+            ("99s", 0, 1),
+        ]);
+        let got = pricer.yaku_of(&cells);
+        assert!(got.contains(&Yaku::Chanta), "{got:?}");
+        assert!(!got.contains(&Yaku::Toitoi), "{got:?}");
     }
 }
