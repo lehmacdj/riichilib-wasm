@@ -303,7 +303,7 @@ Reading the output:
                  (haitei, houtei, rinshan, chankan) are not
                  counted; chiitoitsu, kokushi and every yakuman
                  but suuankou are not modelled, nor are
-                 sankantsu, shousangen or honroutou; sanankou
+                 sankantsu or shousangen; sanankou
                  and suuankou count only triplets already
                  complete in hand, since under ron a triplet the
                  winning tile completes is open (exact one tile

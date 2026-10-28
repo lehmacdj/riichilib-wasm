@@ -84,6 +84,10 @@ pub enum Yaku {
     Junchan,
     /// All triplets: four kotsu and a pair.
     Toitoi,
+    /// Honroutou: terminals and honors only, at least one of
+    /// each. In four mentsu and a pair that is all triplets, so
+    /// it always comes with toitoi.
+    Honroutou,
     /// All runs, a pair that scores no yakuhai, and a two-sided
     /// wait. The wait is only known one draw from home, so
     /// further out pinfu is credited on its blocks alone.
@@ -180,7 +184,13 @@ impl Yaku {
             .chain((0..3).map(Self::Honitsu))
             .chain((0..3).map(Self::Chinitsu))
             .chain(DRAGONS.map(Self::Yakuhai))
-            .chain([Self::Chanta, Self::Junchan, Self::Pinfu, Self::Toitoi])
+            .chain([
+                Self::Chanta,
+                Self::Junchan,
+                Self::Pinfu,
+                Self::Toitoi,
+                Self::Honroutou,
+            ])
             .chain((0..3).map(Self::Ittsu))
             .chain((0..7).map(Self::Sanshoku))
             .chain((0..9).map(Self::Doukou))
@@ -191,8 +201,8 @@ impl Yaku {
     /// close they are, because the analyzer would price them
     /// wrongly rather than merely roughly.
     ///
-    /// Toitoi and the triplet sanshoku are the list, for one
-    /// reason. Their unfinished blocks are pairs waiting on two
+    /// Toitoi, honroutou and the triplet sanshoku are the list,
+    /// for one reason. Their unfinished blocks are pairs waiting on two
     /// live copies, which is a terrible draw and a fine *call*
     /// — and calls are not modelled, so the analyzer sees only
     /// the bad half. Ranked against goals whose cost it does
@@ -200,7 +210,7 @@ impl Yaku {
     /// the process. `--yaku toitoi` and `--yaku doukou` ask for
     /// them anyway, which is the honest way to offer them.
     pub const fn suppressed(self) -> bool {
-        matches!(self, Self::Toitoi | Self::Doukou(_))
+        matches!(self, Self::Toitoi | Self::Honroutou | Self::Doukou(_))
     }
 
     /// Every yaku worth considering given what is known. The
@@ -226,6 +236,7 @@ impl Yaku {
             Self::Chanta => "chanta".to_owned(),
             Self::Junchan => "junchan".to_owned(),
             Self::Toitoi => "toitoi".to_owned(),
+            Self::Honroutou => "honroutou".to_owned(),
             Self::Pinfu => "pinfu".to_owned(),
             Self::Ittsu(s) => format!("ittsu({})", SUITS[s as usize]),
             Self::Sanshoku(n) => format!("sanshoku({}{}{})", n + 1, n + 2, n + 3),
@@ -249,6 +260,7 @@ impl Yaku {
             "chanta" => return Some(vec![Self::Chanta]),
             "junchan" => return Some(vec![Self::Junchan]),
             "toitoi" => return Some(vec![Self::Toitoi]),
+            "honroutou" => return Some(vec![Self::Honroutou]),
             "pinfu" => return Some(vec![Self::Pinfu]),
             _ => {}
         }
@@ -319,6 +331,7 @@ impl Yaku {
             Self::Tanyao => tile < 27 && (1..=7).contains(&num),
             Self::Honitsu(s) => tile >= 27 || suit == s,
             Self::Chinitsu(s) => tile < 27 && suit == s,
+            Self::Honroutou => tile >= 27 || num % 8 == 0,
             // Yakuhai and chanta constrain which *blocks* may
             // be built, not which tiles may be held, so neither
             // forbids a tile outright; see
@@ -625,7 +638,7 @@ impl Yaku {
             // opens. The triplet sanshoku, alone among the
             // three, keeps both.
             Self::Chanta | Self::Ittsu(_) | Self::Sanshoku(_) => 1 + u8::from(ctx.closed),
-            Self::Toitoi | Self::Doukou(_) | Self::Sanankou => 2,
+            Self::Toitoi | Self::Honroutou | Self::Doukou(_) | Self::Sanankou => 2,
             // Neither survives an open hand at all, rather than
             // merely scoring less; see [`Yaku::requires_closed`].
             Self::Pinfu | Self::Iipeiko(_) => u8::from(ctx.closed),
@@ -682,25 +695,32 @@ impl Yaku {
         }
     }
 
-    /// The yaku whose blocks, beside this one's, leave only the
-    /// hands this one's own constraint admits but the rules do
-    /// not credit it on. A honitsu in a second suit leaves the
-    /// honors alone: a hand of nothing else is tsuuiisou, a
-    /// flush in no suit, and not a honitsu in every suit at
-    /// once. Toitoi beside chanta leaves no run, and chanta
-    /// needs one: terminal and honor triplets alone are
-    /// honroutou, and without the honors chinroutou.
+    /// The sets of yaku whose blocks, beside this one's, leave
+    /// only the hands this one's own constraint admits but the
+    /// rules do not credit it on. A honitsu in a second suit
+    /// leaves the honors alone: a hand of nothing else is
+    /// tsuuiisou, a flush in no suit, and not a honitsu in every
+    /// suit at once. Toitoi beside chanta leaves no run, and
+    /// chanta needs one: terminal and honor triplets alone are
+    /// honroutou, and without the honors chinroutou. Honroutou
+    /// needs a terminal and an honor both: junchan's tiles leave
+    /// it no honor (chinroutou), and two honitsu leave it no
+    /// terminal (tsuuiisou).
     ///
     /// A set is credited with this yaku only where the reading
-    /// cannot just as freely finish as that hand. The hand it
-    /// finishes as instead is one this module does not model —
-    /// a yakuman, or honroutou — so dropping the credit keeps
-    /// the price a floor.
-    const fn degenerate(self) -> Option<Self> {
+    /// cannot just as freely finish as each of those hands. The
+    /// hand it finishes as instead is one this module does not
+    /// model, or one credited apart — a yakuman, or honroutou —
+    /// so dropping the credit keeps the price a floor.
+    fn degenerate(self) -> Vec<Vec<Self>> {
         match self {
-            Self::Honitsu(s) => Some(Self::Honitsu((s + 1) % 3)),
-            Self::Chanta | Self::Junchan => Some(Self::Toitoi),
-            _ => None,
+            Self::Honitsu(s) => vec![vec![Self::Honitsu((s + 1) % 3)]],
+            Self::Chanta | Self::Junchan => vec![vec![Self::Toitoi]],
+            Self::Honroutou => vec![
+                vec![Self::Junchan],
+                vec![Self::Honitsu(0), Self::Honitsu(1)],
+            ],
+            _ => Vec::new(),
         }
     }
 
@@ -904,8 +924,8 @@ impl Pricer {
     /// is not.
     fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
         self.placement(set, cells, dist).is_some()
-            && set.iter().filter_map(|y| y.degenerate()).all(|other| {
-                let with: Vec<Yaku> = set.iter().copied().chain([other]).collect();
+            && set.iter().flat_map(|y| y.degenerate()).all(|other| {
+                let with: Vec<Yaku> = set.iter().copied().chain(other).collect();
                 self.placement(&with, cells, dist).is_none()
             })
     }
@@ -3544,6 +3564,8 @@ mod tests {
             "{got:?}"
         );
         assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        // Nor is it honroutou: with no terminal it is tsuuiisou.
+        assert!(!got.contains(&Yaku::Honroutou), "{got:?}");
         // One manzu triplet makes it the manzu honitsu, and only
         // that one.
         let cells = reading(&[
@@ -3578,7 +3600,9 @@ mod tests {
         let got = pricer.yaku_of(&cells);
         assert!(!got.contains(&Yaku::Chanta), "{got:?}");
         assert!(got.contains(&Yaku::Toitoi), "{got:?}");
-        // Without the honor it is chinroutou, not junchan.
+        assert!(got.contains(&Yaku::Honroutou), "{got:?}");
+        // Without the honor it is chinroutou, not junchan, and
+        // not honroutou either.
         let cells = reading(&[
             ("111m", 1, 0),
             ("999p", 1, 0),
@@ -3588,6 +3612,7 @@ mod tests {
         ]);
         let got = pricer.yaku_of(&cells);
         assert!(!got.contains(&Yaku::Junchan), "{got:?}");
+        assert!(!got.contains(&Yaku::Honroutou), "{got:?}");
         assert!(got.contains(&Yaku::Toitoi), "{got:?}");
         // Swap a triplet for a run and it is chanta again.
         let cells = reading(&[
@@ -3656,13 +3681,12 @@ mod tests {
             if counts.iter().any(|&c| c > 4) {
                 continue;
             }
-            // Honroutou and shousangen are scored by agari and
-            // not modelled here.
-            let yaochuu = (0..34).all(|t| counts[t] == 0 || t >= 27 || t % 9 % 8 == 0);
+            // Shousangen is scored by agari and not modelled
+            // here.
             let dragons = &counts[31..34];
             let shousangen =
                 dragons.iter().filter(|&&c| c >= 3).count() == 2 && dragons.contains(&2);
-            let unmodelled = 2 * (u8::from(yaochuu) + u8::from(shousangen));
+            let unmodelled = 2 * u8::from(shousangen);
             let yaku = pricer.yaku_of(&blocks);
             for (at, b) in blocks.iter().enumerate() {
                 for tile in (0..34_u8).filter(|&t| b.counts[t as usize] > 0) {
