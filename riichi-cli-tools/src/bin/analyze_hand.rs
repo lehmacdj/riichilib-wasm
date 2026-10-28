@@ -534,7 +534,10 @@ struct Args {
     /// this many tiles over the optimal distance surface as
     /// upgrade goal shares («…») and Plan+ rows explaining
     /// improvement tiles. The budget is per root-to-leaf path.
-    /// 0 (the default) restores exact-only output; at most 1
+    /// Slack can also regroup the hand: tiles a slower reading
+    /// ties together become one group, so exact plans may sit
+    /// deeper than without it. 0 (the default) restores
+    /// exact-only output; at most 1
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
     slack: u8,
 
