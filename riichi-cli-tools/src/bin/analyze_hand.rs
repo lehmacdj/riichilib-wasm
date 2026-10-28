@@ -227,16 +227,18 @@ Reading the output:
                  'cannot finish in N draws' instead of p= and ev=. It
                  is dropped when the hand already lands it for
                  certain on a reading above, or when a yaku that
-                 supersedes it is no further off. A reading that
-                 holds the same tiles as another while accepting
-                 fewer of them is not a line (you cannot narrow
+                 supersedes it is no further off. A reading is
+                 dropped when another keeps the same tiles, is
+                 no further away, and accepts every tile it does:
+                 it is dominated (at tenpai, you cannot narrow
                  your own wait to chase a yaku — passing the tile
-                 is furiten): within one goal its share passes to
-                 the wider reading, whose outcomes then name what
-                 it paid, and between goals it is simply dropped.
-                 The same tiles with the same wait is one reading,
-                 listed once, under the hand as it stands if it
-                 is one of its readings. Of a family like the
+                 is furiten). Within one goal its share passes to
+                 the dominating reading, whose outcomes then name
+                 what it paid, and between goals it is simply
+                 dropped. The same tiles at the same distance
+                 with the same wait is one reading, listed once,
+                 under the hand as it stands if it is one of its
+                 readings. Of a family like the
                  seven sanshoku, the members at the closest
                  distance are priced and the one worth most is
                  shown. --yaku overrides all of it but the last

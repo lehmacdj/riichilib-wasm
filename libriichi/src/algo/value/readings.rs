@@ -21,8 +21,8 @@ use std::rc::Rc;
 /// One reading of the whole hand, with its price.
 ///
 /// The price is the reading's own share of its goal, plus the
-/// shares of any readings of the same goal the furiten rule
-/// folded into it; see [`Valued::ranked`].
+/// shares of any readings of the same goal it dominates; see
+/// [`Valued::ranked`].
 #[derive(Debug, Clone)]
 pub enum Reading<'a> {
     /// One exact plan of a goal's tree.
@@ -151,11 +151,13 @@ pub struct Policy {
     /// certain on some reading, or one a yaku that supersedes it
     /// reaches no further off (junchan over chanta).
     pub supersede: bool,
-    /// Drop a reading that holds the same tiles as another while
-    /// accepting only some of what it accepts — you cannot narrow
-    /// your own wait, because passing your winning tile is
-    /// furiten. Within one goal its share passes to the wider
-    /// reading; see [`Valued::ranked`].
+    /// Drop a reading when another reading keeps the same tiles,
+    /// is no further away, and accepts everything it does: it is
+    /// dominated, since the other line takes every tile it would
+    /// at least as soon. At tenpai this is furiten — you cannot
+    /// narrow your own wait, because passing your winning tile
+    /// is furiten. Within one goal its share passes to the
+    /// dominating reading; see [`Valued::ranked`].
     pub furiten: bool,
     /// At most this many readings of any one goal, the best
     /// listed and the rest summed as [`RankedGoal::truncated`].
@@ -211,7 +213,7 @@ pub struct RankedGoal<'a> {
     /// Its scored tree, for a goal that has one.
     pub plans: Option<&'a GoalPlans<'a>>,
     /// Its readings, best first, each carrying the shares of the
-    /// readings of this goal the furiten rule folded into it.
+    /// readings of this goal it dominates.
     pub readings: Vec<Reading<'a>>,
     /// Its readings' prices combined: what aiming at it is worth.
     pub price: Price,
@@ -288,6 +290,8 @@ struct Candidate<'a> {
     readings: Vec<Reading<'a>>,
     /// What each reading keeps and waits for; see [`row_shapes`].
     shapes: Vec<Vec<Shape>>,
+    /// Tiles each reading is from complete.
+    distances: Vec<u16>,
 }
 
 impl Candidate<'_> {
@@ -324,24 +328,25 @@ impl<'a> Valued<'a> {
     /// list — readings, or goals hung on the shape tree — shows
     /// what it returns.
     ///
-    /// A reading that holds the same tiles as another and accepts
-    /// only some of what it accepts is not a line you can play
-    /// (see [`Policy::furiten`]), but what it says is still true:
-    /// the wider line sometimes pays what the narrow one does.
-    /// So within one goal the narrow reading's share of the
-    /// goal's odds passes to the wide one, whose outcomes then
-    /// name it, and the goal's readings still sum to the goal.
-    /// Two goals' odds come from separate whole-hand recursions,
-    /// so between goals nothing passes: the narrow reading is
-    /// simply dropped, and the hand as it stands never gives a
-    /// reading up to another goal.
+    /// A reading dominated by another — the same tiles kept, no
+    /// nearer, and accepting only some of what the other accepts
+    /// — is not a line you would play (see [`Policy::furiten`]),
+    /// but what it says is still true: the dominating line
+    /// sometimes pays what it does. So within one goal the
+    /// dominated reading's share of the goal's odds passes to the
+    /// dominating one, whose outcomes then name it, and the
+    /// goal's readings still sum to the goal. Two goals' odds
+    /// come from separate whole-hand recursions, so between goals
+    /// nothing passes: the dominated reading is simply dropped,
+    /// and the hand as it stands never gives a reading up to
+    /// another goal.
     ///
-    /// The same tiles with the same acceptance is one reading,
-    /// listed once: under one goal it is merged, and between goals
-    /// it stays with the goal that comes first (the hand as it
-    /// stands, then a goal with a tree), even when the other was
-    /// asked for — one line quoted at two prices is a
-    /// contradiction, not a comparison.
+    /// The same tiles at the same distance with the same
+    /// acceptance is one reading, listed once: under one goal it
+    /// is merged, and between goals it stays with the goal that
+    /// comes first (the hand as it stands, then a goal with a
+    /// tree), even when the other was asked for — one line quoted
+    /// at two prices is a contradiction, not a comparison.
     ///
     /// Goals are then admitted against the bar (see
     /// [`Policy::bar`]) on what their surviving readings are worth
@@ -366,6 +371,7 @@ impl<'a> Valued<'a> {
                     goal: entry.goal,
                     plans: Some(entry),
                     shapes: readings.iter().map(row_shapes).collect(),
+                    distances: readings.iter().map(Reading::distance).collect(),
                     readings,
                 };
                 let kept = select(std::slice::from_ref(&plain), &[true], policy.furiten);
@@ -394,6 +400,7 @@ impl<'a> Valued<'a> {
                 goal: entry.goal,
                 plans: Some(entry),
                 shapes: readings.iter().map(row_shapes).collect(),
+                distances: readings.iter().map(Reading::distance).collect(),
                 readings,
             });
         }
@@ -414,6 +421,7 @@ impl<'a> Valued<'a> {
                 goal,
                 plans: None,
                 shapes: readings.iter().map(row_shapes).collect(),
+                distances: readings.iter().map(Reading::distance).collect(),
                 readings,
             });
         }
@@ -510,7 +518,7 @@ fn sort_best_first(readings: &mut [Reading<'_>]) {
     });
 }
 
-/// What one candidate keeps under the furiten rule.
+/// What one candidate keeps under the dominance rule.
 struct Selected<'a> {
     readings: Vec<Reading<'a>>,
     /// Whether a reading of it was the same line as another
@@ -518,13 +526,13 @@ struct Selected<'a> {
     restated: bool,
 }
 
-/// The readings each admitted candidate keeps under the furiten
-/// rule; see [`Valued::ranked`]. A candidate not admitted keeps
+/// The readings each admitted candidate keeps under the
+/// dominance rule; see [`Valued::ranked`]. A candidate not admitted keeps
 /// nothing and takes nothing from anyone.
 fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) -> Vec<Selected<'a>> {
-    // Within each goal: widest first, so a reading only ever
-    // folds into one that is itself kept, and chains end at the
-    // widest reading in one step.
+    // Within each goal: widest first, then nearest, so a reading
+    // only ever folds into one that is itself kept, and chains
+    // end at the dominant reading in one step.
     let mut kept: Vec<Vec<usize>> = Vec::with_capacity(candidates.len());
     let mut folded: Vec<Vec<Vec<usize>>> = Vec::with_capacity(candidates.len());
     for (c, &admit) in candidates.iter().zip(admitted) {
@@ -537,6 +545,7 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
                     .1
                     .len()
                     .cmp(&c.shapes[a][0].1.len())
+                    .then(c.distances[a].cmp(&c.distances[b]))
                     .then_with(|| c.readings[b].ev().total_cmp(&c.readings[a].ev()))
                     .then(a.cmp(&b))
             });
@@ -548,10 +557,11 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
             for i in order {
                 let wider = c.shapes[i].iter().find_map(|(tiles, acc)| {
                     by_tiles.get(tiles)?.iter().copied().find(|&slot| {
-                        c.shapes[mine[slot]].iter().any(|(other, other_acc)| {
+                        let j = mine[slot];
+                        c.shapes[j].iter().any(|(other, other_acc)| {
                             other == tiles
-                                && covers(other_acc, acc)
-                                && (narrows || acc.len() == other_acc.len())
+                                && dominance((c.distances[j], other_acc), (c.distances[i], acc))
+                                    .is_some_and(|same| narrows || same)
                         })
                     })
                 });
@@ -585,7 +595,7 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
         let mut out = Vec::new();
         let mut restated = false;
         for (slot, &i) in kept[ci].iter().enumerate() {
-            // Narrower than another goal's reading, or the same
+            // Dominated by another goal's reading, or the same
             // line as the reading of a goal that comes first.
             let mut narrower = false;
             let mut same = false;
@@ -596,14 +606,14 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
                             continue;
                         }
                         let other = &candidates[cj];
-                        for (_, other_acc) in other.shapes[j]
-                            .iter()
-                            .filter(|(o, a)| o == tiles && covers(a, acc))
-                        {
-                            if acc.len() < other_acc.len() {
-                                narrower |= furiten && !c.goal.forced;
-                            } else {
-                                same |= (other.precedence(), cj) < (c.precedence(), ci);
+                        for (_, other_acc) in other.shapes[j].iter().filter(|(o, _)| o == tiles) {
+                            match dominance((other.distances[j], other_acc), (c.distances[i], acc))
+                            {
+                                Some(false) => narrower |= furiten && !c.goal.forced,
+                                Some(true) => {
+                                    same |= (other.precedence(), cj) < (c.precedence(), ci);
+                                }
+                                None => {}
                             }
                         }
                     }
@@ -635,6 +645,16 @@ fn select<'a>(candidates: &[Candidate<'a>], admitted: &[bool], furiten: bool) ->
 /// Whether acceptance `wide` takes every tile `narrow` does.
 fn covers(wide: &[u8], narrow: &[u8]) -> bool {
     narrow.iter().all(|t| wide.contains(t))
+}
+
+/// Whether a reading at `wide`'s distance and acceptance
+/// dominates one at `narrow`'s, both keeping the same tiles: no
+/// further away, and accepting every tile it does. `Some(true)`
+/// when they tie on both counts — one line, not two — and
+/// `Some(false)` when `wide` is strictly the better.
+fn dominance(wide: (u16, &[u8]), narrow: (u16, &[u8])) -> Option<bool> {
+    (wide.0 <= narrow.0 && covers(wide.1, narrow.1))
+        .then_some(wide.0 == narrow.0 && wide.1.len() == narrow.1.len())
 }
 
 /// Which candidates `policy` admits given what each keeps.
@@ -959,5 +979,23 @@ fn row_shapes(row: &Reading<'_>) -> Vec<Shape> {
             }
             vec![(kept, reading.acceptance(&[4; 34]).0)]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dominance;
+
+    #[test]
+    fn a_reading_is_dominated_only_by_one_no_further_away() {
+        let wide: &[u8] = &[1, 2, 3];
+        let narrow: &[u8] = &[2];
+        assert_eq!(dominance((2, wide), (2, narrow)), Some(false));
+        assert_eq!(dominance((2, wide), (3, wide)), Some(false));
+        assert_eq!(dominance((2, wide), (2, wide)), Some(true));
+        // Wider but further off: the narrow reading is the faster
+        // line, and nothing dominates it.
+        assert_eq!(dominance((3, wide), (2, narrow)), None);
+        assert_eq!(dominance((2, narrow), (2, wide)), None);
     }
 }
