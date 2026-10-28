@@ -555,10 +555,10 @@ fn value_goals(
             &mut PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon),
         );
         //
-        // Each is scored over the whole horizon, though, so a goal
-        // further off than the draws left can still multiply out
-        // to odds above zero; it cannot finish, and its odds are
-        // zero.
+        // Blocks owing more than the draws left are scored over
+        // the draws they owe, though, so a goal further off than
+        // the draws left can still multiply out to odds above zero;
+        // it cannot finish, and its odds are zero.
         let odds = if distance > t.draws.horizon {
             0.
         } else {

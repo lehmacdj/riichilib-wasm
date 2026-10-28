@@ -1363,13 +1363,23 @@ impl PlanScorer {
         self.joint(&mut cells)
     }
 
-    /// Odds that every one of `cells` reaches its share within
-    /// the draws left, together.
+    /// Odds that every one of `cells` reaches its share, together,
+    /// within the draws left or the draws they owe, whichever is
+    /// more.
+    ///
+    /// Within the draws left this is the chance they complete.
+    /// Cells owing more than that cannot complete, and are scored
+    /// over exactly the draws they owe — the chance that every
+    /// draw advances them — which still puts the closer and the
+    /// wider of them first; a caller marks them out of reach by
+    /// their distance.
     pub fn joint(&mut self, cells: &mut [ShapedCell<'_>]) -> f64 {
-        self.joint_over(cells, self.horizon)
+        self.joint_over(cells, true)
     }
 
-    fn joint_over(&mut self, cells: &mut [ShapedCell<'_>], draws: u8) -> f64 {
+    /// [`Self::joint`], over the draws left even where the cells
+    /// owe more unless `stretch` is set.
+    fn joint_over(&mut self, cells: &mut [ShapedCell<'_>], stretch: bool) -> f64 {
         let mut tables = self.tables.borrow_mut();
         let mut open = Vec::with_capacity(cells.len());
         for cell in cells.iter_mut() {
@@ -1383,6 +1393,12 @@ impl PlanScorer {
             }
             open.push(at);
         }
+        let owed: u8 = open.iter().map(|&at| tables.cells[at].dist[0]).sum();
+        let draws = if stretch {
+            self.horizon.max(owed)
+        } else {
+            self.horizon
+        };
         let draws = draws.min(u8::try_from(self.unseen).unwrap_or(u8::MAX));
         match open.as_slice() {
             [] => 1.,
@@ -1408,7 +1424,7 @@ impl PlanScorer {
                 counts: *counts,
                 share,
             }],
-            self.horizon,
+            false,
         )
     }
 
@@ -1419,8 +1435,9 @@ impl PlanScorer {
     }
 
     /// The odds of `plan` from one recursion over the joint state
-    /// of every cell, the whole wall its pool: what the split
-    /// factorises, less its one piece of hindsight.
+    /// of every cell, the whole wall its pool, over the draws
+    /// [`Self::joint`] takes: what the split factorises, less its
+    /// one piece of hindsight.
     #[cfg(test)]
     fn whole_joint(&self, nodes: &[Node], plan: &Plan) -> f64 {
         let graphs: Vec<CellGraph> = nodes
@@ -1432,7 +1449,7 @@ impl PlanScorer {
             .filter(|g| g.dist[0] > 0)
             .collect();
         let cells: Vec<&CellGraph> = graphs.iter().collect();
-        let draws = self.horizon;
+        let draws = self.horizon.max(graphs.iter().map(|g| g.dist[0]).sum());
         run(&cells, &self.live, f64::from(self.unseen), draws, draws).0[0]
     }
 }
@@ -1594,13 +1611,6 @@ pub fn hand_goal(tehai: &[u8; 34], mg: Option<u8>, pg: Option<u8>) -> Result<(u8
 /// the last.
 pub const fn draws_left(turn: u8) -> u8 {
     18_u8.saturating_sub(turn)
-}
-
-/// The lookahead plans are scored over on turn `turn`: the draws
-/// left, but at least one, so that the order of plans still says
-/// which is closest when no draw is left to complete any of them.
-pub fn horizon_for_turn(turn: u8) -> u8 {
-    draws_left(turn).clamp(1, 17)
 }
 
 /// The draws a hand has left to complete in: what the wall still
@@ -3523,19 +3533,48 @@ mod tests {
     }
 
     #[test]
-    fn plans_that_cannot_complete_are_ordered_by_width() {
-        assert_eq!(draws_left(18), 0);
-        assert_eq!(horizon_for_turn(18), 1);
-        // With one draw left nothing two tiles away completes,
-        // so every plan scores zero; the widest still leads.
-        let tiles = hand("13m24p579s1234567z").unwrap();
-        let root = analyze_hand(&tiles, 4, 1);
-        let live = live_counts(&tiles);
+    fn plans_that_cannot_complete_are_scored_over_the_draws_they_owe() {
+        // With one draw left, or none, no plan of 135m79p can
+        // complete. Each is scored on the chance that every draw
+        // it owes advances it, which keeps the order the draws
+        // left would give it: two one-tile cells wanting eight
+        // and six copies, then one wanting a 2m-or-4m and an 8p,
+        // then one cell two draws out.
+        let tiles = hand("135m79p").unwrap();
+        let root = analyze_hand(&tiles, 1, 1);
         let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
-        let plans = enumerate_plans_multi(&lists, &root.goals, &live, unseen_of(&live), 0, 1);
-        let widths: Vec<u8> = plans[0].iter().map(|p| p.acceptance_count).collect();
-        assert!(widths.len() > 1);
-        assert!(widths.windows(2).all(|w| w[0] >= w[1]), "{widths:?}");
+        let live = live_counts(&tiles);
+        let order = |turn: u8| -> Vec<(Vec<(u8, u8)>, f64)> {
+            let (unseen, draws) = (unseen_of(&live), draws_left(turn));
+            let mut scorer = PlanScorer::new(&live, unseen, draws);
+            let mut scored: Vec<(Vec<(u8, u8)>, f64)> = Vec::new();
+            for (nodes, plans) in lists.iter().zip(enumerate_plans_multi(
+                &lists,
+                &root.goals,
+                &live,
+                unseen,
+                0,
+                draws,
+            )) {
+                for plan in plans.iter().filter(|p| p.goal != (0, 0)) {
+                    scored.push((plan.shares.clone(), scorer.completion(nodes, plan)));
+                }
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored
+        };
+        assert_eq!(draws_left(18), 0);
+        let late = order(17);
+        assert_eq!(late.len(), 3, "{late:?}");
+        assert_eq!(
+            late.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+            order(6).iter().map(|(s, _)| s.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(late, order(18));
+        // The leader owes two tiles, one of eight copies and one of
+        // six, in either order, from 131.
+        let both = 2. * 8. * 6. / (131. * 130.);
+        assert!((late[0].1 - both).abs() < 1e-12, "{late:?}");
     }
 
     #[test]

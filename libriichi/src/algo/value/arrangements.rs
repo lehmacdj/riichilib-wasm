@@ -29,7 +29,14 @@ pub(super) fn priced_arrangements<'a>(
     let valuer = valuers.get(pricing, &draws.live);
     let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
     let odds: Vec<f64> = arrangements.iter().map(|a| a.odds(&mut scorer)).collect();
-    let total: f64 = odds.iter().sum();
+    // One owing more than the draws left is scored over the draws
+    // it owes; it cannot complete, and takes no share.
+    let total: f64 = arrangements
+        .iter()
+        .zip(&odds)
+        .filter(|(a, _)| a.cost <= draws.horizon)
+        .map(|(_, odds)| odds)
+        .sum();
     let priced: Vec<(&Arrangement, Price, bool)> = arrangements
         .iter()
         .zip(&odds)
@@ -47,9 +54,8 @@ pub(super) fn priced_arrangements<'a>(
             // there is nothing left for the draws to decide: its
             // yaku is not in doubt the way a plan's is.
             let share = if total > 0. { own / total } else { 0. };
-            // Each block is scored over the whole horizon, so a
-            // reading owing more than the draws left in all would
-            // otherwise keep odds it does not have.
+            // A reading owing more than the draws left keeps the
+            // odds it was ordered by, which it does not have.
             let odds = if arrangement.cost > draws.horizon {
                 0.
             } else {

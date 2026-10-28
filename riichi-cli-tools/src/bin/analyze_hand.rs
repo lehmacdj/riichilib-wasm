@@ -9,7 +9,7 @@ use riichi::algo::shanten;
 use riichi::algo::structure::{
     Block, Draws, FULL_HAND, MAX_EXACT_DISTANCE, Node, Plan, ShapeStats, TileGroup, View,
     ViewStyle, analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal,
-    horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
+    node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
     Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row, ScoredPlan,
@@ -1581,7 +1581,7 @@ fn main() {
         ViewStyle::Refined
     };
     let slack = args.slack;
-    let draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
+    let draws = Draws::for_hand(&tehai, draws_left(args.turn));
     // Value only means anything for a hand that could win.
     // A fragment has no yaku to reach and no points to name, so
     // it is ranked on speed alone whatever the value flags say.
@@ -2904,7 +2904,7 @@ mod tests {
         let tehai = hand(&args.hand).unwrap();
         aka::hold(red_fives(&args.hand), aka::fives(&tehai));
         let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
-        opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(args.turn));
+        opts.tree.draws = Draws::for_hand(&tehai, draws_left(args.turn));
         let situation = situation(&args, ViewStyle::Refined);
         let mut goals = Goals::new(&tehai, 4, 1, &situation, opts.tree).unwrap();
         if plain_only {
@@ -4165,7 +4165,7 @@ mod tests {
                 0,
                 Score::from_kinds(&[ScoreKind::Plans]),
             );
-            opts.tree.draws = Draws::for_hand(&tehai, horizon_for_turn(turn));
+            opts.tree.draws = Draws::for_hand(&tehai, draws_left(turn));
             let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws);
             let mut out = String::new();
             render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);

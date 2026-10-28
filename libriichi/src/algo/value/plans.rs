@@ -288,7 +288,14 @@ pub fn scored_plans(
     };
     let pricing = price.pricing;
 
-    let total: f64 = exact.iter().map(|e| e.odds).sum();
+    // A plan owing more than the draws left is scored over the
+    // draws it owes, to order it; it cannot complete, and takes no
+    // share.
+    let reachable = |e: &ScoredPlan| {
+        plan_distance(&per_view[e.view][e.plan]).saturating_add(price.extra_draws())
+            <= t.draws.horizon
+    };
+    let total: f64 = exact.iter().filter(|e| reachable(e)).map(|e| e.odds).sum();
     let mut valuers = price.valuers.borrow_mut();
     let valuer = valuers.get(pricing, &t.draws.live);
     for entry in &mut exact {
