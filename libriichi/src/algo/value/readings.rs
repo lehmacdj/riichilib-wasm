@@ -161,7 +161,7 @@ impl GoalPlans<'_> {
 /// readings cost in draws; they are still held to the rest: a
 /// reading is one reading, listed once, however many goals
 /// reach it, and `per_goal_cap` lists only their best.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Policy {
     /// Admit a yaku goal only when it is worth at least the
     /// *weakest* reading of the hand as it stands at its best
@@ -181,6 +181,12 @@ pub struct Policy {
     /// is furiten. Within one goal its share passes to the
     /// dominating reading; see [`Valued::ranked`].
     pub furiten: bool,
+    /// The least a goal is worth listing for: a yaku goal worth
+    /// less is not offered, whatever the bar, and the hand as it
+    /// stands, worth less, is a [`Verdict`] rather than readings.
+    /// Half a point is what the list prints as zero, so a goal
+    /// under it has no figure to rank it by.
+    pub least_ev: f64,
     /// At most this many readings of any one goal, the best
     /// listed and the rest summed as [`RankedGoal::truncated`].
     /// `None` keeps every one; the readings of the hand as it
@@ -195,6 +201,7 @@ impl Default for Policy {
             bar: true,
             supersede: true,
             furiten: true,
+            least_ev: 0.5,
             per_goal_cap: None,
         }
     }
@@ -214,6 +221,9 @@ pub struct Ranked<'a> {
     /// Whether any goal shows fewer readings than it kept; see
     /// [`RankedGoal::truncated`].
     pub truncated: bool,
+    /// The yaku goals left out for being worth less than
+    /// [`Policy::least_ev`], each with why.
+    pub dropped: Vec<(&'a Goal, Verdict)>,
 }
 
 impl<'a> Ranked<'a> {
@@ -247,12 +257,47 @@ pub struct RankedGoal<'a> {
     /// yaku's past the readings worth showing. They are part of
     /// its worth, so `price` is `readings` and these together.
     pub truncated: Option<Truncated<'a>>,
+    /// Why it is worth less than [`Policy::least_ev`], for the
+    /// hand as it stands when it is: it is still listed, and
+    /// its readings still sum to it, but there is nothing in them
+    /// to rank.
+    pub verdict: Option<Verdict>,
     /// Whether the search for its readings stopped short, so that
     /// its readings divide the odds of those found rather than of
     /// every reading it has; see [`Found::incomplete`].
     ///
     /// [`Found::incomplete`]: crate::algo::yaku::Found::incomplete
     pub incomplete: bool,
+}
+
+/// Why a goal is worth less than [`Policy::least_ev`]: the first
+/// of these that holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It owes more tiles than there are draws left.
+    CannotComplete,
+    /// It can finish, but as an open hand with no yaku, which
+    /// cannot win.
+    NoYaku,
+    /// Its odds are a floor, not a measurement: it is further out
+    /// than they are scored to; see [`Price::floored`].
+    NotMeasured,
+    /// It was measured, and is worth less.
+    UnderAPoint,
+}
+
+impl Verdict {
+    fn of(goal: &Goal, price: &Price, horizon: u8) -> Self {
+        if !goal.finishes(horizon) {
+            Self::CannotComplete
+        } else if price.outcomes.iter().all(|o| o.points == 0) {
+            Self::NoYaku
+        } else if price.floored {
+            Self::NotMeasured
+        } else {
+            Self::UnderAPoint
+        }
+    }
 }
 
 /// Readings a goal kept but does not list.
@@ -420,19 +465,28 @@ impl<'a> Valued<'a> {
                 reading_bar(kept[0].readings.iter().map(|r| (entry.goal, r)))
             }
             _ => f64::NEG_INFINITY,
+        }
+        .max(policy.least_ev);
+        let horizon = self.goals.tree.draws.horizon;
+        let mut dropped: Vec<(&Goal, Verdict)> = Vec::new();
+        let mut hopeless = |goal: &'a Goal, price: Price| {
+            let under = goal.yaku.is_some() && !goal.forced && price.ev < bar;
+            if under && price.ev < policy.least_ev {
+                dropped.push((goal, Verdict::of(goal, &price, horizon)));
+            }
+            under
         };
-        let hopeless = |goal: &Goal, ev: f64| goal.yaku.is_some() && !goal.forced && ev < bar;
         // A reading owing more tiles than there are draws left
         // cannot finish, so it is not on offer either; the hand as
         // it stands still lists its own, to show its shape, and a
         // goal asked for is shown whatever it costs.
-        let horizon = self.goals.tree.draws.horizon;
         let finishes = |goal: &Goal, r: &Reading<'_>| {
             goal.yaku.is_none() || goal.forced || r.distance() <= u16::from(horizon)
         };
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         for entry in &self.plans {
-            if skip(entry.goal) || hopeless(entry.goal, entry.ev()) {
+            let price = combined_price(entry.exact.iter().filter_map(|e| e.price.as_ref()));
+            if skip(entry.goal) || hopeless(entry.goal, price) {
                 continue;
             }
             let mut readings = Vec::new();
@@ -447,7 +501,7 @@ impl<'a> Valued<'a> {
             });
         }
         for (goal, priced) in &self.arrangements {
-            if skip(goal) || hopeless(goal, priced.iter().map(|r| r.price.ev).sum()) {
+            if skip(goal) || hopeless(goal, combined_price(priced.iter().map(|r| &r.price))) {
                 continue;
             }
             let readings: Vec<Reading<'_>> = priced
@@ -468,7 +522,7 @@ impl<'a> Valued<'a> {
             });
         }
         for &(goal, reading, ref price) in &self.forms {
-            if skip(goal) || hopeless(goal, price.ev) {
+            if skip(goal) || hopeless(goal, price.clone()) {
                 continue;
             }
             let readings: Vec<Reading<'_>> = std::iter::once(Reading::Form {
@@ -528,6 +582,8 @@ impl<'a> Valued<'a> {
                     hidden,
                 }),
                 readings: shown,
+                verdict: (candidate.goal.yaku.is_none() && price.ev < policy.least_ev)
+                    .then(|| Verdict::of(candidate.goal, &price, horizon)),
                 price,
                 restated,
                 incomplete: candidate.goal.arrangements.incomplete,
@@ -551,6 +607,7 @@ impl<'a> Valued<'a> {
             goals,
             hand_ev,
             truncated,
+            dropped,
         }
     }
 
@@ -736,7 +793,8 @@ fn admit(
         )
     } else {
         f64::NEG_INFINITY
-    };
+    }
+    .max(policy.least_ev);
     let mut next: Vec<bool> = candidates
         .iter()
         .enumerate()
@@ -852,7 +910,7 @@ fn scored_goals<'a>(
 /// floor, and so are readings that pay nothing — an open hand
 /// with no yaku, or one that cannot finish in the draws left —
 /// since a line that cannot win is not on offer. With none left
-/// the bar is zero, and a hopeless hand admits everything.
+/// the bar is zero, and [`Policy::least_ev`] is what holds.
 fn reading_bar<'a, 'b: 'a>(plain: impl Iterator<Item = (&'a Goal, &'a Reading<'b>)>) -> f64 {
     let floor = plain
         .filter(|(goal, r)| r.distance() == u16::from(goal.distance) && r.ev() > 0.)

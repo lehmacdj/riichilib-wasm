@@ -852,3 +852,75 @@ fn the_forms_are_goals_only_of_a_closed_hand() {
     let goals = goals_in("19m19p19s1234567z", &[], "", false, DEFAULT_PLAN_HORIZON);
     assert!(goals.goals.iter().all(|g| g.form.is_none()));
 }
+
+#[test]
+fn a_goal_worth_under_the_least_is_not_offered_whatever_the_bar() {
+    // No reading of the hand as it stands pays anything measured,
+    // so the bar is the policy's least: chiitoitsu, measured at
+    // 0.84, clears half a point and not 0.9.
+    let hand = goals("13m24p579s1234567z", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    assert!((0.6..0.9).contains(&chiitoitsu.ev()), "{}", chiitoitsu.ev());
+    let strict = valued.ranked(&Policy {
+        least_ev: 0.9,
+        ..Policy::default()
+    });
+    assert!(offered(&strict, Yaku::Chiitoitsu).is_none());
+    assert!(
+        strict
+            .dropped
+            .iter()
+            .any(|&(g, v)| g.yaku == Some(Yaku::Chiitoitsu) && v == Verdict::UnderAPoint)
+    );
+    // Every goal shown is worth a point; the unmeasured ones are
+    // named as dropped, not listed.
+    assert!(
+        ranked
+            .goals
+            .iter()
+            .all(|g| g.goal.yaku.is_none() || g.ev() >= 0.5)
+    );
+    assert!(
+        ranked
+            .dropped
+            .iter()
+            .any(|&(g, v)| g.yaku == Some(Yaku::Tanyao) && v == Verdict::NotMeasured)
+    );
+    // The hand as it stands is still listed, readings and all,
+    // with why it is worth nothing.
+    let plain = ranked.plain().unwrap();
+    assert_eq!(plain.verdict, Some(Verdict::NotMeasured));
+    assert!(!plain.readings.is_empty());
+    // Asked for, a goal is shown with its readings however little
+    // it is worth.
+    let hand = goals("13m24p579s1234567z", &["chanta"]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chanta = offered(&ranked, Yaku::Chanta).unwrap();
+    assert!(chanta.ev() < 0.5);
+    assert!(chanta.verdict.is_none() && !chanta.readings.is_empty());
+}
+
+#[test]
+fn a_hand_worth_nothing_says_why() {
+    // Open with no yaku: measured, and it cannot win.
+    let hand = goals_in("234m456p789s1199m", &[], "", false, DEFAULT_PLAN_HORIZON);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert_eq!(ranked.plain().unwrap().verdict, Some(Verdict::NoYaku));
+    // With one draw left a two-shanten hand cannot finish.
+    let hand = goals_in("2345678p11z227s3m", &[], "", true, 1);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert_eq!(
+        ranked.plain().unwrap().verdict,
+        Some(Verdict::CannotComplete)
+    );
+    // A hand worth something has no verdict.
+    let hand = goals("2345678p11z227s3m", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert_eq!(ranked.plain().unwrap().verdict, None);
+}

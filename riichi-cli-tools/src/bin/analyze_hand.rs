@@ -7,13 +7,13 @@ use riichi::algo::plan_view::{
 };
 use riichi::algo::shanten;
 use riichi::algo::structure::{
-    Block, Draws, FULL_HAND, Node, Plan, ShapeStats, TileGroup, View, ViewStyle,
-    analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal, horizon_for_turn,
-    node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
+    Block, Draws, FULL_HAND, MAX_EXACT_DISTANCE, Node, Plan, ShapeStats, TileGroup, View,
+    ViewStyle, analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal,
+    horizon_for_turn, node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
     Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row, ScoredPlan,
-    SharePrices, Situation, scored_plans, share_prices,
+    SharePrices, Situation, Verdict, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -232,12 +232,21 @@ Reading the output:
                  expensive goal several draws further out can
                  still earn its place, and a reading that cannot
                  win (an open hand with no yaku) is not on offer.
-                 With none, every goal is admitted. A reading that
-                 owes more tiles than there are draws left (--turn)
-                 cannot finish, held blocks included, and is
-                 dropped; the hand as it stands still lists its
-                 own, at p=0 ev=0, and a goal asked for says
-                 'cannot finish in N draws' instead of p= and ev=. It
+                 The bar is never under half a point, what the
+                 list prints as ev=0: a goal worth less has no
+                 figure to rank it by. When the hand as it stands
+                 is worth that little it is one line saying why —
+                 'cannot complete in N draws', 'no yaku: an open
+                 hand needs one', 'not measured: more than 4
+                 tiles from complete' (its ev=0* is a floor), or
+                 'nothing worth a point in N draws' — and 'not
+                 shown' below it names the goals left out for the
+                 same reasons; its shape is still the plain tree's
+                 (without --value). A reading that owes more tiles
+                 than there are draws left (--turn) cannot finish,
+                 held blocks included, and is dropped; a goal
+                 asked for says 'cannot finish in N draws' instead
+                 of p= and ev=. It
                  is dropped when the hand already lands it for
                  certain on a reading above, or when a yaku that
                  supersedes it is no further off. A reading is
@@ -817,7 +826,9 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
             format_acceptance("uke", &acc, count, style),
         );
     }
-    let outcomes = if ranked.readings.is_empty() && ranked.truncated.is_none() {
+    let outcomes = if let Some(verdict) = ranked.verdict {
+        verdict_clause(verdict, opts.tree.draws.horizon, true)
+    } else if ranked.readings.is_empty() && ranked.truncated.is_none() {
         "every reading is another goal's, listed there".to_owned()
     } else {
         describe_outcomes(price, ctx)
@@ -831,6 +842,78 @@ fn goal_heading(ranked: &RankedGoal, ctx: Context, opts: RenderOpts) -> String {
         style.neutral(asked_for(goal)),
         style.neutral(incomplete_note(ranked)),
     )
+}
+
+/// Why a goal is worth less than a point, as the line that says
+/// so instead of its readings; `full` adds why a floor is one.
+fn verdict_clause(verdict: Verdict, horizon: u8, full: bool) -> String {
+    let draws = if horizon == 1 { "draw" } else { "draws" };
+    match verdict {
+        Verdict::CannotComplete => format!("cannot complete in {horizon} {draws}"),
+        Verdict::NoYaku if full => "no yaku: an open hand needs one".to_owned(),
+        Verdict::NoYaku => "no yaku".to_owned(),
+        Verdict::NotMeasured if full => {
+            format!("not measured: more than {MAX_EXACT_DISTANCE} tiles from complete")
+        }
+        Verdict::NotMeasured => "not measured".to_owned(),
+        Verdict::UnderAPoint => format!("nothing worth a point in {horizon} {draws}"),
+    }
+}
+
+/// The goals left out for being worth less than a point, named
+/// under the hand as it stands when it is too: the reader sees
+/// what was weighed, and why each is not on the list.
+fn dropped_row(ranked: &Ranked, opts: RenderOpts) -> Option<String> {
+    if ranked.dropped.is_empty() {
+        return None;
+    }
+    let horizon = opts.tree.draws.horizon;
+    let order = [
+        Verdict::NotMeasured,
+        Verdict::CannotComplete,
+        Verdict::NoYaku,
+        Verdict::UnderAPoint,
+    ];
+    let parts: Vec<String> = order
+        .iter()
+        .filter_map(|&verdict| {
+            let names: Vec<String> = ranked
+                .dropped
+                .iter()
+                .filter(|(_, v)| *v == verdict)
+                .filter_map(|(goal, _)| goal.yaku.map(Yaku::name))
+                .collect();
+            (!names.is_empty()).then(|| {
+                format!(
+                    "{}: {}",
+                    verdict_clause(verdict, horizon, false),
+                    names.join(", ")
+                )
+            })
+        })
+        .collect();
+    Some(format!(
+        "{DETAIL_LINE_INDENT}{}",
+        opts.color
+            .neutral(format!("not shown — {}", parts.join(" · ")))
+    ))
+}
+
+/// The hand as it stands, when it is worth less than a point: its
+/// heading, saying why, and the goals left out for the same
+/// reason. Its readings are not listed; the tree still shows the
+/// shape.
+fn render_verdict(
+    out: &mut String,
+    ranked: &Ranked,
+    plain: &RankedGoal,
+    ctx: Context,
+    opts: RenderOpts,
+) {
+    let _ = writeln!(out, "{}", goal_heading(plain, ctx, opts));
+    if let Some(row) = dropped_row(ranked, opts) {
+        let _ = writeln!(out, "{row}");
+    }
 }
 
 /// A reading's or goal's shanten, odds and ev — or, for one asked
@@ -1270,6 +1353,9 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
             shares: Some(&shares),
         },
     );
+    if let Some(plain) = ranked.plain().filter(|g| g.verdict.is_some()) {
+        render_verdict(out, &ranked, plain, goals.ctx, opts);
+    }
     for sub in &free {
         render_shape_goal(out, sub, 0, opts, true);
     }
@@ -1307,6 +1393,10 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
             tree: g.plans.map_or(opts.tree, |entry| entry.tree),
             ..opts
         };
+        if g.verdict.is_some() {
+            render_verdict(out, &ranked, g, goals.ctx, opts);
+            continue;
+        }
         let _ = writeln!(out, "{}", goal_heading(g, goals.ctx, opts));
         let unfolds = rank == 0 || g.goal.yaku.is_none();
         // A form's one reading is its heading.
@@ -3150,6 +3240,23 @@ mod tests {
                 "{yaku}: shape\n{shapes}\nplan\n{plans}"
             );
         }
+    }
+
+    #[test]
+    fn a_hand_worth_nothing_is_one_line_saying_why() {
+        // Open and tenpai with no yaku: the hand as it stands lists
+        // no readings, and says what is missing rather than a
+        // price; the goals left out for the same want are named.
+        let out = value_report(&["234m456p789s1199m", "--open"]);
+        let at = out
+            .lines()
+            .position(|l| {
+                l == "as it stands: tenpai  p=32.7%  ev=0  no yaku: an open hand needs one"
+            })
+            .expect(&out);
+        let next = out.lines().nth(at + 1).unwrap_or("");
+        assert!(next.starts_with("  not shown — "), "{out}");
+        assert!(!out.lines().any(|l| l.starts_with("  Plan: ~")), "{out}");
     }
 
     #[test]
