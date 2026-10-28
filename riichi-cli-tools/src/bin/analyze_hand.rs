@@ -375,26 +375,34 @@ Reading the output:
                  live-copy count — 'all' shows them anyway — as
                  are cells that cannot complete at all; '≈<0.1'
                  is a cell that can, but barely
-  % (--score)    the trailing % on a plan row is that plan's odds
-                 against the best plan in the same group — a
-                 ratio, not a probability: cells are scored as if
-                 each had the draws to itself, so only the
-                 comparison is sound. A plan needing more tiles
-                 than there are draws left cannot complete and
-                 reads '—' (its subtree quotes nothing), and on
-                 turn 18, with no draws left, the header says so
-                 in place of every score. 'split' divides by the
-                 group's total instead, so the column shares 100%
-                 out across its exact plans; that reads the
-                 concentration of the field, but is no more a
-                 probability than the default, since the plans
-                 overlap (several complete on the same draws) and
-                 the set is only the plans on show, so the
-                 numbers move as view and slack options change
-                 what is listed. 'cumulative' multiplies each row
-                 through the plans it is nested under, so a
-                 nested row is quoted against the hand rather
-                 than against its siblings
+  % (--score)    the trailing % on a plan row is the plan's
+                 chance of completing in the draws left, if every
+                 tile that helps is kept at once, quoted against
+                 the best plan's in the same group. The chance is
+                 exact for that play, with its cells sharing the
+                 draws and a tile two cells want going to the one
+                 better off for it (which knows a little more than
+                 a player could: at most ~1.5% high). A known
+                 limitation: the hand is never held to 13 tiles,
+                 so a plan keeping spare tiles inside its cells
+                 reads high (by up to ~45%, typically 8-13% with
+                 two spares), and no tile is held for later, so
+                 cells several tiles out read low. A plan needing
+                 more tiles than there are draws left cannot
+                 complete and reads '—' (its subtree quotes
+                 nothing), and on turn 18, with no draws left, the
+                 header says so in place of every score. 'split'
+                 divides by the group's total instead, so the
+                 column shares 100% out across its exact plans;
+                 that reads the concentration of the field, but
+                 is not a probability, since the plans overlap
+                 (several complete on the same draws) and the set
+                 is only the plans on show, so the numbers move as
+                 view and slack options change what is listed.
+                 'cumulative' multiplies each row through the
+                 plans it is nested under, so a nested row is
+                 quoted against the hand rather than against its
+                 siblings
   --score list   the score entries are comma-separated and
                  independent: --score=split,all is the split
                  percentage with every cell annotated, and bare
@@ -2110,9 +2118,8 @@ fn render_group_plans(
         return;
     }
     // A plan needing more tiles than there are draws left
-    // cannot complete, whatever the product of its cells' odds
-    // says (each cell is scored as if it had the draws to
-    // itself), so it is quoted as '—' and left out of the
+    // cannot complete — its odds are over the draws it owes, to
+    // order it — so it is quoted as '—' and left out of the
     // denominator.
     let owed = price.map_or(0, PriceCtx::extra_draws);
     let reachable = |e: &ScoredPlan| {
