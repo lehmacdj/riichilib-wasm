@@ -8,6 +8,7 @@
 //! and its expected value.
 
 mod arrangements;
+mod forms;
 mod goals;
 mod plans;
 mod price;

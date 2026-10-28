@@ -6,7 +6,7 @@ use crate::algo::structure::{
 };
 use crate::algo::yaku::{
     Cell, ConstrainedShape, Context, PlannedBlock, Pricer, Yaku, concealed_triplets, count_dora,
-    credit_outcome, points, two_sided_win,
+    credit_outcome, points_at, two_sided_win,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -311,12 +311,7 @@ fn odds_landing(
 /// is one draw from junchan and one draw from a thousand-point
 /// hand, and which it becomes is decided by whether the 1m or
 /// the 4m arrives. Pricing such a row at its best outcome
-/// overstated it by a factor of two.
-///
-/// The yaku are chained rather than enumerated as a lattice:
-/// they are added one at a time, the least fragile first, so
-/// each step is a strictly harder hand than the last and the
-/// gaps between their odds are the shares that land there.
+/// overstated it by a factor of two. See [`chain_split`].
 pub(super) fn outcomes_of(
     cells: &[Cell],
     credited: &[Yaku],
@@ -330,33 +325,8 @@ pub(super) fn outcomes_of(
     let dora = count_dora(kept, &valuer.indicators);
     let aka = count_aka(kept, pricing.red);
     let concealed = concealed_triplets(cells);
-    let pay = |set: &[Yaku], share: f64| {
-        // In one canonical order, so the same yaku reached in a
-        // different order are recognised as one outcome by
-        // [`merge_outcomes`] and [`combined_price`], and always
-        // read the same way.
-        let yaku = credit_outcome(set, concealed);
-        // A yakuman pays the limit by itself: riichi and dora
-        // are not added to it.
-        let yakuman = yaku.iter().any(|y| y.yakuman());
-        let (dora, aka) = if yakuman { (0, 0) } else { (dora, aka) };
-        let han: u8 = yaku.iter().map(|y| y.han(ctx)).sum::<u8>()
-            + if yakuman {
-                0
-            } else {
-                u8::from(ctx.closed) + dora + aka
-            };
-        let scores = ctx.closed || !yaku.is_empty();
-        Outcome {
-            yaku,
-            han,
-            points: if scores { points(han) } else { 0 },
-            dora,
-            aka,
-            share,
-            tiles: Vec::new(),
-        }
-    };
+    let pay =
+        |set: &[Yaku], share: f64| outcome(credit_outcome(set, concealed), share, ctx, dora, aka);
     // A reading that will not arrive has nothing to average,
     // and the split is the expensive part of pricing one.
     if credited.is_empty() || odds <= 0. {
@@ -380,24 +350,40 @@ pub(super) fn outcomes_of(
             return (merge_outcomes(res), Split::Tiles);
         }
     }
-    let whole = odds_landing(cells, &[], ctx, draws, valuer);
-    if whole <= 0. {
-        return (vec![pay(credited, 1.)], Split::Odds);
-    }
+    let res = chain_split(credited, |set| odds_landing(cells, set, ctx, draws, valuer));
+    let mut res: Vec<Outcome> = res.iter().map(|(set, share)| pay(set, *share)).collect();
+    res.sort_by(|a, b| b.points.cmp(&a.points));
+    (res, Split::Odds)
+}
 
+/// The shares of a reading's completions that land each part of
+/// `credited`, from `landing`, its odds of completing *and*
+/// landing a set (the empty set for completing at all).
+///
+/// The yaku are chained rather than enumerated as a lattice:
+/// they are added one at a time, the least fragile first, so
+/// each step is a strictly harder hand than the last and the
+/// gaps between their odds are the shares that land there.
+/// Shares under half a percent are dropped; with none left, or
+/// no odds to divide, the whole is `credited`.
+pub(super) fn chain_split(
+    credited: &[Yaku],
+    mut landing: impl FnMut(&[Yaku]) -> f64,
+) -> Vec<(Vec<Yaku>, f64)> {
+    let whole = landing(&[]);
+    if whole <= 0. {
+        return vec![(credited.to_vec(), 1.)];
+    }
     // Least fragile first: the yaku the reading is likeliest to
     // keep is the one it gives up last.
-    let mut order: Vec<(Yaku, f64)> = credited
-        .iter()
-        .map(|&y| (y, odds_landing(cells, &[y], ctx, draws, valuer)))
-        .collect();
+    let mut order: Vec<(Yaku, f64)> = credited.iter().map(|&y| (y, landing(&[y]))).collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let mut chain: Vec<(Vec<Yaku>, f64)> = Vec::new();
     let mut set: Vec<Yaku> = Vec::new();
     for (yaku, _) in order {
         set.push(yaku);
-        let with = odds_landing(cells, &set, ctx, draws, valuer);
+        let with = landing(&set);
         chain.push((set.clone(), (with / whole).clamp(0., 1.)));
     }
 
@@ -406,18 +392,52 @@ pub(super) fn outcomes_of(
         let next = chain.get(i + 1).map_or(0., |(_, r)| *r);
         let share = ratio - next;
         if share > 0.005 {
-            res.push(pay(set, share));
+            res.push((set.clone(), share));
         }
     }
     let none = 1. - chain.first().map_or(0., |(_, r)| *r);
     if none > 0.005 {
-        res.push(pay(&[], none));
+        res.push((Vec::new(), none));
     }
     if res.is_empty() {
-        res.push(pay(credited, 1.));
+        res.push((credited.to_vec(), 1.));
     }
-    res.sort_by(|a, b| b.points.cmp(&a.points));
-    (res, Split::Odds)
+    res
+}
+
+/// What landing `yaku` — in canonical order, as
+/// [`credit_outcome`] gives them, so the same yaku reached in a
+/// different order are recognised as one outcome by
+/// [`merge_outcomes`] and [`combined_price`], and always read the
+/// same way — pays a reading keeping `dora` dora and `aka` red
+/// fives, for `share` of its completions.
+pub(super) fn outcome(yaku: Vec<Yaku>, share: f64, ctx: Context, dora: u8, aka: u8) -> Outcome {
+    // A yakuman pays the limit by itself: riichi and dora are not
+    // added to it.
+    let yakuman = yaku.iter().any(|y| y.yakuman());
+    let (dora, aka) = if yakuman { (0, 0) } else { (dora, aka) };
+    let han: u8 = yaku.iter().map(|y| y.han(ctx)).sum::<u8>()
+        + if yakuman {
+            0
+        } else {
+            u8::from(ctx.closed) + dora + aka
+        };
+    let scores = ctx.closed || !yaku.is_empty();
+    // Seven pairs is always 25 fu.
+    let fu = if yaku.contains(&Yaku::Chiitoitsu) {
+        25
+    } else {
+        30
+    };
+    Outcome {
+        yaku,
+        han,
+        points: if scores { points_at(fu, han) } else { 0 },
+        dora,
+        aka,
+        share,
+        tiles: Vec::new(),
+    }
 }
 
 /// Red fives a reading keeps, given those the hand holds: per

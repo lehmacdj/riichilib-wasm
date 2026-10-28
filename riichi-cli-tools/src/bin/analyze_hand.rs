@@ -1,5 +1,6 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use riichi::algo::forms::{Form, FormReading};
 use riichi::algo::plan_view::{
     Role, TreeOpts, committed_single_block, fold_interchangeable, group_holds, plain_role,
     upside_plans,
@@ -44,6 +45,17 @@ Reading the output:
                    targets (55m the pair in one, a mentsu seed
                    in another)
     ~46m ~5m       cut: tiles contributing nothing
+    <66m>  25m159p17s2346z→6p:6
+                   under --value, a chiitoitsu reading: its pairs,
+                   then its singles as one cell committed to the
+                   pairs they still owe — six of them pairing,
+                   whichever copies arrive first, and the rest
+                   going; {7z} each when it needs every one, and
+                   {+pair} a pair it must find from nothing
+    <11z>  19m19p19s234567z
+                   under --value, a kokushi reading: its pair, and
+                   the other terminals and honors it holds, one of
+                   each, as one bare cell: kept toward no block
   In shape mode, which commits nothing, a bracket is the target
   every plan of the view that keeps the block agrees on, and ~
   marks a block or group every plan cuts; lone tiles a plan cannot tell
@@ -68,8 +80,9 @@ Reading the output:
                  then N-shanten (N+1 tiles away). It is standard
                  form (4 mentsu + 1 pair) shanten; where chiitoitsu
                  or kokushi is strictly closer, the Tiles: line
-                 names that too ('3-shanten; chiitoitsu: tenpai'),
-                 but the rest of the analysis is standard form only.
+                 names that too ('3-shanten; chiitoitsu: tenpai').
+                 The trees are standard form only; --value also
+                 prices kokushi and chiitoitsu as goals.
   Group          tiles whose shanten-optimal interpretations overlap;
                  each View is one interpretation (or, by default, a
                  cluster of interpretations with their shared blocks
@@ -253,7 +266,16 @@ Reading the output:
                  pair do have a tree: they forbid nothing and
                  instead demand particular blocks, which are
                  held out of the tree and shown in front of it
-                 the way a yakuhai triplet is
+                 the way a yakuhai triplet is. Kokushi and
+                 chiitoitsu are goals of a closed full hand read
+                 toward 4 mentsu + 1 pair: they have no blocks to
+                 plan, so each is one reading, which is its
+                 heading (in shape mode, after the tree), and
+                 their odds are measured at any distance, never
+                 ev=0*. Chiitoitsu holds thirteen tiles, so each
+                 pair it finds costs it a single, and it is
+                 credited tanyao, the flushes and honroutou only
+                 where they cost it no extra draw
   yaku (N%)      a yaku a reading reaches without paying a draw
                  is reachable, not certain: 123m23m789p111s99s
                  is one tile from junchan and one tile from a
@@ -291,8 +313,12 @@ Reading the output:
                  has, and with them its shares. The readings of
                  the hand as it stands sum to the figure in the
                  header.
-                 Prices are a non-dealer ron at 30 fu, and all
-                 but one kind are floors: no --dora means no
+                 The odds count your own draws only: no ron, and
+                 nobody else wins first, which flatters a distant
+                 yakuman most.
+                 Prices are a non-dealer ron at 30 fu
+                 (chiitoitsu at its 25), and all but one kind are
+                 floors: no --dora means no
                  indicated dora; a red five (0m 0p 0s) is a han
                  where a reading keeps it ('1 aka'), and never
                  where it is still to be drawn — a reading that
@@ -303,8 +329,9 @@ Reading the output:
                  menzen tsumo, ippatsu, ura
                  dora, double riichi and the situational yaku
                  (haitei, houtei, rinshan, chankan) are not
-                 counted; chiitoitsu, kokushi and every yakuman
-                 but suuankou are not modelled, nor are
+                 counted; every yakuman but suuankou and kokushi
+                 is not modelled (kokushi is a single yakuman,
+                 its thirteen-sided wait included), nor are
                  sankantsu or shousangen; sanankou
                  and suuankou count only triplets already
                  complete in hand, since under ron a triplet the
@@ -1200,7 +1227,11 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
                 .as_ref()
                 .map(|root| root.tiles.clone())
                 .unwrap_or_default(),
-            readings: if r.plans.is_some() { &[] } else { &r.readings },
+            readings: if r.plans.is_some() || r.goal.form.is_some() {
+                &[]
+            } else {
+                &r.readings
+            },
             truncation: r.plans.is_none().then(|| truncation_row(r, opts)).flatten(),
             header: shape_goal_header(r, goals.ctx, opts),
             ctx: goals.ctx,
@@ -1278,7 +1309,8 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
         };
         let _ = writeln!(out, "{}", goal_heading(g, goals.ctx, opts));
         let unfolds = rank == 0 || g.goal.yaku.is_none();
-        if g.plans.is_some() && !unfolds {
+        // A form's one reading is its heading.
+        if (g.plans.is_some() && !unfolds) || g.goal.form.is_some() {
             continue;
         }
         for (at, reading) in g.readings.iter().enumerate() {
@@ -1309,6 +1341,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                 Reading::Blocks { .. } => {
                     let _ = writeln!(out, "{}", blocks_row(reading, goals.ctx, opts));
                 }
+                Reading::Form { .. } => unreachable!("a form's reading is its heading"),
             }
         }
         if let Some(row) = truncation_row(g, opts) {
@@ -1358,7 +1391,58 @@ fn reading_lead(goal: &Goal, opts: RenderOpts) -> String {
     for block in &goal.committed {
         let _ = write!(lead, "{}  ", block_cell(block, &[block.want]));
     }
+    if let Some(form) = &goal.form {
+        let count = form.acceptance.iter().map(|&t| goal.live[t as usize]).sum();
+        let _ = write!(
+            lead,
+            "{}  {}  ",
+            form_cells(form),
+            format_acceptance("uke", &form.acceptance, count, opts.color)
+        );
+    }
     lead
+}
+
+/// What a kokushi or chiitoitsu reading keeps, as cells.
+///
+/// Chiitoitsu's pairs are pairs, `<55m>`, and its singles are
+/// one cell committed to the pairs they still owe, the way a
+/// group cell is: `25m159p17s2346z→6p:6` is six of them pairing,
+/// whichever copies arrive first, and the rest going. When it
+/// needs every one of them they are each a single pairing up,
+/// `{7z}`, and a pair it must find from nothing is `{+pair}`.
+/// Kokushi's pair is `<11z>`, and the terminals and honors it
+/// holds beside it, one of each, are one bare cell: tiles kept
+/// toward no block.
+fn form_cells(form: &FormReading) -> String {
+    let pair = |t: u8| format!("<{}>", token_tiles(&[t, t], false));
+    let mut cells: Vec<String> = form.pairs.iter().map(|&t| pair(t)).collect();
+    match form.form {
+        Form::Kokushi => {
+            if !form.singles.is_empty() {
+                cells.push(token_tiles(&form.singles, false));
+            }
+        }
+        Form::Chiitoitsu => {
+            let all = usize::from(form.pairing) == form.singles.len() && !form.throws_single;
+            if all {
+                cells.extend(
+                    form.singles
+                        .iter()
+                        .map(|&t| format!("{{{}}}", token_tiles(&[t], false))),
+                );
+            } else if !form.singles.is_empty() {
+                let share = (0, form.pairing);
+                cells.push(format!(
+                    "{}→{}",
+                    token_tiles(&form.singles, false),
+                    format_share(share, form.pairing)
+                ));
+            }
+            cells.extend((0..form.fresh).map(|_| "{+pair}".to_owned()));
+        }
+    }
+    cells.join("  ")
 }
 
 /// The flags among `ids` typed on the command line, as typed.
@@ -3066,6 +3150,45 @@ mod tests {
                 "{yaku}: shape\n{shapes}\nplan\n{plans}"
             );
         }
+    }
+
+    #[test]
+    fn a_form_is_one_line_in_either_mode() {
+        // Kokushi's kept kinds are one bare cell. What it cuts
+        // leads, as any goal's does, and in shape mode it follows
+        // the tree, a line of its own.
+        let out = shape_value_report(&["13m24p579s1234567z"]);
+        assert!(
+            out.lines().any(
+                |l| l.starts_with("kokushi: ~3m24p57s  1m9s1234567z  uke=19m19p19s1234567z×43")
+            ),
+            "{out}"
+        );
+        // Chiitoitsu's singles are one cell committed to the
+        // pairs they still owe. Leading, its one reading is still
+        // its heading: nothing is listed under it.
+        let out = value_report(&["1133m5577p229s46z"]);
+        let at = out
+            .lines()
+            .position(|l| {
+                l.starts_with(
+                    "chiitoitsu: <11m>  <33m>  <55p>  <77p>  <22s>  9s46z→2p:2  uke=9s46z×9  \
+                     1-shanten",
+                )
+            })
+            .expect(&out);
+        assert!(
+            !out.lines().nth(at + 1).unwrap_or("").starts_with(' '),
+            "{out}"
+        );
+        // A tenpai with every single needed names each.
+        let out = shape_value_report(&["1122m3344p5566s7z"]);
+        assert!(
+            out.lines().any(|l| l.starts_with(
+                "chiitoitsu: <11m>  <22m>  <33p>  <44p>  <55s>  <66s>  {7z}  uke=7z×3  tenpai"
+            )),
+            "{out}"
+        );
     }
 
     #[test]

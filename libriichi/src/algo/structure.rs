@@ -911,6 +911,13 @@ pub trait GoalShape {
     /// Tile types whose draw would reduce that distance, given
     /// that it is currently `dist`.
     fn acceptance(&mut self, counts: &mut [u8; 34], share: (u8, u8), dist: u8) -> Vec<u8>;
+
+    /// The furthest distance the recursion scores this shape at;
+    /// see [`MAX_EXACT_DISTANCE`], which is the limit for every
+    /// shape whose states multiply with the distance.
+    fn exact_limit(&self) -> u8 {
+        MAX_EXACT_DISTANCE
+    }
 }
 
 /// The unconstrained goal: any blocks at all.
@@ -957,7 +964,7 @@ fn completion_prob(
     }
     // Out of draws, further from the share than the draws left
     // could cover, or further out than we are willing to score.
-    if k == 0 || dist > k || dist > MAX_EXACT_DISTANCE {
+    if k == 0 || dist > k || dist > shape.exact_limit() {
         return 0.;
     }
     if let Some(&hit) = memo.get(&(*counts, k)) {

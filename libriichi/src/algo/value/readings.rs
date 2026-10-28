@@ -8,9 +8,11 @@
 //! apart from the pricing so a client can apply its own.
 
 use super::arrangements::{BlockReading, priced_arrangements};
+use super::forms::form_price;
 use super::goals::{Goal, Goals};
 use super::plans::{PriceCtx, ScoredPlan, scored_plans};
 use super::price::{Price, Valuers, combined_price};
+use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, flatten_plan_cells, reach};
 use crate::algo::structure::{Node, Plan, View};
 use crate::algo::yaku::Yaku;
@@ -42,18 +44,27 @@ pub enum Reading<'a> {
         reading: &'a BlockReading<'a>,
         price: Price,
     },
+    /// The one reading of kokushi or chiitoitsu, which is the
+    /// whole goal; see [`Goal::form`].
+    Form {
+        goal: &'a Goal,
+        reading: &'a FormReading,
+        price: Price,
+    },
 }
 
 impl Reading<'_> {
     pub const fn goal(&self) -> &Goal {
         match self {
-            Self::Plan { goal, .. } | Self::Blocks { goal, .. } => goal,
+            Self::Plan { goal, .. } | Self::Blocks { goal, .. } | Self::Form { goal, .. } => goal,
         }
     }
 
     pub const fn price(&self) -> &Price {
         match self {
-            Self::Plan { price, .. } | Self::Blocks { price, .. } => price,
+            Self::Plan { price, .. } | Self::Blocks { price, .. } | Self::Form { price, .. } => {
+                price
+            }
         }
     }
 
@@ -72,6 +83,7 @@ impl Reading<'_> {
         match self {
             Self::Plan { entry, plan, .. } => entry.price.distance(plan),
             Self::Blocks { reading, .. } => reading.merged[0].cost.into(),
+            Self::Form { reading, .. } => reading.distance.into(),
         }
     }
 
@@ -85,20 +97,30 @@ impl Reading<'_> {
                 .price
                 .acceptance(&plan.acceptance, plan.acceptance_count),
             Self::Blocks { goal, reading, .. } => reading.acceptance(&goal.live),
+            Self::Form { goal, reading, .. } => {
+                let count = reading
+                    .acceptance
+                    .iter()
+                    .map(|&t| goal.live[t as usize])
+                    .sum();
+                (reading.acceptance.clone(), count)
+            }
         }
     }
 
     /// Whether it is worth listing; see [`BlockReading::shown`].
     pub const fn shown(&self) -> bool {
         match self {
-            Self::Plan { .. } => true,
+            Self::Plan { .. } | Self::Form { .. } => true,
             Self::Blocks { reading, .. } => reading.shown,
         }
     }
 
     const fn price_mut(&mut self) -> &mut Price {
         match self {
-            Self::Plan { price, .. } | Self::Blocks { price, .. } => price,
+            Self::Plan { price, .. } | Self::Blocks { price, .. } | Self::Form { price, .. } => {
+                price
+            }
         }
     }
 }
@@ -257,6 +279,8 @@ pub struct Valued<'a> {
     plans: Vec<GoalPlans<'a>>,
     /// Every goal without one, with its arrangements priced.
     arrangements: Vec<(&'a Goal, Vec<BlockReading<'a>>)>,
+    /// Kokushi and chiitoitsu, each with its one reading priced.
+    forms: Vec<(&'a Goal, &'a FormReading, Price)>,
 }
 
 impl Goals {
@@ -266,7 +290,7 @@ impl Goals {
         let arrangements = self
             .goals
             .iter()
-            .filter(|g| g.root.is_none())
+            .filter(|g| g.root.is_none() && g.form.is_none())
             .map(|g| {
                 let pricing = self.pricing(g);
                 let mut valuers = valuers.borrow_mut();
@@ -275,10 +299,28 @@ impl Goals {
                 (g, priced)
             })
             .collect();
+        let forms = self
+            .goals
+            .iter()
+            .filter_map(|g| {
+                let reading = g.form.as_ref()?;
+                Some((
+                    g,
+                    reading,
+                    form_price(
+                        g,
+                        reading,
+                        self.pricing(g),
+                        self.tree.draws.with_live(g.live),
+                    ),
+                ))
+            })
+            .collect();
         Valued {
             goals: self,
             plans: scored_goals(self, self.tree, &valuers),
             arrangements,
+            forms,
         }
     }
 }
@@ -417,6 +459,25 @@ impl<'a> Valued<'a> {
                 })
                 .filter(|r| finishes(goal, r))
                 .collect();
+            candidates.push(Candidate {
+                goal,
+                plans: None,
+                shapes: readings.iter().map(row_shapes).collect(),
+                distances: readings.iter().map(Reading::distance).collect(),
+                readings,
+            });
+        }
+        for &(goal, reading, ref price) in &self.forms {
+            if skip(goal) || hopeless(goal, price.ev) {
+                continue;
+            }
+            let readings: Vec<Reading<'_>> = std::iter::once(Reading::Form {
+                goal,
+                reading,
+                price: price.clone(),
+            })
+            .filter(|r| finishes(goal, r))
+            .collect();
             candidates.push(Candidate {
                 goal,
                 plans: None,
@@ -979,6 +1040,7 @@ fn row_shapes(row: &Reading<'_>) -> Vec<Shape> {
             }
             vec![(kept, reading.acceptance(&[4; 34]).0)]
         }
+        Reading::Form { reading, .. } => reading.shapes(),
     }
 }
 

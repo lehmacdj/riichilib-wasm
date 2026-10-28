@@ -1,7 +1,9 @@
 //! The goals a hand can aim at: the plain shape goal, and each
 //! yaku goal worth pricing, with its tree, odds and price.
 
+use super::forms::form_goal;
 use super::price::{Pricing, count_aka};
+use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{
     Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
@@ -57,6 +59,9 @@ pub struct Goal {
     /// Named in [`Situation::yaku`], so offered whatever it
     /// costs.
     pub forced: bool,
+    /// For kokushi and chiitoitsu, the one reading the goal is:
+    /// they have no blocks to plan, and so no tree.
+    pub form: Option<FormReading>,
 }
 
 impl Goal {
@@ -147,6 +152,9 @@ fn forced_yaku(
                 needs_closed: members.iter().all(|y| y.requires_closed()),
             });
         }
+        if (mg, pg) != (4, 1) && scoring.iter().all(|y| y.form().is_some()) {
+            return Err(YakuArgError::NeedsStandardGoal(name.clone()));
+        }
         let reachable: Vec<Yaku> = scoring
             .into_iter()
             .filter(|y| y.distance(ctx, tehai, live, mg, pg).is_some())
@@ -175,6 +183,9 @@ pub enum YakuArgError {
     /// Every scoring member needs tiles the hand can no longer
     /// get.
     Unreachable(String),
+    /// It is kokushi or chiitoitsu, and the hand is read toward
+    /// some goal other than four mentsu and a pair.
+    NeedsStandardGoal(String),
 }
 
 impl std::fmt::Display for YakuArgError {
@@ -185,7 +196,7 @@ impl std::fmt::Display for YakuArgError {
                 "unknown yaku: {name}. Known: tanyao, pinfu, chanta, junchan, \
                  toitoi, honroutou, honitsu, chinitsu and ittsu (optionally with a suit, as \
                  honitsu(s)), yakuhai (or yakuhai(E/S/W/N/P/F/C)), sanshoku(1-7), \
-                 doukou(1-9) and iipeiko (or iipeiko(123m))"
+                 doukou(1-9), iipeiko (or iipeiko(123m)), chiitoitsu and kokushi"
             ),
             Self::ScoresNothing { name, needs_closed } => {
                 let why = if *needs_closed {
@@ -199,6 +210,9 @@ impl std::fmt::Display for YakuArgError {
                 f,
                 "{name} cannot be reached from this hand: the tiles it needs are gone"
             ),
+            Self::NeedsStandardGoal(name) => {
+                write!(f, "{name} needs a full hand read toward 4 mentsu + 1 pair")
+            }
         }
     }
 }
@@ -386,12 +400,18 @@ fn value_goals(
         forced: false,
         arrangements: Found::default(),
         cut: Vec::new(),
+        form: None,
     }];
 
     // Anything named in the situation joins the candidates
     // however far off it is; `forced_yaku` has already refused
     // the ones this context cannot score or reach.
     let mut candidates = Yaku::candidates(ctx);
+    // The irregular forms are goals only for a closed hand read
+    // toward four mentsu and a pair, the hand they replace.
+    if closed && (mg, pg) == (4, 1) {
+        candidates.extend([Yaku::Kokushi, Yaku::Chiitoitsu]);
+    }
     for yaku in &forced {
         if !candidates.contains(yaku) {
             candidates.push(*yaku);
@@ -447,6 +467,18 @@ fn value_goals(
         if !forced && distance > plain_distance.saturating_add(situation.yaku_slack) {
             continue;
         }
+        if let Some(form) = yaku.form() {
+            goals.extend(form_goal(
+                yaku,
+                form,
+                tehai,
+                dora_indicators,
+                red,
+                forced,
+                t.draws,
+            ));
+            continue;
+        }
         // A shape-constrained yaku has an exact distance and
         // odds, but no tree: the ordinary decomposition would
         // plan blocks it forbids, so it is priced and ranked
@@ -475,6 +507,7 @@ fn value_goals(
                 forced,
                 arrangements,
                 cut: Vec::new(),
+                form: None,
             });
             continue;
         };
@@ -541,6 +574,7 @@ fn value_goals(
             arrangements: Found::default(),
             cut: cut_tiles(tehai, &reduction.tiles, &reduction.committed),
             committed: reduction.committed,
+            form: None,
         });
     }
     goals.sort_by(|a, b| match (a.ev(), b.ev()) {
@@ -601,6 +635,21 @@ mod tests {
         assert_eq!(
             asked("yakuhai(W)", ctx).unwrap_err().to_string(),
             "yakuhai(W) scores nothing here: it is neither this seat's wind nor the round's"
+        );
+        // Kokushi and chiitoitsu replace four mentsu and a pair,
+        // and mean nothing toward any other goal.
+        assert_eq!(
+            forced_yaku(&["kokushi".to_owned()], ctx, &tehai, &live, 3, 1)
+                .unwrap_err()
+                .to_string(),
+            "kokushi needs a full hand read toward 4 mentsu + 1 pair"
+        );
+        assert_eq!(
+            asked("chiitoitsu", open).unwrap_err(),
+            YakuArgError::ScoresNothing {
+                name: "chiitoitsu".to_owned(),
+                needs_closed: true
+            }
         );
         // With every chun seen, a chun triplet is out of reach.
         let mut gone = live;

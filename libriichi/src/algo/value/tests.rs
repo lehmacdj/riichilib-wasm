@@ -758,3 +758,97 @@ fn goals_refuse_a_hand_they_cannot_price() {
         }))
     );
 }
+
+/// The goal the list offers for `yaku`, if it offers one.
+fn offered<'r, 'a>(ranked: &'r Ranked<'a>, yaku: Yaku) -> Option<&'r RankedGoal<'a>> {
+    ranked.goals.iter().find(|g| g.goal.yaku == Some(yaku))
+}
+
+#[test]
+fn a_kokushi_tenpai_is_a_goal_and_leads() {
+    let goals = goals("19m19p19s1234567z", &[]);
+    let valued = goals.value();
+    let ranked = valued.ranked(&Policy::default());
+    let kokushi = &ranked.goals[0];
+    assert_eq!(kokushi.goal.yaku, Some(Yaku::Kokushi));
+    assert_eq!(kokushi.readings.len(), 1);
+    // One yakuman, the thirteen-sided wait included, as agari
+    // scores it: no riichi, no double.
+    let best = kokushi.price.best();
+    assert_eq!(
+        (best.yaku.as_slice(), best.points),
+        (&[Yaku::Kokushi][..], 32000)
+    );
+    let expected = 1. - (84_f64 / 123.).powi(12);
+    assert!((kokushi.price.odds - expected).abs() < 1e-9);
+    // Chiitoitsu keeps the same thirteen tiles, waits on nothing
+    // kokushi does not, and is six tiles further: dominated.
+    assert!(offered(&ranked, Yaku::Chiitoitsu).is_none());
+    // The hand as it stands is still the header's figure.
+    let plain = ranked.plain().unwrap();
+    let total: f64 = plain.readings.iter().map(Reading::ev).sum();
+    assert!((ranked.hand_ev - total).abs() < 1e-9);
+}
+
+#[test]
+fn chiitoitsu_is_credited_only_the_yaku_it_reaches_with_no_extra_draw() {
+    // Tanyao would cost the 11z pair and honitsu(p) the 22s
+    // pair, each a draw, so neither is credited.
+    let hand = goals("2345678p11z227s3m", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    assert_eq!(chiitoitsu.goal.distance, 5);
+    let outcomes = &chiitoitsu.price.outcomes;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].yaku, vec![Yaku::Chiitoitsu]);
+    assert_eq!((outcomes[0].han, outcomes[0].points), (3, 3200));
+    // Every honitsu(m) tile the hand drops is a single, so the
+    // flush costs nothing and takes its share.
+    let hand = goals("2566m159p17s2346z", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    let honitsu = chiitoitsu
+        .price
+        .outcomes
+        .iter()
+        .find(|o| o.yaku.contains(&Yaku::Honitsu(0)))
+        .unwrap();
+    assert_eq!((honitsu.han, honitsu.points), (6, 12000));
+    assert!((0.05..0.15).contains(&honitsu.share), "{}", honitsu.share);
+    // Terminal and honor pairs land honroutou, at 25 fu.
+    let hand = goals("11m99p11s22z33z44z5z", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
+    let best = chiitoitsu.price.best();
+    assert!(best.yaku.contains(&Yaku::Honroutou), "{:?}", best.yaku);
+    assert_eq!((best.han, best.points), (5, 8000));
+}
+
+#[test]
+fn a_chiitoitsu_tenpai_is_not_dominated_by_a_slower_reading_of_its_tiles() {
+    // Standard readings of these thirteen tiles can take the 7z
+    // too, three tiles further off; that does not make waiting
+    // on it now a narrower line.
+    let hand = goals("1122m3344p5566s7z", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    let chiitoitsu = &ranked.goals[0];
+    assert_eq!(chiitoitsu.goal.yaku, Some(Yaku::Chiitoitsu));
+    assert_eq!(chiitoitsu.goal.distance, 1);
+    // The same tiles finishing both ways, at the same distance and
+    // on the same tile, is one line, and the hand as it stands
+    // keeps it: ryanpeiko pays more than seven pairs anyway.
+    let hand = goals("112233m556677p9s", &[]);
+    let valued = hand.value();
+    let ranked = valued.ranked(&Policy::default());
+    assert!(offered(&ranked, Yaku::Chiitoitsu).is_none());
+}
+
+#[test]
+fn the_forms_are_goals_only_of_a_closed_hand() {
+    let goals = goals_in("19m19p19s1234567z", &[], "", false, DEFAULT_PLAN_HORIZON);
+    assert!(goals.goals.iter().all(|g| g.form.is_none()));
+}

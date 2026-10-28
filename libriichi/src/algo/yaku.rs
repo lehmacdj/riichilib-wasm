@@ -40,6 +40,7 @@
 //! per-suit factoring intact; what crosses suits is only the
 //! choice of anchor, and there is a short list of those.
 
+use super::forms::{Form, FormShape};
 use super::point::Point;
 use super::structure::GoalShape;
 use crate::tile::Tile;
@@ -113,6 +114,13 @@ pub enum Yaku {
     /// Ryanpeiko: two iipeiko in one closed hand, worth three han
     /// rather than their two.
     Ryanpeiko,
+    /// Kokushi musou, and the next, chiitoitsu: hands that are
+    /// not four mentsu and a pair at all. Each is a goal of its
+    /// own, read and priced apart ([`Form`]), and never in
+    /// [`Yaku::all`]: no standard reading lands either.
+    Kokushi,
+    /// Chiitoitsu: seven pairs, at 25 fu.
+    Chiitoitsu,
 }
 
 /// The sub-problem a yaku goal reduces to.
@@ -248,6 +256,8 @@ impl Yaku {
             Self::Sanankou => "sanankou".to_owned(),
             Self::Suuankou => "suuankou".to_owned(),
             Self::Ryanpeiko => "ryanpeiko".to_owned(),
+            Self::Kokushi => "kokushi".to_owned(),
+            Self::Chiitoitsu => "chiitoitsu".to_owned(),
         }
     }
 
@@ -261,6 +271,8 @@ impl Yaku {
             "junchan" => return Some(vec![Self::Junchan]),
             "toitoi" => return Some(vec![Self::Toitoi]),
             "honroutou" => return Some(vec![Self::Honroutou]),
+            "kokushi" => return Some(vec![Self::Kokushi]),
+            "chiitoitsu" => return Some(vec![Self::Chiitoitsu]),
             "pinfu" => return Some(vec![Self::Pinfu]),
             _ => {}
         }
@@ -350,7 +362,9 @@ impl Yaku {
             | Self::Iipeiko(_)
             | Self::Sanankou
             | Self::Suuankou
-            | Self::Ryanpeiko => true,
+            | Self::Ryanpeiko
+            | Self::Kokushi
+            | Self::Chiitoitsu => true,
             Self::Junchan => tile < 27,
         }
     }
@@ -463,6 +477,11 @@ impl Yaku {
         mg: u8,
         pg: u8,
     ) -> Option<u8> {
+        if let Some(form) = self.form() {
+            return ((mg, pg) == (4, 1))
+                .then(|| FormShape::new(form, counts, live).reach(counts))
+                .flatten();
+        }
         match ConstrainedShape::new(self, ctx, live) {
             Some(mut shape) => shape.constrained_distance(counts, mg, pg),
             None => {
@@ -516,7 +535,7 @@ impl Yaku {
         // blocks it forbids. Its distance is still exact — see
         // [`Yaku::distance`] — there is simply no smaller
         // problem to hand to the planner.
-        if self.legal_blocks(ctx).is_some() {
+        if self.legal_blocks(ctx).is_some() || self.form().is_some() {
             return None;
         }
         let mut restricted_live = *live;
@@ -643,6 +662,8 @@ impl Yaku {
             // merely scoring less; see [`Yaku::requires_closed`].
             Self::Pinfu | Self::Iipeiko(_) => u8::from(ctx.closed),
             Self::Ryanpeiko => 3 * u8::from(ctx.closed),
+            Self::Chiitoitsu => 2 * u8::from(ctx.closed),
+            Self::Kokushi => 13 * u8::from(ctx.closed),
             // A yakuman is priced at the han that reach the
             // yakuman limit; see [`Yaku::yakuman`].
             Self::Suuankou => 13,
@@ -712,7 +733,7 @@ impl Yaku {
     /// hand it finishes as instead is one this module does not
     /// model, or one credited apart — a yakuman, or honroutou —
     /// so dropping the credit keeps the price a floor.
-    fn degenerate(self) -> Vec<Vec<Self>> {
+    pub(crate) fn degenerate(self) -> Vec<Vec<Self>> {
         match self {
             Self::Honitsu(s) => vec![vec![Self::Honitsu((s + 1) % 3)]],
             Self::Chanta | Self::Junchan => vec![vec![Self::Toitoi]],
@@ -747,13 +768,34 @@ impl Yaku {
     /// all. Only pinfu is: the flushes and chanta merely score
     /// better closed.
     pub const fn requires_closed(self) -> bool {
-        matches!(self, Self::Pinfu | Self::Iipeiko(_) | Self::Ryanpeiko)
+        matches!(
+            self,
+            Self::Pinfu | Self::Iipeiko(_) | Self::Ryanpeiko | Self::Kokushi | Self::Chiitoitsu
+        )
     }
 
     /// Whether this is a yakuman: it pays the limit by itself,
     /// and nothing else in the hand is counted beside it.
     pub const fn yakuman(self) -> bool {
-        matches!(self, Self::Suuankou)
+        matches!(self, Self::Suuankou | Self::Kokushi)
+    }
+
+    /// The irregular form this yaku is, for the two that are one.
+    pub const fn form(self) -> Option<Form> {
+        match self {
+            Self::Kokushi => Some(Form::Kokushi),
+            Self::Chiitoitsu => Some(Form::Chiitoitsu),
+            _ => None,
+        }
+    }
+
+    /// Whether this yaku constrains which tiles may be held and
+    /// nothing else: the yaku a chiitoitsu can carry.
+    pub const fn tile_mask(self) -> bool {
+        matches!(
+            self,
+            Self::Tanyao | Self::Honitsu(_) | Self::Chinitsu(_) | Self::Honroutou
+        )
     }
 }
 
@@ -2407,10 +2449,15 @@ fn group_holdout_cost(
 /// shape, so including them would price a plan for decisions it
 /// does not describe. Every number here is therefore a floor.
 pub fn points(han: u8) -> i32 {
+    points_at(30, han)
+}
+
+/// As [`points`], at `fu`: chiitoitsu is always 25.
+pub fn points_at(fu: u8, han: u8) -> i32 {
     if han == 0 {
         return 0;
     }
-    Point::calc(false, 30, han.min(13)).ron
+    Point::calc(false, fu, han.min(13)).ron
 }
 
 /// Dora held among `counts`, given the revealed indicator tile
@@ -2680,9 +2727,12 @@ mod tests {
 
     #[test]
     fn names_round_trip_through_parse() {
-        for yaku in Yaku::all() {
+        for yaku in Yaku::all().chain([Yaku::Kokushi, Yaku::Chiitoitsu]) {
             assert_eq!(Yaku::parse(&yaku.name()), Some(vec![yaku]));
         }
+        // The forms are goals of their own, never a standard
+        // reading's credit.
+        assert!(Yaku::all().all(|y| y.form().is_none()));
         assert_eq!(Yaku::parse("honitsu").map(|v| v.len()), Some(3));
         assert_eq!(Yaku::parse("chinitsu").map(|v| v.len()), Some(3));
         assert_eq!(Yaku::parse("ryuuiisou"), None);
@@ -2707,6 +2757,10 @@ mod tests {
         assert!(points(6) > points(3));
         assert!(points(3) > points(1));
         assert_eq!(points(0), 0);
+        // Seven pairs is 25 fu.
+        assert_eq!((points_at(25, 3), points_at(25, 4)), (3200, 6400));
+        assert_eq!(Yaku::Chiitoitsu.han(CLOSED) + Yaku::Chiitoitsu.han(open), 2);
+        assert_eq!(Yaku::Kokushi.han(open), 0);
     }
 
     #[test]
