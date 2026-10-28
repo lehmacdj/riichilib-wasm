@@ -12,6 +12,13 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
 - The web demos under `libriichi-wasm/examples/web-demo` are out of scope; the web UI's future home is `shape-visualizer`.
 - Shape mode brackets a block only by the role its view's plans agree on (Opus's variant of the shape-bracket rule).
 - No default per-goal cap; long lists on poor hands are handled by pricing kokushi/chiitoitsu and collapsing hopeless forms to one line.
+- Slack keeps regrouping the hand (no two-analysis layout, Rule B dropped); the `--slack` help says it can regroup.
+- Price kokushi and chiitoitsu as goals, and print one line for a goal with nothing worth a point instead of its readings (spec `V-irregular-forms` with both reviewers' conditions). Chiitoitsu is offered under the same rules as any yaku, yakuman get no discount, and the header figure stays a standard-form figure (its bracket is dropped as redundant).
+- Fold interchangeable tiles inside yaku-goal trees too.
+- `--fractal` ignores winds it isn't given.
+- Exact plan odds within the draws left: spec it, and implement if Opus and Fable broadly agree.
+- Kept as recommended (the user was unsure and accepted the recommendation): the irregular-form header note shows whenever the form is strictly closer; `--fractal` keeps the 5M `--max-work` default and the shanten-based horizon (also for JSON requests that omit it); long `--branches` output is acceptable.
+- The implementers' calls made inside approved specs (the bar after the furiten merge, a shared reading listed once, heading `p=` as the sum of shown readings, `=N` share spelling, regrouping in 3k+2 hands, longer unfolded output, `×123` under slack) stand.
 
 ## Improvements
 
@@ -77,7 +84,7 @@ Review rule: small fixes go straight in. Medium changes to existing behaviour ne
   - `got 13 tiles; --fractal needs 14`.
   - Budget errors name `--max-work`/`--horizon` and don't suggest raising a budget that's already at its cap.
   - Every refusal is now `error: …` with exit status 2, where some used to exit 1. The long help documents the exit status.
-- **`--fractal` says which winds it assumed.** Without `--seat`/`--round` it silently scored as seat S, round E, contradicting the `--seat` help.
+- **`--fractal` ignores winds it isn't given.** Without `--seat`/`--round` it used to score silently as seat S, round E, contradicting the `--seat` help. Now a missing wind scores as nobody's (no yakuhai, no pair fu; a missing seat scores as a non-dealer), each wind separately as `--value` does, and the header says `[no --seat/--round given: seat and round winds ignored]`. `111z234m567p88s34s9m --fractal --horizon 1`, discard 9m: EV 147.54 → 79.51, payoff 2250 → 1212. Shared code changed in one place: `agari.rs` gains `NO_WIND`, and its two yakuhai lookups tolerate it; every existing caller passes real winds and behaves as before. The JSON report's missing `seat`/`round` now mean unknown, so its schema is v3. One difference from `--value` remains: with a wind unknown, `--fractal` lets a wind pair be a pinfu pair, while `--value` refuses pinfu on any wind pair.
 
 - **Plan order matches the legend.** Plans are sorted likeliest-first across all views, not view by view. `--score 1112345678999m` went from `100% 71% 46% 64%` to `100% 71% 64% 46%`.
 - **`--all-views` no longer repeats a row's cells** on a line of its own under it.
@@ -120,15 +127,4 @@ Each spec was reviewed independently by Opus 5.5 (xhigh) and Fable 5.1. Approved
 
 ## Needs a decision
 
-- **Slack never restructures the exact tree.** Today `--slack 1` changes the exact rows as well as adding Plan+ rows. On `2355779s123m456p1z`, the two flat exact plans become one nested `2355779s→2m+1p:2` group, so a reader comparing outputs can't tell what slack added. The spec built groups from exact readings only. Opus opposed and Fable was neutral: it throws away the re-entangled slack groups the feature was built to show (`3478p344567899s`). The alternative both mentioned: draw the exact rows from the slack-0 tree and the Plan+ rows from the slack tree, i.e. two analyses. I think that alternative is good. Spec: `specs/T-slack-plans.md` (rule B).
-- **A wind-blind `--fractal`** (low priority). The tree modes ignore wind yaku unless given `--seat`/`--round`. `--fractal` can't, because the shared `AgariCalculator` has no "no wind" state, so it assumes seat S, round E and says so in its header. Making it truly blind means changing shared game code. Worth a change of its own?
-- **Plan odds within a shared draw budget.** The proposed convolution was rejected as wrong. Fable suggested replacing the per-cell product with an exact product-state calculation in `PlanScorer` (inclusion–exclusion), which would make the trailing `%` closer to a probability. Not yet reviewed as a spec. Worth pursuing?
-- **Long `--value` lists on poor hands.** The user rejected a default per-goal cap and approved instead: price kokushi and chiitoitsu as goals, and print one line for a form with no measurable odds instead of its readings (spec `V-irregular-forms`, under review). Folding interchangeable tiles inside yaku-goal trees too is proposed and awaits the user.
-- **Calls the implementers made inside approved specs** (each is easy to revert; say if any is wrong):
-  - The `--value` bar is now taken from the plain readings that survive the furiten merge, not from all of them, so unplayable narrow readings no longer pull it down. On `345m3456p678s5577z` pinfu (ev=82) no longer clears the bar of 330; tanyao (416) still does.
-  - A reading that two goals share is listed once: under the hand as it stands if it is there, otherwise under the first goal with a tree. The other goal's heading says its readings are listed elsewhere.
-  - A goal heading's `p=` is the sum of its shown readings plus the truncation line, so it agrees with its `ev=`. Shape-mode headings quote the same figure instead of the goal's exact odds.
-  - Shares priced in goal lists are spelled `share=N` (e.g. `4m+1p:3=163`), and yaku shares changed from ` ev=777` to `=777` to match.
-  - In 3k+2 hands (a discard is owed), the taatsu-as-pair reading regroups some hands. `123m456m789m23p` used to print two flat tanki rows; it now prints one `23p→1p:1` row with those two rows nested under it.
-  - Expanding every one-away group makes some outputs longer. Across the changed hands in the test corpus the total went from 9,293 to 15,660 lines. The worst case, `2566m159p17s2346z`, is mostly root rows that permute lone tiles which can't be folded together because they differ.
-  - Under `--slack 1`, a seeded group such as `[345m]  345m→1m+1p:2` still reports `uke=…×123`, since any draw can seed a pair. Narrowing it would need a rule for which draws count.
+Nothing open.
