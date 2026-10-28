@@ -3601,4 +3601,104 @@ mod tests {
         assert!(got.contains(&Yaku::Chanta), "{got:?}");
         assert!(!got.contains(&Yaku::Toitoi), "{got:?}");
     }
+
+    #[test]
+    fn credited_han_never_exceeds_what_agari_scores() {
+        // Random finished hands, read as their own blocks and
+        // won by ron on each of their tiles in turn, the way a
+        // reading one draw from home is priced. Whatever the
+        // pricer credits must be no more than agari scores the
+        // same hand, less the yaku the pricer does not model:
+        // the price is a floor. The pools lean toward flushes
+        // and terminal hands, where the masks admit the most.
+        use crate::algo::agari::{Agari, AgariCalculator};
+        let ctx = Context {
+            closed: true,
+            seat: Some(28),
+            round: Some(27),
+        };
+        let pools: [Vec<u8>; 4] = [
+            (0..34).collect(),
+            (0..9).chain(27..34).collect(),
+            [0, 8, 9, 17, 18, 26].into_iter().chain(27..34).collect(),
+            (0..27).collect(),
+        ];
+        let mut rng = Lcg(0x5eed);
+        let mut pricer = Pricer::new(ctx, &[4; 34]);
+        for _ in 0..3000 {
+            let pool = &pools[(rng.next() % 4) as usize];
+            let mut pick = || pool[rng.next() as usize % pool.len()];
+            let mut blocks: Vec<Cell> = Vec::new();
+            for share in [(1, 0), (1, 0), (1, 0), (1, 0), (0, 1)] {
+                let (t, run) = (pick(), pick() % 2 == 0);
+                let mut want = [0_u8; 34];
+                if share.1 == 1 {
+                    want[t as usize] = 2;
+                } else if run && t < 27 {
+                    let start = t - (t % 9).saturating_sub(6);
+                    want[start as usize..start as usize + 3].fill(1);
+                } else {
+                    want[t as usize] = 3;
+                }
+                blocks.push(Cell {
+                    counts: want,
+                    share,
+                    dist: 0,
+                    block: Some(want),
+                });
+            }
+            let mut counts = [0_u8; 34];
+            for b in &blocks {
+                for (c, w) in counts.iter_mut().zip(b.counts) {
+                    *c += w;
+                }
+            }
+            if counts.iter().any(|&c| c > 4) {
+                continue;
+            }
+            // Honroutou and shousangen are scored by agari and
+            // not modelled here.
+            let yaochuu = (0..34).all(|t| counts[t] == 0 || t >= 27 || t % 9 % 8 == 0);
+            let dragons = &counts[31..34];
+            let shousangen =
+                dragons.iter().filter(|&&c| c >= 3).count() == 2 && dragons.contains(&2);
+            let unmodelled = 2 * (u8::from(yaochuu) + u8::from(shousangen));
+            let yaku = pricer.yaku_of(&blocks);
+            for (at, b) in blocks.iter().enumerate() {
+                for tile in (0..34_u8).filter(|&t| b.counts[t as usize] > 0) {
+                    let mut before = blocks.clone();
+                    before[at].counts[tile as usize] -= 1;
+                    before[at].dist = 1;
+                    let mut set = yaku.clone();
+                    if !two_sided_win(&b.counts, b.share, tile) {
+                        set.retain(|&y| y != Yaku::Pinfu);
+                    }
+                    let credited = credit_outcome(&set, concealed_triplets(&before));
+                    let han: u8 = credited.iter().map(|y| y.han(ctx)).sum();
+                    let calc = AgariCalculator {
+                        tehai: &counts,
+                        is_menzen: true,
+                        chis: &[],
+                        pons: &[],
+                        minkans: &[],
+                        ankans: &[],
+                        bakaze: 27,
+                        jikaze: 28,
+                        winning_tile: tile,
+                        is_ron: true,
+                    };
+                    let truth = match calc.search_yakus() {
+                        Some(Agari::Normal { han, .. }) => han - unmodelled,
+                        Some(Agari::Yakuman(n)) => 13 * n,
+                        None => 0,
+                    };
+                    assert!(
+                        han <= truth,
+                        "{:?} won on {tile}: {credited:?} is {han} han, agari {truth}",
+                        expand(&counts)
+                    );
+                }
+            }
+        }
+    }
 }
