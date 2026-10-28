@@ -680,6 +680,24 @@ impl Yaku {
         }
     }
 
+    /// The yaku whose blocks, beside this one's, leave only the
+    /// hands this one's own constraint admits but the rules do
+    /// not credit it on. A honitsu in a second suit leaves the
+    /// honors alone: a hand of nothing else is tsuuiisou, a
+    /// flush in no suit, and not a honitsu in every suit at
+    /// once.
+    ///
+    /// A set is credited with this yaku only where the reading
+    /// cannot just as freely finish as that hand. The hand it
+    /// finishes as instead is a yakuman this module does not
+    /// model, so dropping the credit keeps the price a floor.
+    const fn degenerate(self) -> Option<Self> {
+        match self {
+            Self::Honitsu(s) => Some(Self::Honitsu((s + 1) % 3)),
+            _ => None,
+        }
+    }
+
     /// Yaku that are one plan at a different number, of which
     /// only the closest is worth offering.
     ///
@@ -874,8 +892,16 @@ impl Pricer {
     /// and a cell can only be spent once — so their blocks are
     /// distributed over the cells and the whole reading is
     /// priced once per distribution; see [`Self::carry`].
+    ///
+    /// A yaku whose constraint also admits a hand it is not —
+    /// see [`Yaku::degenerate`] — is free only where that hand
+    /// is not.
     fn jointly_free(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> bool {
         self.placement(set, cells, dist).is_some()
+            && set.iter().filter_map(|y| y.degenerate()).all(|other| {
+                let with: Vec<Yaku> = set.iter().copied().chain([other]).collect();
+                self.placement(&with, cells, dist).is_none()
+            })
     }
 
     /// Where a reading builds the blocks `set` demands: the
@@ -3489,5 +3515,43 @@ mod tests {
             !(got.contains(&Yaku::Pinfu) && got.contains(&Yaku::Yakuhai(33))),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn an_all_honor_reading_is_no_flush() {
+        // 111z 222z 333z 555z 66z holds no suited tile, so it is
+        // a honitsu in no suit — tsuuiisou, which is not
+        // modelled — rather than a honitsu in all three, which
+        // is what the three tile masks each say on their own.
+        let cells = reading(&[
+            ("111z", 1, 0),
+            ("222z", 1, 0),
+            ("333z", 1, 0),
+            ("555z", 1, 0),
+            ("66z", 0, 1),
+        ]);
+        let mut pricer = Pricer::new(CLOSED, &[4; 34]);
+        let got = pricer.yaku_of(&cells);
+        assert!(
+            !got.iter()
+                .any(|y| matches!(y, Yaku::Honitsu(_) | Yaku::Chinitsu(_))),
+            "{got:?}"
+        );
+        assert!(got.contains(&Yaku::Toitoi), "{got:?}");
+        // One manzu triplet makes it the manzu honitsu, and only
+        // that one.
+        let cells = reading(&[
+            ("111m", 1, 0),
+            ("222z", 1, 0),
+            ("333z", 1, 0),
+            ("555z", 1, 0),
+            ("66z", 0, 1),
+        ]);
+        let got = pricer.yaku_of(&cells);
+        let flushes: Vec<Yaku> = got
+            .into_iter()
+            .filter(|y| matches!(y, Yaku::Honitsu(_) | Yaku::Chinitsu(_)))
+            .collect();
+        assert_eq!(flushes, vec![Yaku::Honitsu(0)]);
     }
 }
