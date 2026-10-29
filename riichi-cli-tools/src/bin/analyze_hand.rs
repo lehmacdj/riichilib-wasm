@@ -284,8 +284,9 @@ Reading the output:
                  plan, so each is one reading, which is its
                  heading (in shape mode, after the tree), and
                  their odds are measured at any distance, never
-                 ev=0*. Chiitoitsu holds thirteen tiles, so each
-                 pair it finds costs it a single, and it is
+                 ev=0*. Chiitoitsu, like every reading, holds
+                 thirteen tiles, so each pair it finds costs it a
+                 single, and it is
                  credited tanyao, the flushes, honroutou and
                  tsuuiisou only where they cost it no extra draw
   yaku (N%)      a yaku a reading reaches without paying a draw
@@ -325,7 +326,12 @@ Reading the output:
                  has, and with them its shares.
                  The odds count your own draws only: no ron, and
                  nobody else wins first, which flatters a distant
-                 yakuman most.
+                 yakuman most. Every reading holds thirteen tiles,
+                 as a plan's % does, so one keeping spare tiles (a
+                 class of honours waiting to pair) pays for them as
+                 the hand fills where one cutting them does not: a
+                 goal that throws such tiles away can be shown, and
+                 lead, where the hand as it stands keeps them.
                  Prices are a non-dealer ron at 30 fu
                  (chiitoitsu at its 25), and all but one kind are
                  floors: no --dora means no
@@ -378,24 +384,36 @@ Reading the output:
                  skipped, since their number only restates their
                  live-copy count — 'all' shows them anyway — as
                  are cells that cannot complete at all; '≈<0.1'
-                 is a cell that can, but barely
-  % (--score)    the trailing % on a plan row is the plan's
-                 chance of completing in the draws left, if every
-                 tile that helps is kept at once, quoted against
-                 the best plan's in the same group. The chance is
-                 exact for that play, with its cells sharing the
-                 draws and a tile two cells want going to the one
-                 better off for it (which knows a little more than
-                 a player could: at most ~1.5% high). A known
-                 limitation: the hand is never held to 13 tiles,
-                 so a plan keeping spare tiles inside its cells
-                 reads high (by up to ~45%, typically 8-13% with
-                 two spares), and no tile is held for later, so
-                 cells several tiles out read low. A plan needing
-                 more tiles than there are draws left cannot
-                 complete and reads '—' (its subtree quotes
-                 nothing), and on turn 18, with no draws left, the
-                 header says so in place of every score. 'split'
+                 is a cell that can, but barely. The hand's own
+                 figure, in its root group's goals, holds it to
+                 thirteen tiles as a plan's % does; a cell's never
+                 meets that limit, a cell not being the hand
+  % (--score)    the trailing % on a plan row is the chance the
+                 hand completes by this plan in the draws left,
+                 quoted against the best plan's in the same group.
+                 The play is every tile that helps kept at once,
+                 in a hand that holds thirteen tiles (a shorter
+                 one, its own size): once its cut tiles are gone,
+                 each tile it keeps but the last puts out a spare
+                 — a tile one of its cells can do without,
+                 whichever costs least. So a plan keeping spare
+                 tiles inside its cells — a group read for fewer
+                 blocks than its tiles, a class of honours waiting
+                 to pair — pays for them as the hand fills, where
+                 one that cuts them throws them for nothing. The
+                 chance is exact for that play, with its cells
+                 sharing the draws and a tile two cells want going
+                 to the one better off for it (which knows a little
+                 more than a player could: at most ~1.5% high). At
+                 6-shanten or worse the hand is not held to
+                 thirteen tiles, the question growing too large to
+                 ask, so there a plan keeping spare tiles reads
+                 high. No tile is held for later, so cells several
+                 tiles out read low. A plan needing more tiles
+                 than there are draws left cannot complete and
+                 reads '—' (its subtree quotes nothing), and on
+                 turn 18, with no draws left, the header says so
+                 in place of every score. 'split'
                  divides by the group's total instead, so the
                  column shares 100% out across its exact plans;
                  that reads the concentration of the field, but
@@ -3169,11 +3187,13 @@ mod tests {
 
     #[test]
     fn shape_mode_prices_the_shares_of_the_hand() {
-        // The root's share is the hand as it stands.
+        // The root's share is the hand as it stands: 177 with room
+        // for all fourteen tiles, 176 once the hand throws one
+        // before it draws.
         let out = shape_value_report(&["2345678p11z227s3m"]);
         assert!(
             out.lines()
-                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=177 ")),
+                .any(|l| l.starts_with("Group: 3m2345678p227s11z  goals 4m+1p:3=176 ")),
             "{out}"
         );
         assert!(

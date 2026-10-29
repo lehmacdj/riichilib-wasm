@@ -1211,25 +1211,39 @@ fn plain_ev(hand_str: &str, dora: &str, ctx: Context, fold: bool) -> f64 {
 }
 
 #[test]
-fn a_folded_hand_is_worth_what_it_is_unfolded() {
+fn a_folded_class_reads_at_least_its_best_member() {
     // Folded, these were 97, 144, 65 and 244: the first member's
-    // yakuhai alone, or every member's dora.
+    // yakuhai alone, or every member's dora. With room for every
+    // tile they were 115, 163, 89 and 142; held to thirteen, each
+    // class's other members are spares the hand pays for.
     let seated = closed_in(Some(28), Some(27), true);
     let closed = closed_in(None, None, true);
     let cases = [
-        ("123m456p78s11s567z", "", closed, 115.),
-        ("123m456p789s11s56z", "", closed, 163.),
-        ("123m123456p2356z", "", seated, 89.),
-        ("123m456p78s11s134z", "23z", closed, 142.),
+        ("123m456p78s11s567z", "", closed, 94.),
+        ("123m456p789s11s56z", "", closed, 146.),
+        ("123m123456p2356z", "", seated, 56.),
+        ("123m456p78s11s134z", "23z", closed, 107.),
     ];
     for (hand_str, dora, ctx, near) in cases {
-        let folded = plain_ev(hand_str, dora, ctx, true);
-        let unfolded = plain_ev(hand_str, dora, ctx, false);
+        // A class keeps all its members until the hand needs the
+        // room, and can always give up the ones a member's row cuts,
+        // so its row is at least as likely as the likeliest row that
+        // commits to one member; the rows that keep none are the
+        // same folded or not. The two trees' values are no longer
+        // equal, since the class's spares cost what cut tiles do not.
+        let best = |fold: bool| {
+            let goals = goals_over(hand_str, &[], dora, ctx, DEFAULT_PLAN_HORIZON, fold);
+            let valued = goals.value();
+            let plain = valued.plain().unwrap();
+            plain.exact.iter().map(|e| e.odds).fold(0_f64, f64::max)
+        };
+        let (folded, unfolded) = (best(true), best(false));
         assert!(
-            (folded / unfolded - 1.).abs() < 0.03,
+            folded >= unfolded * (1. - 1e-12),
             "{hand_str}: {folded} vs {unfolded}"
         );
-        assert!((folded / near - 1.).abs() < 0.03, "{hand_str}: {folded}");
+        let ev = plain_ev(hand_str, dora, ctx, true);
+        assert!((ev / near - 1.).abs() < 0.03, "{hand_str}: {ev}");
     }
 
     let goals = goals_over(

@@ -156,6 +156,13 @@ impl GoalShape for FormShape {
     fn exact_limit(&self) -> u8 {
         u8::MAX
     }
+
+    /// Chiitoitsu accepts only the singles thirteen tiles have room
+    /// for beside its pairs, and kokushi always holds a tile to
+    /// throw, so the shape holds the hand to its size itself.
+    fn holds_room(&self) -> bool {
+        true
+    }
 }
 
 /// A hand read toward one of the forms: what it keeps, what it
