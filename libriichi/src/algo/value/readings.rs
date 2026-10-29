@@ -962,12 +962,19 @@ fn goal_ev(entry: &GoalPlans<'_>) -> f64 {
 /// different matter: the reading above takes whatever arrives,
 /// and the goal below is the line that holds out for it. Both
 /// are real, and the pair of them is the choice.
+///
+/// Only a reading with odds to divide says anything here. One
+/// with none — too far out to measure, or out of draws — is never
+/// split, so its one outcome is every yaku it could reach rather
+/// than the share it lands, and taking that for certainty hid
+/// goals the list then named nowhere.
 fn certain_yaku(plain: Option<&GoalPlans<'_>>) -> Vec<Yaku> {
     plain.map_or_else(Vec::new, |entry| {
         entry
             .exact
             .iter()
             .filter_map(|e| e.price.as_ref())
+            .filter(|price| price.odds > 0.)
             .flat_map(|price| {
                 price
                     .outcomes

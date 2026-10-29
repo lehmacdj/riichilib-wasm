@@ -939,11 +939,20 @@ fn an_all_honor_hand_far_from_tenpai_is_measured_where_it_can_be() {
     let valued = goals.value();
     let ranked = valued.ranked(&Policy::default());
     // The hand as it stands has unmeasured readings that keep
-    // the honors alone, so it lands tsuuiisou as surely as the
-    // goal would: the goal is no line of its own.
+    // the honors alone. Unmeasured, they land nothing for
+    // certain, so they do not answer the goal: it is named as
+    // not measured rather than vanishing. Honitsu(m) was hidden
+    // the same way.
     assert!(offered(&ranked, Yaku::Tsuuiisou).is_none());
-    let plain = ranked.plain().unwrap();
-    assert!(plain.readings.iter().any(|r| lands(r, Yaku::Tsuuiisou)));
+    for yaku in [Yaku::Tsuuiisou, Yaku::Honitsu(0)] {
+        assert!(
+            ranked
+                .dropped
+                .iter()
+                .any(|&(g, v)| g.yaku == Some(yaku) && v == Verdict::NotMeasured),
+            "{yaku:?}"
+        );
+    }
     let chiitoitsu = offered(&ranked, Yaku::Chiitoitsu).unwrap();
     let share: f64 = chiitoitsu
         .price
