@@ -12,3 +12,10 @@ lto = true
 codegen-units = 1
 debug = 1
 overflow-checks = false
+
+# Debug tests spend nearly all their time in libriichi's searches; at
+# opt-level 0 the suites take minutes, at 1 seconds. Overflow checks and
+# debug assertions stay on. Tests marked #[ignore = "slow"] run with
+# `cargo test -- --include-ignored`.
+[profile.dev]
+opt-level = 1

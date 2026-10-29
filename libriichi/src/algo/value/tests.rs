@@ -795,6 +795,7 @@ fn offered<'r, 'a>(ranked: &'r Ranked<'a>, yaku: Yaku) -> Option<&'r RankedGoal<
 }
 
 #[test]
+#[ignore = "slow"]
 fn a_kokushi_tenpai_is_a_goal_and_leads() {
     let goals = goals("19m19p19s1234567z", &[]);
     let valued = goals.value();
@@ -1141,6 +1142,7 @@ fn sorted_outcomes(price: &Price) -> Vec<&Outcome> {
 }
 
 #[test]
+#[ignore = "slow"]
 fn a_class_row_is_priced_as_the_rows_it_folds() {
     // A class keeps as many of its members as its share has
     // blocks, and stands for every choice of which. Read as
@@ -1211,6 +1213,7 @@ fn plain_ev(hand_str: &str, dora: &str, ctx: Context, fold: bool) -> f64 {
 }
 
 #[test]
+#[ignore = "slow"]
 fn a_folded_class_reads_at_least_its_best_member() {
     // Folded, these were 97, 144, 65 and 244: the first member's
     // yakuhai alone, or every member's dora. With room for every
@@ -1336,6 +1339,7 @@ fn notation(counts: &[u8; 34]) -> String {
 }
 
 #[test]
+#[ignore = "slow"]
 fn a_class_row_credits_what_one_member_choice_keeps() {
     // On hands with lone honours, dora among them and winds
     // worth a yakuhai: every outcome of a class row holds the
@@ -1436,6 +1440,7 @@ fn a_class_row_credits_what_one_member_choice_keeps() {
 }
 
 #[test]
+#[ignore = "slow"]
 fn a_yaku_goal_tree_folds_as_the_plain_one_does() {
     // Lone honours beside a yaku's tiles were one row per choice
     // of which pairs. Folded, the yaku tree's rows are fewer and
