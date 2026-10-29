@@ -486,7 +486,16 @@ pub fn component_goal_shares(
         for a in 0..=mg {
             for b in 0..=pg {
                 let d = shape_distance(comp_counts, a, b) + shape_distance(&rest, mg - a, pg - b);
-                let slack = goal_slack + (d - parent_dist);
+                // Each side's distance sees only its own copies of
+                // a tile, so a split can come in under the parent
+                // by counting on a copy the other side holds: in
+                // 1111p cut 111p | 1p, the 1p pairs with a fifth.
+                // No plan reads such a split (they must sum to the
+                // parent's distance or more), so it is no share.
+                let Some(excess) = d.checked_sub(parent_dist) else {
+                    continue;
+                };
+                let slack = goal_slack + excess;
                 if slack == 0 {
                     exact.insert((a, b));
                 } else if slack == 1 && (a, b) != (0, 0) {
@@ -3398,6 +3407,22 @@ mod tests {
             .expect("manzu ambiguity should form a group");
         assert_eq!(manzu_group.goals, vec![(2, 0), (2, 1)]);
         assert_eq!(tile_names(&manzu_group.stats.acceptance), vec!["2m", "5m"]);
+    }
+
+    #[test]
+    fn component_goal_shares_skip_splits_counting_a_fifth_copy() {
+        // 1111p at goal (1, 1) is 2 away (111p plus a pair from
+        // nothing, or 11p plus 23p). Cut 111p | 1p, the 1p alone
+        // reads 1 from a pair that needs a fifth 1p, so 111p's
+        // mentsu share (1, 0) sums to 1, under the parent: no
+        // plan can read that split, so it is no share at all.
+        let parent = hand("1111p").unwrap();
+        let comp = hand("111p").unwrap();
+        assert_eq!(shape_distance(&parent, 1, 1), 2);
+        assert_eq!(
+            component_goal_shares(&parent, &[(1, 1)], &[(1, 1)], &comp),
+            (vec![(0, 1), (1, 1)], vec![])
+        );
     }
 
     #[test]
