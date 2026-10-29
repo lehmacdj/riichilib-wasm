@@ -5,8 +5,11 @@ use crate::algo::plan_view::{
     Choice, FlatCell, TreeOpts, committed_needs_expansion, flatten_plan_cells, holds_complete,
     plan_cells, row_cells,
 };
-use crate::algo::structure::{Node, Plan, PlanScorer, TileGroup, View};
-use crate::algo::yaku::{Cell, Context, PlannedBlock, Yaku};
+use crate::algo::structure::{
+    Draws, GoalShape, Node, PlainShape, PlainWithin, Plan, PlanScorer, ShapeId, ShapedCell,
+    TileGroup, View,
+};
+use crate::algo::yaku::{Cell, ConstrainedShape, Context, PlannedBlock, Yaku};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -58,16 +61,11 @@ impl PriceCtx {
         wall: &[u8; 34],
         valuers: Rc<RefCell<Valuers>>,
     ) -> Self {
-        let outside = held
-            .iter()
-            .map(|block| {
+        let outside = held_cells(held)
+            .into_iter()
+            .map(|cell| {
                 vec![Choice {
-                    cells: vec![Cell {
-                        counts: block.held,
-                        share: block.share,
-                        dist: block.need(),
-                        block: Some(block.want),
-                    }],
+                    cells: vec![cell],
                     relabels: vec![Vec::new()],
                 }]
             })
@@ -163,10 +161,11 @@ pub struct ScoredPlan {
     pub view: usize,
     /// Index of the plan in its view's plan list.
     pub plan: usize,
-    /// The chance its own cells all complete in the draws left,
-    /// if every tile that helps them is kept at once (see
-    /// [`PlanScorer`]). A nested plan's cells are not the whole
-    /// hand, so it is read against the other plans of its group.
+    /// The chance the hand completes by this plan in the draws
+    /// left, playing as [`PlanScorer`] plays: the plan's cells
+    /// with every cell of the hand outside its group (see
+    /// [`scored_plans`]), or its own cells alone where the hand
+    /// reads 0 whatever its group does.
     pub odds: f64,
     pub price: Option<Price>,
 }
@@ -190,6 +189,62 @@ pub struct Subtree<'a> {
     /// What the group's plans are priced against, if anything;
     /// see [`Row::subtrees`].
     pub price: Option<PriceCtx>,
+    /// The rest of the hand, which the group's plans are scored as
+    /// completing beside (see [`scored_plans`]).
+    pub outside: Outside,
+}
+
+/// The rest of the hand a group's plans complete beside: the
+/// blocks the reading holds back and every other cell of the rows
+/// above the group, with the wall the held blocks draw from.
+#[derive(Debug, Clone, Default)]
+pub struct Outside {
+    /// The hand's cells beyond the group.
+    pub cells: Vec<Cell>,
+    /// The whole wall, where blocks are held back: the tree's own
+    /// live counts have struck the copies they still want, so they,
+    /// and the tree's cells beside them, draw from this instead.
+    pub wall: Option<[u8; 34]>,
+}
+
+impl Outside {
+    /// What a goal's tree is read beside: the blocks it holds back,
+    /// drawing from `wall`.
+    pub(super) fn held(blocks: &[PlannedBlock], wall: &[u8; 34]) -> Self {
+        Self {
+            cells: held_cells(blocks),
+            wall: (!blocks.is_empty()).then_some(*wall),
+        }
+    }
+
+    /// What the subtree of `row[at]` is read beside: this, and every
+    /// other cell of the row but those it cuts.
+    pub(super) fn beside(&self, row: &[FlatCell<'_>], at: usize) -> Self {
+        let mut cells = self.cells.clone();
+        cells.extend(
+            row.iter()
+                .enumerate()
+                .filter(|&(i, c)| i != at && c.share != (0, 0))
+                .map(|(_, c)| c.cell()),
+        );
+        Self {
+            cells,
+            wall: self.wall,
+        }
+    }
+}
+
+/// The cells of the blocks a goal holds back from its tree, each
+/// committed to the block it is to finish as.
+fn held_cells(held: &[PlannedBlock]) -> Vec<Cell> {
+    held.iter()
+        .map(|block| Cell {
+            counts: block.held,
+            share: block.share,
+            dist: block.need(),
+            block: Some(block.want),
+        })
+        .collect()
 }
 
 impl<'a> Row<'a> {
@@ -214,7 +269,15 @@ impl<'a> Row<'a> {
     /// finished tiles (see [`holds_complete`]). A slack row is
     /// priced at nothing and passes nothing down: it is not a
     /// reading of the hand yet, so neither is anything below it.
-    pub fn subtrees(&self, priced: Option<(&PriceCtx, &Price)>) -> Vec<Subtree<'a>> {
+    ///
+    /// `outside` is the rest of the hand beyond this row; each
+    /// subtree carries it with the row's other cells (see
+    /// [`Subtree::outside`]).
+    pub fn subtrees(
+        &self,
+        outside: &Outside,
+        priced: Option<(&PriceCtx, &Price)>,
+    ) -> Vec<Subtree<'a>> {
         self.cells
             .iter()
             .enumerate()
@@ -234,6 +297,7 @@ impl<'a> Row<'a> {
                     group,
                     share: cell.share,
                     price,
+                    outside: outside.beside(&self.cells, at),
                 })
             })
             .collect()
@@ -313,6 +377,121 @@ fn relabelled(price: &Price, relabel: &[(u8, u8)]) -> Price {
     }
 }
 
+/// Scores the plans of one group as the hand they complete: each
+/// plan's cells together with the hand's cells outside the group.
+///
+/// The tree's cells draw on the tree's live counts. A goal that
+/// holds blocks back from its tree has struck what the blocks
+/// still want from those counts, so where blocks are among the
+/// cells outside, every cell draws from the whole wall instead:
+/// the tree's cells as [`PlainWithin`] the tree's counts and each
+/// block as itself. A goal's own odds are this question of its
+/// whole rest of the hand as one cell (see `held_odds`).
+///
+/// Each tree cell is held within the tree's counts on its own, not
+/// with the others, so together they may draw a copy a block wants
+/// that the tree's counts struck; the one wall they all draw from
+/// still lets each copy be drawn once, by whichever cell is better
+/// for it. That reads at most a little high, and only where a tree
+/// cell and a held block want the same tile.
+pub(super) struct InHand<'a> {
+    outside: &'a [Cell],
+    scorer: PlanScorer,
+    /// The tree's live counts, when the scorer draws from the
+    /// whole wall because blocks are held outside the tree.
+    within: Option<[u8; 34]>,
+}
+
+impl<'a> InHand<'a> {
+    /// The hand beside `outside` of a tree drawing on `draws`.
+    pub(super) fn new(outside: &'a Outside, draws: &Draws) -> Self {
+        let blocks = outside.cells.iter().any(|c| c.block.is_some());
+        debug_assert!(
+            !blocks || outside.wall.is_some(),
+            "held blocks without their wall"
+        );
+        let (scorer, within) = match outside.wall.filter(|_| blocks) {
+            Some(wall) => (PlanScorer::new(&draws.with_live(wall)), Some(draws.live)),
+            None => (PlanScorer::new(draws), None),
+        };
+        Self {
+            outside: &outside.cells,
+            scorer,
+            within,
+        }
+    }
+
+    /// Odds that `plan`'s cells over `nodes` and the cells outside
+    /// complete together.
+    fn odds(&mut self, nodes: &[Node], plan: &Plan) -> f64 {
+        let cells: Vec<([u8; 34], (u8, u8))> = nodes
+            .iter()
+            .zip(&plan.shares)
+            .map(|(node, &share)| (node.counts(), share))
+            .collect();
+        self.joint(&cells)
+    }
+
+    /// Odds that `cells` and the cells outside complete together.
+    pub(super) fn joint(&mut self, cells: &[([u8; 34], (u8, u8))]) -> f64 {
+        let live = *self.scorer.live();
+        let tree = cells.iter().copied().chain(
+            self.outside
+                .iter()
+                .filter(|c| c.block.is_none())
+                .map(|c| (c.counts, c.share)),
+        );
+        let mut asked: Vec<Asked> = tree
+            .map(|(counts, share)| match self.within {
+                Some(cap) => Asked {
+                    shape: Box::new(PlainWithin { held: counts, cap }),
+                    id: ShapeId::Within(cap),
+                    counts,
+                    share,
+                },
+                None => Asked {
+                    shape: Box::new(PlainShape),
+                    id: ShapeId::Plain,
+                    counts,
+                    share,
+                },
+            })
+            .collect();
+        for cell in self.outside {
+            let Some(want) = cell.block else {
+                continue;
+            };
+            let Some(shape) = ConstrainedShape::of_block(&want, &live) else {
+                return 0.;
+            };
+            asked.push(Asked {
+                shape: Box::new(shape),
+                id: ShapeId::Block(want),
+                counts: cell.counts,
+                share: cell.share,
+            });
+        }
+        let mut cells: Vec<ShapedCell<'_>> = asked
+            .iter_mut()
+            .map(|a| ShapedCell {
+                id: a.id.clone(),
+                shape: a.shape.as_mut(),
+                counts: a.counts,
+                share: a.share,
+            })
+            .collect();
+        self.scorer.joint(&mut cells)
+    }
+}
+
+/// One cell of an [`InHand`] question, with the measure it owns.
+struct Asked {
+    shape: Box<dyn GoalShape>,
+    id: ShapeId,
+    counts: [u8; 34],
+    share: (u8, u8),
+}
+
 /// Draws a plan still owes across all of its cells. It counts
 /// nothing outside the tree — a goal holding blocks back owes
 /// those on top; see [`PriceCtx::extra_draws`].
@@ -325,6 +504,11 @@ pub(super) fn plan_distance(plan: &Plan) -> u8 {
 /// best first across all the views — by expected value when they
 /// are priced, and by completion odds when they are not.
 ///
+/// A plan is scored as the hand it completes: its cells together
+/// with `outside`, the hand's cells beyond the group (see
+/// [`InHand`]), so that a nested group's plans compare chances of
+/// the whole hand and share its room with the rows above.
+///
 /// Pricing changes the order deliberately. Unpriced, a group's
 /// plans rank on speed alone, which is the right answer only
 /// while every reading is worth the same; the moment one plan
@@ -334,9 +518,10 @@ pub fn scored_plans(
     views: &[&View],
     goals: &[(u8, u8)],
     t: TreeOpts,
+    outside: &Outside,
     price: Option<&PriceCtx>,
 ) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
-    let mut scorer = PlanScorer::new(&t.draws);
+    let mut hand = InHand::new(outside, &t.draws);
     let per_view: Vec<Vec<Plan>> = t
         .plans(views, goals)
         .into_iter()
@@ -355,10 +540,20 @@ pub fn scored_plans(
                 exact.push(ScoredPlan {
                     view: vi,
                     plan: pi,
-                    odds: scorer.completion(&views[vi].nodes, plan),
+                    odds: hand.odds(&views[vi].nodes, plan),
                     price: None,
                 });
             }
+        }
+    }
+    // Where the hand reads 0 whatever the group does — a cell
+    // outside it further than the exact limit from its share, say —
+    // its plans could not be told apart, so they are scored on their
+    // own cells instead, as a fragment of the hand.
+    if !outside.cells.is_empty() && exact.iter().all(|e| e.odds == 0.) {
+        let mut own = PlanScorer::new(&t.draws);
+        for e in &mut exact {
+            e.odds = own.completion(&views[e.view].nodes, &per_view[e.view][e.plan]);
         }
     }
     let Some(price) = price else {

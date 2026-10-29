@@ -1489,3 +1489,163 @@ fn a_yaku_goal_tree_folds_as_the_plain_one_does() {
     }
     assert!(classes >= 2);
 }
+
+/// The plain tree of `hand_str` on `turn`, folded as the CLI folds
+/// it, and the options it is read with.
+fn plain_tree(hand_str: &str, turn: u8) -> (crate::algo::structure::TileGroup, TreeOpts) {
+    let tehai = hand(hand_str).unwrap();
+    let draws = Draws::for_hand(&tehai, crate::algo::structure::draws_left(turn));
+    let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
+    let root = crate::algo::plan_view::fold_interchangeable(
+        &root,
+        draws,
+        &crate::algo::plan_view::plain_role,
+    );
+    (root, TreeOpts::new(draws, false, 0))
+}
+
+/// Each subtree under the root plans of `root`, with the root
+/// plan's odds, as the tree lists them unpriced.
+fn root_subtrees(
+    root: &crate::algo::structure::TileGroup,
+    tree: TreeOpts,
+) -> Vec<(f64, Subtree<'_>, TreeOpts)> {
+    let views = tree.plan_views(root, None);
+    let (per_view, exact) = scored_plans(&views, &root.goals, tree, &Outside::default(), None);
+    let mut subs = Vec::new();
+    for e in &exact {
+        let row = Row::new(&views[e.view].nodes, &per_view[e.view][e.plan], tree);
+        for sub in row.subtrees(&Outside::default(), None) {
+            subs.push((e.odds, sub, row.below));
+        }
+    }
+    subs
+}
+
+#[test]
+fn a_nested_plan_is_scored_as_the_hand_it_completes() {
+    // 234m567p11s45s668p: under [234m] 566678p→2m:1 <11s> (45s),
+    // [567p] 668p→1m:1 keeps a spare 6p beside the hand's other
+    // cells, which hold no tile to cut: read as the hand it
+    // completes it is 57% of the group's best, and 65% on its own
+    // cells, where the rest of the hand's room is out of sight.
+    let (root, tree) = plain_tree("234m567p11s45s668p", 6);
+    let (_, sub, below) = root_subtrees(&root, tree)
+        .into_iter()
+        .find(|(_, sub, _)| sub.share == (2, 0))
+        .unwrap();
+    let views = below.plan_views(sub.group, Some(sub.share));
+    let ratio = |outside: &Outside| {
+        let (per_view, exact) = scored_plans(&views, &[sub.share], below, outside, None);
+        let best = exact[0].odds;
+        let held = hand("668p").unwrap();
+        let e = exact
+            .iter()
+            .find(|e| {
+                views[e.view]
+                    .nodes
+                    .iter()
+                    .zip(&per_view[e.view][e.plan].shares)
+                    .any(|(n, &s)| n.counts() == held && s == (1, 0))
+            })
+            .unwrap();
+        (100. * e.odds / best).round()
+    };
+    assert!((ratio(&sub.outside) - 57.).abs() < 0.5);
+    assert!((ratio(&Outside::default()) - 65.).abs() < 0.5);
+}
+
+#[test]
+fn held_blocks_join_a_nested_plans_hand() {
+    // Read for yakuhai(C), 234m566678p45s77z holds 777z back: its
+    // tree is the rest, drawing only what the triplet leaves it. The
+    // nested plans of 5678p→1m are scored with the triplet beside
+    // them and the row's other cells, all from the whole wall, which
+    // comes with the cells outside whether the row is priced or not.
+    let closed = closed_in(None, None, true);
+    let goals = goals_over(
+        "234m566678p45s77z",
+        &["yakuhai(C)"],
+        "",
+        closed,
+        DEFAULT_PLAN_HORIZON,
+        true,
+    );
+    let valued = goals.value();
+    let entry = valued
+        .plans()
+        .iter()
+        .find(|e| e.goal.yaku == Some(Yaku::Yakuhai(33)))
+        .unwrap();
+    assert_eq!(entry.outside.cells.len(), 1);
+    assert!(entry.outside.wall.is_some());
+    let mut pinned = Vec::new();
+    for e in &entry.exact {
+        let row = Row::new(
+            &entry.views[e.view].nodes,
+            &entry.per_view[e.view][e.plan],
+            entry.tree,
+        );
+        for sub in row.subtrees(&entry.outside, None) {
+            assert!(sub.outside.cells.iter().any(|c| c.block.is_some()));
+            let views = row.below.plan_views(sub.group, Some(sub.share));
+            let odds = |outside: &Outside, price: Option<&PriceCtx>| {
+                let (_, exact) = scored_plans(&views, &[sub.share], row.below, outside, price);
+                let mut odds: Vec<((usize, usize), f64)> =
+                    exact.iter().map(|e| ((e.view, e.plan), e.odds)).collect();
+                odds.sort_by_key(|o| o.0);
+                odds
+            };
+            let held = odds(&sub.outside, None);
+            assert_eq!(held, odds(&sub.outside, Some(&entry.price)));
+            // Without the triplet beside them the plans read
+            // otherwise: it takes a slot of the hand's room.
+            let bare = Outside {
+                cells: sub
+                    .outside
+                    .cells
+                    .iter()
+                    .filter(|c| c.block.is_none())
+                    .copied()
+                    .collect(),
+                wall: None,
+            };
+            assert_ne!(held, odds(&bare, None));
+            if sub.group.tiles == tiles_of(&hand("5678p").unwrap()) {
+                pinned.extend(held.iter().map(|o| o.1));
+            }
+        }
+    }
+    // Its two readings, as measured when pinned.
+    assert_eq!(pinned.len(), 2, "{pinned:?}");
+    for odds in pinned {
+        assert!((odds - 0.101_170_086).abs() < 1e-8, "{odds}");
+    }
+}
+
+#[test]
+fn under_a_row_that_cannot_complete_a_subtree_reads_its_own_cells() {
+    // 3789m223p9s12567z, six tiles out: some rows hold 12567z→2m+1p:5,
+    // past the exact limit, and read 0%. The hand they belong to
+    // cannot complete in the model, so their subtrees are scored on
+    // their own cells and keep an order: the (23p) ryanmen above the
+    // (22p) pair, both with odds.
+    let (root, tree) = plain_tree("3789m223p9s12567z", 6);
+    let mut checked = 0;
+    for (odds, sub, below) in root_subtrees(&root, tree) {
+        if odds > 0. || sub.share != (1, 0) || sub.group.tiles != tiles_of(&hand("223p").unwrap()) {
+            continue;
+        }
+        let views = below.plan_views(sub.group, Some(sub.share));
+        let (per_view, exact) = scored_plans(&views, &[sub.share], below, &sub.outside, None);
+        assert!(exact.iter().all(|e| e.odds > 0.));
+        let first = &views[exact[0].view].nodes[per_view[exact[0].view][exact[0].plan]
+            .shares
+            .iter()
+            .position(|&s| s == (1, 0))
+            .unwrap()];
+        assert_eq!(first.counts(), hand("23p").unwrap());
+        checked += 1;
+    }
+    assert!(checked > 0);
+}

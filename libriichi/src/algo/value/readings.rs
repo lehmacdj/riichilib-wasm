@@ -10,7 +10,7 @@
 use super::arrangements::{BlockReading, priced_arrangements};
 use super::forms::form_price;
 use super::goals::{Goal, Goals};
-use super::plans::{PriceCtx, ScoredPlan, scored_plans};
+use super::plans::{Outside, PriceCtx, ScoredPlan, scored_plans};
 use super::price::{Price, Valuers, combined_price};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, flatten_plan_cells, member_choices, reach};
@@ -134,6 +134,10 @@ pub struct GoalPlans<'a> {
     pub tree: TreeOpts,
     /// The whole hand this goal's readings are read against.
     pub price: PriceCtx,
+    /// The rest of the hand beyond the goal's tree: the blocks it
+    /// holds back, which every reading is scored as completing
+    /// beside.
+    pub outside: Outside,
     /// The views of the goal's tree its plans were scored over.
     pub views: Vec<&'a View>,
     /// Every plan of each view, exact and upside.
@@ -882,11 +886,13 @@ fn scored_goals<'a>(
                 Rc::clone(valuers),
             );
             let views = t.goal_views(root);
-            let (per_view, exact) = scored_plans(&views, &root.goals, tree, Some(&price));
+            let outside = Outside::held(&goal.committed, &t.draws.live);
+            let (per_view, exact) = scored_plans(&views, &root.goals, tree, &outside, Some(&price));
             Some(GoalPlans {
                 goal,
                 tree,
                 price,
+                outside,
                 views,
                 per_view,
                 exact,

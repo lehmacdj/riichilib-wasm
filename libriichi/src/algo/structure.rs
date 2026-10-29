@@ -3853,7 +3853,7 @@ mod tests {
             for plan in list.iter().filter(|p| p.goal != (0, 0)) {
                 f(&view.nodes, plan);
                 let row = crate::algo::value::Row::new(&view.nodes, plan, tree);
-                for sub in row.subtrees(None) {
+                for sub in row.subtrees(&crate::algo::value::Outside::default(), None) {
                     each_plan(sub.group, Some(sub.share), row.below, f);
                 }
             }

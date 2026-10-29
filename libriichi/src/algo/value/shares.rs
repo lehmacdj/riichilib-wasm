@@ -1,7 +1,7 @@
 //! What each share of each group of the hand's own tree is
 //! worth: the shape tree's counterpart to the reading list.
 
-use super::plans::{PriceCtx, Row, scored_plans};
+use super::plans::{Outside, PriceCtx, Row, scored_plans};
 use super::price::Price;
 use super::readings::{RankedGoal, Reading};
 use crate::algo::plan_view::{TreeOpts, holds_complete};
@@ -89,17 +89,27 @@ pub fn share_prices(goal: &RankedGoal<'_>) -> SharePrices {
             continue;
         };
         prices.add(root, plan.goal, price);
-        walk(&mut prices, nodes, plan, entry.tree, &entry.price, price);
+        walk(
+            &mut prices,
+            nodes,
+            plan,
+            entry.tree,
+            &entry.outside,
+            &entry.price,
+            price,
+        );
     }
     prices
 }
 
 /// Credits the groups of one row, and descends into each.
+/// `outside` is the hand's cells beyond the row's.
 fn walk(
     prices: &mut SharePrices,
     nodes: &[Node],
     plan: &Plan,
     t: TreeOpts,
+    outside: &Outside,
     ctx: &PriceCtx,
     price: &Price,
 ) {
@@ -117,7 +127,8 @@ fn walk(
         }
         let nested = ctx.nested_at(&cells, at, price.odds);
         let views = below.plan_views(group, Some(cell.share));
-        let (per_view, exact) = scored_plans(&views, &[cell.share], below, Some(&nested));
+        let beside = outside.beside(&cells, at);
+        let (per_view, exact) = scored_plans(&views, &[cell.share], below, &beside, Some(&nested));
         for e in &exact {
             let Some(sub) = e.price.as_ref() else {
                 continue;
@@ -127,6 +138,7 @@ fn walk(
                 &views[e.view].nodes,
                 &per_view[e.view][e.plan],
                 below,
+                &beside,
                 &nested,
                 sub,
             );

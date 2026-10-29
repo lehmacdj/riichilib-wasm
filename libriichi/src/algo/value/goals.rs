@@ -2,13 +2,13 @@
 //! yaku goal worth pricing, with its tree, odds and price.
 
 use super::forms::form_goal;
+use super::plans::{InHand, Outside};
 use super::price::{Pricing, count_aka};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{
-    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, PlainWithin,
-    PlanScorer, ShapeId, ShapedCell, TileGroup, ViewStyle, analyze_hand_slack,
-    analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
+    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
+    analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
 use crate::algo::yaku::{
     ConstrainedShape, Context, Found, PlannedBlock, Reduction, Yaku, count_dora, points,
@@ -366,30 +366,9 @@ impl Goals {
 /// The odds that a reduced goal's rest of the hand and the blocks
 /// it holds back all complete, together, within the draws left.
 fn held_odds(reduction: &Reduction, draws: Draws) -> f64 {
-    let mut blocks = Vec::with_capacity(reduction.committed.len());
-    for block in &reduction.committed {
-        let Some(shape) = ConstrainedShape::of_block(&block.want, &draws.live) else {
-            return 0.;
-        };
-        blocks.push((block, shape));
-    }
-    let mut rest = PlainWithin {
-        held: reduction.tiles,
-        cap: reduction.live,
-    };
-    let mut cells = vec![ShapedCell {
-        id: ShapeId::Within(reduction.live),
-        shape: &mut rest,
-        counts: reduction.tiles,
-        share: (reduction.mg, reduction.pg),
-    }];
-    cells.extend(blocks.iter_mut().map(|(block, shape)| ShapedCell {
-        id: ShapeId::Block(block.want),
-        shape,
-        counts: block.held,
-        share: block.share,
-    }));
-    PlanScorer::new(&draws).joint(&mut cells)
+    let outside = Outside::held(&reduction.committed, &draws.live);
+    InHand::new(&outside, &draws.with_live(reduction.live))
+        .joint(&[(reduction.tiles, (reduction.mg, reduction.pg))])
 }
 
 fn value_goals(

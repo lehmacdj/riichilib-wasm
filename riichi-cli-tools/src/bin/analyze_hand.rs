@@ -12,8 +12,8 @@ use riichi::algo::structure::{
     node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    Goal, Goals, Outcome, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row, ScoredPlan,
-    SharePrices, Situation, Verdict, scored_plans, share_prices,
+    Goal, Goals, Outcome, Outside, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row,
+    ScoredPlan, SharePrices, Situation, Verdict, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -400,11 +400,18 @@ Reading the output:
                  tiles inside its cells — a group read for fewer
                  blocks than its tiles, a class of honours waiting
                  to pair — pays for them as the hand fills, where
-                 one that cuts them throws them for nothing. The
-                 chance is exact for that play, with its cells
-                 sharing the draws and a tile two cells want going
-                 to the one better off for it (which knows a little
-                 more than a player could: at most ~1.5% high). At
+                 one that cuts them throws them for nothing. A
+                 nested plan is scored as the hand it completes,
+                 with every other cell of the rows above it and the
+                 blocks a goal holds back, so the plans of a group
+                 compare chances of the whole hand; where the hand
+                 cannot complete whatever the group does (a cell
+                 outside it more than four tiles from its share),
+                 on its own cells. The chance is exact for that
+                 play, with its cells sharing the draws and a tile
+                 two cells want going to the one better off for it
+                 (which knows a little more than a player could: at
+                 most ~1.5% high). At
                  6-shanten or worse the hand is not held to
                  thirteen tiles, the question growing too large to
                  ask, so there a plan keeping spare tiles reads
@@ -1239,6 +1246,7 @@ fn render_shape_goal(
                 None,
                 None,
                 None,
+                &NO_OUTSIDE,
                 &Attached::NONE,
             );
         } else {
@@ -1356,6 +1364,7 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
         None,
         None,
         None,
+        &NO_OUTSIDE,
         &Attached {
             goals: &attached,
             shares: Some(&shares),
@@ -1426,6 +1435,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
                         price: Some(price),
                         lead: Some(goal),
                         ctx: Some(&entry.price),
+                        outside: &entry.outside,
                         forced: goal.forced,
                         subtrees: at == 0,
                         out_of_reach: false,
@@ -1687,7 +1697,17 @@ fn main() {
         }
     }
     let Some(goals) = goals else {
-        render_group(&mut out, root, 0, opts, None, None, None, &Attached::NONE);
+        render_group(
+            &mut out,
+            root,
+            0,
+            opts,
+            None,
+            None,
+            None,
+            &NO_OUTSIDE,
+            &Attached::NONE,
+        );
         print!("{out}");
         return;
     };
@@ -1916,6 +1936,9 @@ struct RowExtras<'a> {
     /// everything an ancestor row fixed — which the plan's own
     /// distances do not count.
     ctx: Option<&'a PriceCtx>,
+    /// The rest of the hand beyond the row, which its subtrees are
+    /// scored beside.
+    outside: &'a Outside,
     /// Whether the row is a reading of a goal asked for with
     /// `--yaku`, which is shown even when it cannot finish.
     forced: bool,
@@ -1924,6 +1947,12 @@ struct RowExtras<'a> {
     /// and its subtree quotes none.
     out_of_reach: bool,
 }
+
+/// A tree's root has nothing outside it.
+static NO_OUTSIDE: Outside = Outside {
+    cells: Vec::new(),
+    wall: None,
+};
 
 impl RowExtras<'_> {
     /// A row with nothing to add: a nested plan, or one in a
@@ -1935,6 +1964,7 @@ impl RowExtras<'_> {
             price: None,
             lead: None,
             ctx: None,
+            outside: &NO_OUTSIDE,
             subtrees: true,
             out_of_reach: false,
         }
@@ -1945,6 +1975,9 @@ impl RowExtras<'_> {
 /// for (see [`TreeOpts::roles`]), `None` where they disagree or
 /// there is no enclosing view; it brackets a group that is one
 /// block.
+///
+/// `outside` is the rest of the hand beyond the group, which its
+/// plans are scored as completing beside (see [`scored_plans`]).
 #[allow(clippy::too_many_arguments)]
 fn render_group(
     out: &mut String,
@@ -1954,6 +1987,7 @@ fn render_group(
     committed: Option<(u8, u8)>,
     role: Role,
     price: Option<&PriceCtx>,
+    outside: &Outside,
     attach: &Attached,
 ) {
     let indent = DETAIL_LINE_INDENT.repeat(indent_level);
@@ -2021,7 +2055,15 @@ fn render_group(
             None => tg.goals.clone(),
         };
         let plan_views = opts.tree.plan_views(tg, committed);
-        render_group_plans(out, &plan_views, &goals, indent_level + 1, opts, price);
+        render_group_plans(
+            out,
+            &plan_views,
+            &goals,
+            indent_level + 1,
+            opts,
+            price,
+            outside,
+        );
         return;
     }
 
@@ -2130,8 +2172,9 @@ fn render_group_plans(
     indent_level: usize,
     opts: RenderOpts,
     price: Option<&PriceCtx>,
+    outside: &Outside,
 ) {
-    let (per_view, exact) = scored_plans(views, goals, opts.tree, price);
+    let (per_view, exact) = scored_plans(views, goals, opts.tree, outside, price);
     if per_view.iter().all(Vec::is_empty) {
         if let Some(v) = views.first() {
             let roles = vec![None; v.nodes.len()];
@@ -2181,6 +2224,7 @@ fn render_group_plans(
                 price: entry.price.as_ref(),
                 lead: None,
                 ctx: price,
+                outside,
                 subtrees: true,
                 forced: false,
                 out_of_reach,
@@ -2198,7 +2242,10 @@ fn render_group_plans(
             goals,
             indent_level,
             opts,
-            RowExtras::none(),
+            RowExtras {
+                outside,
+                ..RowExtras::none()
+            },
         );
     }
 }
@@ -2313,7 +2360,7 @@ fn render_plan_row(
     if !extras.subtrees {
         return;
     }
-    for sub in row.subtrees(price.zip(extras.price)) {
+    for sub in row.subtrees(extras.outside, price.zip(extras.price)) {
         let mut lines = String::new();
         render_group(
             &mut lines,
@@ -2323,6 +2370,7 @@ fn render_plan_row(
             Some(sub.share),
             None,
             sub.price.as_ref(),
+            &sub.outside,
             &Attached::NONE,
         );
         // Under --all-views every group cell unfolds, but nothing
@@ -2478,7 +2526,17 @@ fn render_nodes(
                     continue;
                 }
                 flush(out, &mut pending);
-                render_group(out, sub, indent_level, opts, None, role, None, attach);
+                render_group(
+                    out,
+                    sub,
+                    indent_level,
+                    opts,
+                    None,
+                    role,
+                    None,
+                    &NO_OUTSIDE,
+                    attach,
+                );
             }
         }
     }
@@ -3818,7 +3876,17 @@ mod tests {
         let mut out = String::new();
         let opts = test_opts(&tehai, all_views, mode, slack, Score::default());
         let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, slack, opts.tree.draws);
-        render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
+        render_group(
+            &mut out,
+            &root,
+            0,
+            opts,
+            None,
+            None,
+            None,
+            &NO_OUTSIDE,
+            &Attached::NONE,
+        );
         out
     }
 
@@ -3827,7 +3895,17 @@ mod tests {
         let mut out = String::new();
         let opts = test_opts(&tehai, false, Mode::Plan, 0, score);
         let root = hand_tree(&tehai, (mg, pg), ViewStyle::Refined, 0, opts.tree.draws);
-        render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
+        render_group(
+            &mut out,
+            &root,
+            0,
+            opts,
+            None,
+            None,
+            None,
+            &NO_OUTSIDE,
+            &Attached::NONE,
+        );
         out
     }
 
@@ -4189,7 +4267,17 @@ mod tests {
             opts.tree.draws = Draws::for_hand(&tehai, draws_left(turn));
             let root = hand_tree(&tehai, (1, 1), ViewStyle::Refined, 0, opts.tree.draws);
             let mut out = String::new();
-            render_group(&mut out, &root, 0, opts, None, None, None, &Attached::NONE);
+            render_group(
+                &mut out,
+                &root,
+                0,
+                opts,
+                None,
+                None,
+                None,
+                &NO_OUTSIDE,
+                &Attached::NONE,
+            );
             out
         };
         // Two draws left: every plan needs two tiles, and can.
