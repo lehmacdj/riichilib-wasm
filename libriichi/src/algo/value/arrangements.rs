@@ -27,7 +27,7 @@ pub(super) fn priced_arrangements<'a>(
 ) -> Vec<BlockReading<'a>> {
     let arrangements = &found.arrangements;
     let valuer = valuers.get(pricing, &draws.live);
-    let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+    let mut scorer = PlanScorer::new(&draws);
     let odds: Vec<f64> = arrangements.iter().map(|a| a.odds(&mut scorer)).collect();
     // One owing more than the draws left is scored over the draws
     // it owes; it cannot complete, and takes no share.

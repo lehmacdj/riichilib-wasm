@@ -91,14 +91,7 @@ impl Goal {
 /// between a plain goal and a chanta one is which [`GoalShape`]
 /// measures the distance.
 fn goal_odds(shape: &mut dyn GoalShape, counts: &[u8; 34], share: (u8, u8), draws: Draws) -> f64 {
-    shape_completion(
-        shape,
-        counts,
-        share,
-        &draws.live,
-        draws.unseen,
-        draws.horizon,
-    )
+    shape_completion(shape, counts, share, &draws)
 }
 
 /// The tiles a restricted goal leaves behind: what the hand
@@ -396,7 +389,7 @@ fn held_odds(reduction: &Reduction, draws: Draws) -> f64 {
         counts: block.held,
         share: block.share,
     }));
-    PlanScorer::new(&draws.live, draws.unseen, draws.horizon).joint(&mut cells)
+    PlanScorer::new(&draws).joint(&mut cells)
 }
 
 fn value_goals(

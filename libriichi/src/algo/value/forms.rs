@@ -53,9 +53,7 @@ fn form_odds(form: Form, counts: &[u8; 34], live: &[u8; 34], draws: Draws) -> f6
         &mut FormShape::new(form, counts, live),
         counts,
         (4, 1),
-        live,
-        draws.unseen,
-        draws.horizon,
+        &draws.with_live(*live),
     )
 }
 

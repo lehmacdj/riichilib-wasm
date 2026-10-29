@@ -579,10 +579,8 @@ pub fn enumerate_plans_with_live(nodes: &[Node], goals: &[(u8, u8)], live: &[u8;
     enumerate_plans_multi(
         &[nodes],
         goals,
-        live,
-        unseen_of(live),
+        &Draws::of_wall(live, DEFAULT_PLAN_HORIZON),
         0,
-        DEFAULT_PLAN_HORIZON,
     )
     .pop()
     .unwrap_or_default()
@@ -690,17 +688,16 @@ fn seeded_split(nodes: &[Node], share: (u8, u8), budget: u8, cache: &mut SeedCac
 /// plan earns at least one new tile. Within a view exact plans
 /// come first, then its surviving slack plans (widest
 /// promotions first); within each tier [`plan_cmp`] orders,
-/// scoring plans over a lookahead of `horizon` draws — the
-/// draws the player has left, which is what decides whether a
-/// slow shape has time to pay off (see [`PlanScorer`]).
+/// scoring plans over the draws the player has left, which is
+/// what decides whether a slow shape has time to pay off (see
+/// [`PlanScorer`]).
 pub fn enumerate_plans_multi(
     lists: &[&[Node]],
     goals: &[(u8, u8)],
-    live: &[u8; 34],
-    unseen: u16,
+    draws: &Draws,
     slack: u8,
-    horizon: u8,
 ) -> Vec<Vec<Plan>> {
+    let live = &draws.live;
     let Some(first) = lists.first() else {
         return Vec::new();
     };
@@ -718,7 +715,7 @@ pub fn enumerate_plans_multi(
     let max_budget = targets.iter().copied().max().unwrap_or(0) + slack;
     let tile_count: u16 = total.iter().map(|&c| u16::from(c)).sum();
 
-    let mut scorer = PlanScorer::new(live, unseen, horizon);
+    let mut scorer = PlanScorer::new(draws);
     let mut seeded = SeedCache::new();
     let mut per_list: Vec<Vec<Plan>> = Vec::with_capacity(lists.len());
     for nodes in lists {
@@ -1357,10 +1354,11 @@ pub struct PlanScorer {
 }
 
 impl PlanScorer {
-    /// `unseen` is every tile you might still draw, which is not
-    /// the sum of `live` when a goal has marked tiles unusable;
-    /// see [`unseen_of`].
-    pub fn new(live: &[u8; 34], unseen: u16, horizon: u8) -> Self {
+    /// A scorer of `draws`. Their `unseen` is every tile you might
+    /// still draw, which is not the sum of `live` when a goal has
+    /// marked tiles unusable; see [`unseen_of`].
+    pub fn new(draws: &Draws) -> Self {
+        let live = &draws.live;
         let tables = TABLES.with(|all| {
             let mut all = all.borrow_mut();
             if all.len() >= KEPT_WALLS && !all.contains_key(live) {
@@ -1370,8 +1368,8 @@ impl PlanScorer {
         });
         Self {
             live: *live,
-            unseen: unseen.max(1),
-            horizon,
+            unseen: draws.unseen.max(1),
+            horizon: draws.horizon,
             tables,
         }
     }
@@ -1490,7 +1488,7 @@ impl PlanScorer {
     }
 }
 
-/// Odds that `counts` reaches `share` within `horizon` draws,
+/// Odds that `counts` reaches `share` within the draws left,
 /// measured against an arbitrary [`GoalShape`]: one cell over
 /// the whole wall, as [`PlanScorer`] scores a plan of one cell.
 ///
@@ -1502,10 +1500,9 @@ pub fn shape_completion(
     shape: &mut dyn GoalShape,
     counts: &[u8; 34],
     share: (u8, u8),
-    live: &[u8; 34],
-    unseen: u16,
-    horizon: u8,
+    draws: &Draws,
 ) -> f64 {
+    let (live, horizon) = (&draws.live, draws.horizon);
     let dist = shape.distance(counts, share);
     if dist == 0 {
         return 1.;
@@ -1516,7 +1513,14 @@ pub fn shape_completion(
         return 0.;
     }
     let graph = CellGraph::new(shape, counts, share, live);
-    run(&[&graph], live, f64::from(unseen.max(1)), horizon, horizon).0[0]
+    run(
+        &[&graph],
+        live,
+        f64::from(draws.unseen.max(1)),
+        horizon,
+        horizon,
+    )
+    .0[0]
 }
 
 /// The number of live copies `c` a cell one draw from its share
@@ -1558,7 +1562,7 @@ fn wait_width(odds: f64, unseen: f64, horizon: u8) -> f64 {
 }
 
 /// A cell's completion odds expressed as the width of a
-/// one-draw-away wait with the same odds over `horizon` draws.
+/// one-draw-away wait with the same odds over the draws left.
 ///
 /// The raw probability is hard to read: it means nothing
 /// without knowing the horizon. Inverting it onto the
@@ -1569,25 +1573,13 @@ fn wait_width(odds: f64, unseen: f64, horizon: u8) -> f64 {
 /// is quoted in the same currency, which is what makes `15m`
 /// (3.2, its `3m` bridging into a ryankan) legibly better than
 /// `19s` (2.0).
-pub fn cell_wait_equivalent(
-    counts: &[u8; 34],
-    share: (u8, u8),
-    live: &[u8; 34],
-    unseen: u16,
-    horizon: u8,
-) -> f64 {
-    PlanScorer::new(live, unseen, horizon).wait_equivalent(counts, share)
+pub fn cell_wait_equivalent(counts: &[u8; 34], share: (u8, u8), draws: &Draws) -> f64 {
+    PlanScorer::new(draws).wait_equivalent(counts, share)
 }
 
 /// [`cell_wait_equivalent`] for the tiles of one node.
-pub fn node_wait_equivalent(
-    node: &Node,
-    share: (u8, u8),
-    live: &[u8; 34],
-    unseen: u16,
-    horizon: u8,
-) -> f64 {
-    cell_wait_equivalent(&counts_of(&node_tiles(node)), share, live, unseen, horizon)
+pub fn node_wait_equivalent(node: &Node, share: (u8, u8), draws: &Draws) -> f64 {
+    cell_wait_equivalent(&counts_of(&node_tiles(node)), share, draws)
 }
 
 /// Tiles in a hand between draws. Below this the hand is a
@@ -1688,6 +1680,17 @@ impl Draws {
             unseen: unseen_of(&live),
             horizon,
             discard_first: tehai.iter().sum::<u8>() % 3 == 2,
+        }
+    }
+
+    /// `horizon` draws from a wall of `live` copies, every one of
+    /// which can be drawn and used, with no hand around them.
+    pub fn of_wall(live: &[u8; 34], horizon: u8) -> Self {
+        Self {
+            live: *live,
+            unseen: unseen_of(live),
+            horizon,
+            discard_first: false,
         }
     }
 
@@ -2924,8 +2927,7 @@ mod tests {
             );
         }
         // Plans come likeliest-to-complete first within a goal.
-        let live = live_counts(&tiles);
-        let mut scorer = PlanScorer::new(&live, unseen_of(&live), DEFAULT_PLAN_HORIZON);
+        let mut scorer = PlanScorer::new(&Draws::for_hand(&tiles, DEFAULT_PLAN_HORIZON));
         let scores: Vec<f64> = plans
             .iter()
             .map(|p| scorer.completion(&root.views[0].nodes, p))
@@ -3215,16 +3217,9 @@ mod tests {
     fn slack_plans_explain_improvements() {
         let tiles = hand("3478p344567899s").unwrap();
         let root = analyze_hand_slack(&tiles, 4, 1, ViewStyle::Refined, 1);
-        let live = live_counts(&tiles);
         let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
-        let per_view = enumerate_plans_multi(
-            &lists,
-            &root.goals,
-            &live,
-            unseen_of(&live),
-            1,
-            DEFAULT_PLAN_HORIZON,
-        );
+        let draws = Draws::for_hand(&tiles, DEFAULT_PLAN_HORIZON);
+        let per_view = enumerate_plans_multi(&lists, &root.goals, &draws, 1);
 
         let imp: BTreeSet<u8> = root.stats.improvements.iter().copied().collect();
         let exact_acc: BTreeSet<u8> = per_view
@@ -3344,7 +3339,7 @@ mod tests {
     /// together on turn 6.
     fn joint_odds(hand_str: &str, cells: &[(&[u8], (u8, u8))]) -> f64 {
         let draws = Draws::for_hand(&hand(hand_str).unwrap(), draws_left(6));
-        let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+        let mut scorer = PlanScorer::new(&draws);
         let mut plain = vec![PlainShape; cells.len()];
         let mut cells: Vec<ShapedCell<'_>> = cells
             .iter()
@@ -3407,7 +3402,7 @@ mod tests {
         let tiles = hand("12345678m99m11p5s").unwrap();
         let root = analyze_hand(&tiles, 4, 1);
         let draws = Draws::for_hand(&tiles, draws_left(6));
-        let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+        let mut scorer = PlanScorer::new(&draws);
         let mut seen = 0;
         for view in &root.views {
             for plan in enumerate_plans_with_live(&view.nodes, &root.goals, &draws.live) {
@@ -3484,7 +3479,7 @@ mod tests {
             for turn in [6, 12] {
                 let (root, tree) = plan_tree(hand_str, turn);
                 let d = tree.draws;
-                let mut scorer = PlanScorer::new(&d.live, d.unseen, d.horizon);
+                let mut scorer = PlanScorer::new(&d);
                 each_plan(&root, None, tree, &mut |nodes, plan| {
                     let split = scorer.completion(nodes, plan);
                     let whole = scorer.whole_joint(nodes, plan);
@@ -3509,7 +3504,7 @@ mod tests {
         // the pin does not depend on the machine.
         let (root, tree) = plan_tree("2566m159p17s2346z", 1);
         let d = tree.draws;
-        let mut scorer = PlanScorer::new(&d.live, d.unseen, d.horizon);
+        let mut scorer = PlanScorer::new(&d);
         let before = scorer.work();
         let mut plans = 0;
         each_plan(&root, None, tree, &mut |nodes, plan| {
@@ -3531,8 +3526,11 @@ mod tests {
         let draws = Draws::for_hand(&tehai, 0);
         let counts = counts_of(&tu8![1m, 3m]);
         for turn in [1, 6, 12] {
-            let wait =
-                cell_wait_equivalent(&counts, (1, 0), &draws.live, draws.unseen, draws_left(turn));
+            let draws = Draws {
+                horizon: draws_left(turn),
+                ..draws
+            };
+            let wait = cell_wait_equivalent(&counts, (1, 0), &draws);
             assert!((wait - 4.).abs() < 1e-6, "turn {turn}: {wait}");
         }
     }
@@ -3587,19 +3585,15 @@ mod tests {
         let tiles = hand("135m79p").unwrap();
         let root = analyze_hand(&tiles, 1, 1);
         let lists: Vec<&[Node]> = root.views.iter().map(|v| v.nodes.as_slice()).collect();
-        let live = live_counts(&tiles);
         let order = |turn: u8| -> Vec<(Vec<(u8, u8)>, f64)> {
-            let (unseen, draws) = (unseen_of(&live), draws_left(turn));
-            let mut scorer = PlanScorer::new(&live, unseen, draws);
+            let draws = Draws::for_hand(&tiles, draws_left(turn));
+            let mut scorer = PlanScorer::new(&draws);
             let mut scored: Vec<(Vec<(u8, u8)>, f64)> = Vec::new();
-            for (nodes, plans) in lists.iter().zip(enumerate_plans_multi(
-                &lists,
-                &root.goals,
-                &live,
-                unseen,
-                0,
-                draws,
-            )) {
+            for (nodes, plans) in
+                lists
+                    .iter()
+                    .zip(enumerate_plans_multi(&lists, &root.goals, &draws, 0))
+            {
                 for plan in plans.iter().filter(|p| p.goal != (0, 0)) {
                     scored.push((plan.shares.clone(), scorer.completion(nodes, plan)));
                 }
@@ -3635,10 +3629,8 @@ mod tests {
             let per_view = enumerate_plans_multi(
                 &lists,
                 &goals,
-                live,
-                unseen_of(live),
+                &Draws::of_wall(live, DEFAULT_PLAN_HORIZON),
                 1,
-                DEFAULT_PLAN_HORIZON,
             );
             for (nodes, plans) in lists.iter().zip(&per_view) {
                 for plan in plans {

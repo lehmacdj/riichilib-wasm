@@ -326,7 +326,7 @@ fn odds_landing(
                 share: cell.share,
             })
             .collect();
-        PlanScorer::new(&live, draws.unseen, draws.horizon).joint(&mut joint)
+        PlanScorer::new(&draws.with_live(live)).joint(&mut joint)
     };
     for cell in asked {
         if let Some(key) = cell.cached {

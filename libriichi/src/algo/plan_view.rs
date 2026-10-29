@@ -107,14 +107,7 @@ impl TreeOpts {
     /// taatsu read as the pair subsumes (see [`pairs_wider`]).
     pub fn plans(self, views: &[&View], goals: &[(u8, u8)]) -> Vec<Vec<Plan>> {
         let lists: Vec<&[Node]> = views.iter().map(|v| v.nodes.as_slice()).collect();
-        let mut per_view = enumerate_plans_multi(
-            &lists,
-            goals,
-            &self.draws.live,
-            self.draws.unseen,
-            self.budget,
-            self.draws.horizon,
-        );
+        let mut per_view = enumerate_plans_multi(&lists, goals, &self.draws, self.budget);
         if self.draws.discard_first {
             for (nodes, plans) in lists.iter().zip(&mut per_view) {
                 plans.retain(|p| p.slack > 0 || !keeps_owed_discard(nodes, p));
@@ -363,7 +356,7 @@ fn splits_a_taatsu(whole: &[Node], split: &[Node]) -> bool {
 ///   suit, an honour only itself), since a member whose draws
 ///   another cell also wants would change that cell's numbers.
 pub fn fold_interchangeable(tg: &TileGroup, draws: Draws, role: &dyn Fn(u8) -> u32) -> TileGroup {
-    let mut scorer = PlanScorer::new(&draws.live, draws.unseen, draws.horizon);
+    let mut scorer = PlanScorer::new(&draws);
     fold_group(tg, draws, role, &mut scorer)
 }
 
@@ -1181,14 +1174,7 @@ mod tests {
                     Node::Group(g) => Some(&**g),
                     Node::Block(_) | Node::Class(_) => None,
                 }));
-                let plans = enumerate_plans_multi(
-                    &[v.nodes.as_slice()],
-                    &tg.goals,
-                    &t.draws.live,
-                    t.draws.unseen,
-                    0,
-                    t.draws.horizon,
-                );
+                let plans = enumerate_plans_multi(&[v.nodes.as_slice()], &tg.goals, &t.draws, 0);
                 for plan in &plans[0] {
                     let raw = plan_cells(&v.nodes, plan);
                     if !raw.iter().any(|c| is_sub(c) && c.share == (2, 0)) {

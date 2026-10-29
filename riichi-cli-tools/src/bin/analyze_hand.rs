@@ -2344,13 +2344,7 @@ fn format_plan_cell(node: &Node, share: (u8, u8), dist: u8, opts: RenderOpts) ->
     if share == (0, 0) || !opts.score.annotates(dist) {
         return token;
     }
-    let wait = node_wait_equivalent(
-        node,
-        share,
-        &opts.tree.draws.live,
-        opts.tree.draws.unseen,
-        opts.tree.draws.horizon,
-    );
+    let wait = node_wait_equivalent(node, share, &opts.tree.draws);
     let wait = format_wait(wait);
     if wait.is_empty() {
         return token;
@@ -2568,13 +2562,7 @@ fn group_summary(tg: &TileGroup, opts: RenderOpts, attach: &Attached) -> String 
         if (m, p) == (0, 0) || !opts.score.annotates(dist) {
             return String::new();
         }
-        let wait = cell_wait_equivalent(
-            &counts,
-            (m, p),
-            &opts.tree.draws.live,
-            opts.tree.draws.unseen,
-            opts.tree.draws.horizon,
-        );
+        let wait = cell_wait_equivalent(&counts, (m, p), &opts.tree.draws);
         format_wait(wait)
     };
     // Under --value each share the hand's readings commit

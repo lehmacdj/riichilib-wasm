@@ -336,7 +336,7 @@ pub fn scored_plans(
     t: TreeOpts,
     price: Option<&PriceCtx>,
 ) -> (Vec<Vec<Plan>>, Vec<ScoredPlan>) {
-    let mut scorer = PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon);
+    let mut scorer = PlanScorer::new(&t.draws);
     let per_view: Vec<Vec<Plan>> = t
         .plans(views, goals)
         .into_iter()

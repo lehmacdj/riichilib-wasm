@@ -309,14 +309,7 @@ mod tests {
         let draws = Draws::for_hand(&counts, 12);
         let reading = FormReading::new(form, &counts, &draws.live).unwrap();
         let mut shape = FormShape::new(form, &counts, &draws.live);
-        let odds = shape_completion(
-            &mut shape,
-            &counts,
-            (4, 1),
-            &draws.live,
-            draws.unseen,
-            draws.horizon,
-        );
+        let odds = shape_completion(&mut shape, &counts, (4, 1), &draws);
         (reading, odds)
     }
 
