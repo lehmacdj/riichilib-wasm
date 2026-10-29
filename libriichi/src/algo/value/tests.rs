@@ -174,6 +174,25 @@ fn a_goal_that_holds_blocks_back_still_says_what_it_wants() {
 }
 
 #[test]
+fn held_blocks_and_the_rest_of_the_hand_share_the_draws() {
+    // Aiming at hatsu holds 66z out, a draw from its triplet; the
+    // rest, 3345569m33368s, is a draw from three mentsu and a
+    // pair, and only 7s finishes it (333s 678s 456m 33m). With
+    // two draws left the goal needs one of each: a hatsu and a
+    // 7s, in either order, from the 122 tiles unseen. Scored
+    // apart, each part could use both draws, and their product
+    // read nearly twice that.
+    let goals = goals_in("3345569m33368s66z", &["yakuhai(F)"], "", true, 2);
+    let hatsu = goals
+        .goals
+        .iter()
+        .find(|g| g.yaku == Some(Yaku::Yakuhai(32)))
+        .unwrap();
+    let expected = 2. * (2. * 4.) / (122. * 121.);
+    assert!((hatsu.odds.unwrap() - expected).abs() < 1e-15);
+}
+
+#[test]
 fn only_the_closest_member_of_a_family_is_a_goal() {
     let goals = goals("345m345p34s678p99s", &[]);
     let sanshoku: Vec<Yaku> = goals

@@ -916,6 +916,32 @@ impl GoalShape for PlainShape {
     }
 }
 
+/// [`PlainShape`], drawing no more of each tile than `cap`: the
+/// rest of a yaku goal's hand, whose held blocks have first claim
+/// on the copies they still want.
+#[derive(Debug, Clone, Copy)]
+pub struct PlainWithin {
+    /// The tiles the cell holds before it draws.
+    pub held: [u8; 34],
+    /// Copies of each tile it may draw.
+    pub cap: [u8; 34],
+}
+
+impl GoalShape for PlainWithin {
+    fn distance(&mut self, counts: &[u8; 34], share: (u8, u8)) -> u8 {
+        shape_distance(counts, share.0, share.1)
+    }
+
+    fn acceptance(&mut self, counts: &mut [u8; 34], share: (u8, u8), dist: u8) -> Vec<u8> {
+        let mut tiles = acceptance_tiles(counts, &[share], &[dist]);
+        tiles.retain(|&t| {
+            let t = t as usize;
+            counts[t] - self.held[t] < self.cap[t]
+        });
+        tiles
+    }
+}
+
 /// What measures a cell's distance, as the odds caches know it:
 /// cells with the same tiles, share and shape id have the same
 /// odds against the same wall.
@@ -934,6 +960,8 @@ pub enum ShapeId {
     ///
     /// [`ConstrainedShape::intersect`]: super::yaku::ConstrainedShape::intersect
     Yaku(Vec<Yaku>, Vec<[u8; 34]>, Context),
+    /// [`PlainWithin`] with this cap.
+    Within([u8; 34]),
 }
 
 /// One cell of a joint question: the tiles it holds, the share

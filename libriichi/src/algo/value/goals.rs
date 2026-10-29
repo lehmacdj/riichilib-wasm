@@ -6,11 +6,12 @@ use super::price::{Pricing, count_aka};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
 use crate::algo::structure::{
-    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, PlanScorer, TileGroup,
-    ViewStyle, analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
+    Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, PlainWithin,
+    PlanScorer, ShapeId, ShapedCell, TileGroup, ViewStyle, analyze_hand_slack,
+    analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
 use crate::algo::yaku::{
-    ConstrainedShape, Context, Found, PlannedBlock, Yaku, blocks_odds, count_dora, points,
+    ConstrainedShape, Context, Found, PlannedBlock, Reduction, Yaku, count_dora, points,
 };
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -369,6 +370,35 @@ impl Goals {
     }
 }
 
+/// The odds that a reduced goal's rest of the hand and the blocks
+/// it holds back all complete, together, within the draws left.
+fn held_odds(reduction: &Reduction, draws: Draws) -> f64 {
+    let mut blocks = Vec::with_capacity(reduction.committed.len());
+    for block in &reduction.committed {
+        let Some(shape) = ConstrainedShape::of_block(&block.want, &draws.live) else {
+            return 0.;
+        };
+        blocks.push((block, shape));
+    }
+    let mut rest = PlainWithin {
+        held: reduction.tiles,
+        cap: reduction.live,
+    };
+    let mut cells = vec![ShapedCell {
+        id: ShapeId::Within(reduction.live),
+        shape: &mut rest,
+        counts: reduction.tiles,
+        share: (reduction.mg, reduction.pg),
+    }];
+    cells.extend(blocks.iter_mut().map(|(block, shape)| ShapedCell {
+        id: ShapeId::Block(block.want),
+        shape,
+        counts: block.held,
+        share: block.share,
+    }));
+    PlanScorer::new(&draws.live, draws.unseen, draws.horizon).joint(&mut cells)
+}
+
 fn value_goals(
     tehai: &[u8; 34],
     plain: TileGroup,
@@ -553,36 +583,20 @@ fn value_goals(
             + count_dora(&reduction.tiles, dora_indicators)
             + held
             + count_aka(&red_kept, red);
-        // The blocks held back still have to arrive, and they
-        // draw from the unrestricted wall, so their odds
-        // multiply the odds of the tree that answers for the
-        // rest of the hand.
+        // The blocks held back still have to arrive, from the
+        // same draws as the rest of the hand, so the two are
+        // scored together: one joint question of the rest's cell
+        // and a cell per block. The reduction has struck what
+        // each block still wants from the rest's live counts, so
+        // the rest draws only the copies the blocks leave it.
         //
-        // That product is the one place two parts of a hand are
-        // not scored jointly. The reduction has already given
-        // them separate copies — it strikes what each block
-        // still wants from the rest's live counts — so what the
-        // product misses is only that they share the draws, and
-        // asking it jointly would cost the whole hand's states
-        // times the blocks'.
-        let held_odds = blocks_odds(
-            &reduction.committed,
-            &mut PlanScorer::new(&t.draws.live, t.draws.unseen, t.draws.horizon),
-        );
-        //
-        // Blocks owing more than the draws left are scored over
-        // the draws they owe, though, so a goal further off than
-        // the draws left can still multiply out to odds above zero;
-        // it cannot finish, and its odds are zero.
+        // A goal further off than the draws left cannot finish,
+        // and its odds are zero; the scorer would ask it over the
+        // draws it owes.
         let odds = if distance > t.draws.horizon {
             0.
         } else {
-            goal_odds(
-                &mut PlainShape,
-                &reduction.tiles,
-                (reduction.mg, reduction.pg),
-                t.draws.with_live(reduction.live),
-            ) * held_odds
+            held_odds(&reduction, t.draws)
         };
         goals.push(Goal {
             odds: Some(odds),
