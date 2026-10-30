@@ -7,9 +7,9 @@
 use super::goals::Goal;
 use super::price::{Price, Pricing, Split, chain_split, count_aka, outcome};
 use crate::algo::forms::{Form, FormReading, FormShape};
-use crate::algo::situation::dora_in;
+use crate::algo::situation::{Situation, dora_in};
 use crate::algo::structure::{Draws, shape_completion};
-use crate::algo::yaku::{Yaku, credit_outcome, points, points_at};
+use crate::algo::yaku::{Context, Yaku, credit_outcome, points, points_at};
 
 /// The goal of reading `tehai` as `yaku`'s form, or `None` when it
 /// is out of reach.
@@ -17,8 +17,8 @@ pub(super) fn form_goal(
     yaku: Yaku,
     form: Form,
     tehai: &[u8; 34],
-    dora: &[u8; 34],
-    red: [u8; 3],
+    situation: &Situation,
+    ctx: Context,
     forced: bool,
     draws: Draws,
 ) -> Option<Goal> {
@@ -26,8 +26,12 @@ pub(super) fn form_goal(
     let odds = form_odds(form, tehai, &draws.live, draws);
     let kept = reading.kept();
     let points = match form {
-        Form::Kokushi => points(13),
-        Form::Chiitoitsu => points_at(25, 3 + dora_in(&kept, dora) + count_aka(&kept, red)),
+        Form::Kokushi => points(ctx, 13),
+        Form::Chiitoitsu => points_at(
+            ctx,
+            25,
+            3 + dora_in(&kept, &situation.dora()) + count_aka(&kept, situation.red_held()),
+        ),
     };
     Some(Goal {
         yaku: Some(yaku),

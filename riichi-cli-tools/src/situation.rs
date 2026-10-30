@@ -25,10 +25,12 @@ pub struct Facts {
     #[arg(long, value_parser = parse_indicators)]
     pub dora: Option<Indicators>,
 
-    /// Seat wind (E/S/W/N). Without it the wind yaku are simply
-    /// not candidates: the analysis is blind to them rather than
-    /// guessing which wind scores. Under --fractal an unknown
-    /// wind is nobody's: no yakuhai, no pair fu, not the dealer
+    /// Seat wind (E/S/W/N). East is the dealer, paid as the
+    /// dealer under --value and --fractal. Without it the wind
+    /// yaku are simply not candidates: the analysis is blind to
+    /// them rather than guessing which wind scores, and the hand
+    /// is not the dealer's. Under --fractal an unknown wind is
+    /// nobody's: no yakuhai, no pair fu
     #[arg(long, value_parser = parse_wind)]
     pub seat: Option<u8>,
 

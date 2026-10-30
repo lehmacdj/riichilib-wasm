@@ -156,13 +156,53 @@ fn one_reading_is_not_listed_twice_at_two_prices() {
 
 #[test]
 fn the_readings_of_the_hand_sum_to_its_ev() {
-    let mut goals = goals("1113m789p123s99s2m", &[]);
-    goals.goals.retain(|g| g.yaku.is_none());
-    let valued = goals.value();
-    let ranked = valued.ranked(&Policy::default());
-    let total: f64 = ranked.readings().map(Reading::ev).sum();
-    assert!(list(&ranked).len() > 1);
-    assert!((total - ranked.hand_ev).abs() < 1e-9);
+    // As the dealer too: the readings are priced at the dealer's
+    // ron, and still divide the hand's ev.
+    for seat in [None, Some(27)] {
+        let mut goals = goals_over(
+            "1113m789p123s99s2m",
+            &[],
+            "",
+            closed_in(seat, None, true),
+            DEFAULT_PLAN_HORIZON,
+            false,
+        );
+        goals.goals.retain(|g| g.yaku.is_none());
+        let valued = goals.value();
+        let ranked = valued.ranked(&Policy::default());
+        let total: f64 = ranked.readings().map(Reading::ev).sum();
+        assert!(list(&ranked).len() > 1);
+        assert!((total - ranked.hand_ev).abs() < 1e-9, "{seat:?}");
+    }
+}
+
+#[test]
+fn a_dealer_is_paid_as_the_dealer() {
+    let price = |seat| {
+        let mut goals = goals_over(
+            "234m456p678s22p45s",
+            &[],
+            "",
+            closed_in(seat, None, true),
+            DEFAULT_PLAN_HORIZON,
+            false,
+        );
+        goals.goals.retain(|g| g.yaku.is_none());
+        let valued = goals.value();
+        let ranked = valued.ranked(&Policy::default());
+        let best = ranked.readings().next().unwrap().price().best().clone();
+        (best.han, best.points, ranked.hand_ev)
+    };
+    let (han, points, ev) = price(Some(28));
+    let (dealer_han, dealer_points, dealer_ev) = price(Some(27));
+    // riichi+tanyao+pinfu: 3 han, 3900 for the south seat and
+    // 5800 for the dealer; the odds do not move.
+    assert_eq!((han, dealer_han), (3, 3));
+    assert_eq!((points, dealer_points), (3900, 5800));
+    assert!(
+        dealer_ev / ev > 1.4 && dealer_ev / ev < 1.6,
+        "{ev} {dealer_ev}"
+    );
 }
 
 #[test]

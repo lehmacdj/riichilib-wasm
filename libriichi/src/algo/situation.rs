@@ -174,15 +174,6 @@ impl Situation {
         &self.unseen
     }
 
-    /// The seat and round winds, as tile ids.
-    pub const fn seat(&self) -> Option<u8> {
-        self.seat
-    }
-
-    pub const fn round(&self) -> Option<u8> {
-        self.round
-    }
-
     /// Copies of each tile that are dora: one per indicator
     /// pointing at it.
     pub fn dora(&self) -> [u8; 34] {

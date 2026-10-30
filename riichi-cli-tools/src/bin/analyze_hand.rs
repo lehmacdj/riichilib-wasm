@@ -333,8 +333,9 @@ Reading the output:
                  the hand fills where one cutting them does not: a
                  goal that throws such tiles away can be shown, and
                  lead, where the hand as it stands keeps them.
-                 Prices are a non-dealer ron at 30 fu
-                 (chiitoitsu at its 25), and all but one kind are
+                 Prices are a ron at 30 fu (chiitoitsu at its
+                 25), the dealer's when --seat is E (the header
+                 says 'dealer ron'), and all but one kind are
                  floors: no --dora means no
                  indicated dora; a red five (0m 0p 0s) is a han
                  where a reading keeps it ('1 aka'), and never
@@ -483,6 +484,19 @@ Reading the output:
                  draw), the hand it leaves with its uke, and that
                  line's part of the row's win and EV. Self-draw
                  only: no calls, ron, riichi or opponents
+  modes          every mode reads the same hand, winds, dora,
+                 wall (--visible, --pool) and draws left (--turn).
+                 The models differ: the plan tree and --value
+                 count every draw left (or every tile --pool
+                 holds, if fewer), where --fractal searches at
+                 most 6 of them (usually 2 or 3); --value quotes a
+                 ron and
+                 credits riichi, --fractal pays a tsumo at its
+                 exact fu and credits menzen tsumo; --value counts
+                 only the red fives the hand holds, --fractal the
+                 ones it draws too; and --value prices the plan a
+                 reading commits to, where --fractal plays every
+                 draw as well as it can
 
 Exit status: 0 on success; 2 when the input is refused or the
 analysis cannot finish, with the reason after 'error:'.";
@@ -739,7 +753,15 @@ impl ColorStyle {
 /// the hand, and what the analysis is blind to. The wall is named
 /// on the `Tiles:` line, so only what prices a reading is here.
 fn reading_header(args: &Args, goals: &Goals, style: ColorStyle, floored: bool) -> String {
-    let mut context = vec![if args.open { "open" } else { "closed, riichi" }.to_owned()];
+    let mut context = vec![
+        if args.open { "open" } else { "closed, riichi" }.to_owned(),
+        if goals.ctx.dealer() {
+            "dealer ron"
+        } else {
+            "ron"
+        }
+        .to_owned(),
+    ];
     context.extend(args.facts.context());
     let note = |text: &str| {
         if text.is_empty() {
@@ -4008,6 +4030,22 @@ mod tests {
             Some("120 unseen (dora 2m, visible 6s9s)")
         );
         assert_eq!(facts_of(&[]).wall(&situation), None);
+    }
+
+    #[test]
+    fn the_value_header_says_whose_ron_it_prices() {
+        let hand_str = "234m456p678s22p45s";
+        let east = value_report(&[hand_str, "--seat", "E"]);
+        assert!(
+            east.starts_with("Readings (closed, riichi, dealer ron, seat E), "),
+            "{east}"
+        );
+        assert!(east.contains("riichi+tanyao+pinfu 3 han 5800"), "{east}");
+        let south = value_report(&[hand_str, "--seat", "S", "--open"]);
+        assert!(
+            south.starts_with("Readings (open, ron, seat S), "),
+            "{south}"
+        );
     }
 
     #[test]

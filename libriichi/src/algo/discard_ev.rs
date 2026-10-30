@@ -4,8 +4,9 @@
 use super::agari::{Agari, AgariCalculator, NO_WIND};
 use super::shanten;
 use super::situation::{Counts, Fields, Situation, count, plain};
+use super::yaku::Context;
 use crate::tile::Tile;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -322,9 +323,8 @@ struct Choice {
 
 #[derive(Clone)]
 struct Engine {
-    /// Wind tile ids. Absent, that wind is nobody's.
-    seat: Option<u8>,
-    round: Option<u8>,
+    /// The winds, closed: an absent wind is nobody's.
+    ctx: Context,
     dora: [u8; 34],
     budget: usize,
     work: usize,
@@ -405,8 +405,7 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, u8, Engine)> {
         pool,
         situation.available(),
         Engine {
-            seat: situation.seat(),
-            round: situation.round(),
+            ctx: situation.context(true),
             dora: situation.dora(),
             budget: request.max_work,
             work: 0,
@@ -428,8 +427,8 @@ impl Engine {
             pons: &[],
             minkans: &[],
             ankans: &[],
-            bakaze: self.round.unwrap_or(NO_WIND),
-            jikaze: self.seat.unwrap_or(NO_WIND),
+            bakaze: self.ctx.round.unwrap_or(NO_WIND),
+            jikaze: self.ctx.seat.unwrap_or(NO_WIND),
             winning_tile: Tile::try_from(winning).unwrap().deaka().as_u8(),
             is_ron: false,
         };
@@ -437,7 +436,7 @@ impl Engine {
             + hand[34..].iter().sum::<u8>();
         // Closed tsumo supplies a yaku even when there is no other yaku.
         let agari: Agari = calculator.agari(1, doras)?;
-        let dealer = self.seat == Some(27);
+        let dealer = self.ctx.dealer();
         Some(f64::from(agari.point(dealer).tsumo_total(dealer)))
     }
 
@@ -796,7 +795,7 @@ fn search(
         .iter()
         .map(|c| c.win_probability)
         .fold(0., f64::max);
-    let multiplier = if engine.seat == Some(27) { 1.5 } else { 1. };
+    let multiplier = if engine.ctx.dealer() { 1.5 } else { 1. };
     Ok(Report {
         schema_version: 3,
         model: "exact_closed_self_draw".into(),

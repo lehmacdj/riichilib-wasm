@@ -469,7 +469,7 @@ pub(super) fn outcome(yaku: Vec<Yaku>, share: f64, ctx: Context, dora: u8, aka: 
     Outcome {
         yaku,
         han,
-        points: if scores { points_at(fu, han) } else { 0 },
+        points: if scores { points_at(ctx, fu, han) } else { 0 },
         dora,
         aka,
         share,

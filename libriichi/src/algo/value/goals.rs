@@ -52,7 +52,8 @@ pub struct Goal {
     /// Tiles from completing the goal: the hand's tiles away,
     /// not shanten.
     pub distance: u8,
-    /// What completing it pays: a non-dealer ron at 30 fu.
+    /// What completing it pays: a ron at 30 fu, the dealer's when
+    /// the seat is East.
     pub points: i32,
     /// The odds the goal completes within the horizon, as one
     /// whole-hand recursion, or `None` for a block-constrained
@@ -407,7 +408,7 @@ fn value_goals(
         live: t.draws.live,
         committed: Vec::new(),
         distance: plain_distance,
-        points: if closed { points(base_han) } else { 0 },
+        points: if closed { points(ctx, base_han) } else { 0 },
         root: Some(plain),
         forced: false,
         arrangements: Found::default(),
@@ -480,7 +481,9 @@ fn value_goals(
             continue;
         }
         if let Some(form) = yaku.form() {
-            goals.extend(form_goal(yaku, form, tehai, dora, red, forced, t.draws));
+            goals.extend(form_goal(
+                yaku, form, tehai, situation, ctx, forced, t.draws,
+            ));
             continue;
         }
         // A shape-constrained yaku has an exact distance and
@@ -505,7 +508,7 @@ fn value_goals(
                 committed: Vec::new(),
                 odds,
                 distance,
-                points: points(han),
+                points: points(ctx, han),
                 forced,
                 arrangements,
                 cut: Vec::new(),
@@ -564,7 +567,7 @@ fn value_goals(
             yaku: Some(yaku),
             live: reduction.live,
             distance,
-            points: points(han),
+            points: points(ctx, han),
             root: Some(root),
             forced,
             arrangements: Found::default(),

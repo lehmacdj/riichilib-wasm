@@ -62,6 +62,14 @@ pub struct Context {
     pub round: Option<u8>,
 }
 
+impl Context {
+    /// Whether the hand is the dealer's: its seat is East. An
+    /// unknown seat is nobody's, and not the dealer.
+    pub const fn dealer(&self) -> bool {
+        matches!(self.seat, Some(27))
+    }
+}
+
 /// A yaku the analyzer can plan toward.
 ///
 /// Suit arguments are 0 for manzu, 1 for pinzu, 2 for souzu;
@@ -2472,24 +2480,25 @@ fn group_holdout_cost(
     Some((owed + u16::from(free)).min(u16::from(NO_COST - 1)) as u8)
 }
 
-/// Value of a hand worth `han`, in points, as a non-dealer ron.
+/// Value of a hand worth `han`, in points, as a ron: the dealer's
+/// when `ctx` is the dealer's ([`Context::dealer`]).
 ///
 /// Fu is pinned at 30, the overwhelmingly common value, and
 /// matters only below 5 han where it moves the result by well
-/// under a han. Riichi, tsumo, ippatsu and ura are not counted:
-/// they depend on how the hand is played rather than on its
-/// shape, so including them would price a plan for decisions it
-/// does not describe. Every number here is therefore a floor.
-pub fn points(han: u8) -> i32 {
-    points_at(30, han)
+/// under a han. Tsumo, ippatsu and ura are not counted: they
+/// depend on how the hand is played rather than on its shape, so
+/// including them would price a plan for decisions it does not
+/// describe. Every number here is therefore a floor.
+pub fn points(ctx: Context, han: u8) -> i32 {
+    points_at(ctx, 30, han)
 }
 
 /// As [`points`], at `fu`: chiitoitsu is always 25.
-pub fn points_at(fu: u8, han: u8) -> i32 {
+pub fn points_at(ctx: Context, fu: u8, han: u8) -> i32 {
     if han == 0 {
         return 0;
     }
-    Point::calc(false, fu, han.min(13)).ron
+    Point::calc(ctx.dealer(), fu, han.min(13)).ron
 }
 
 #[cfg(test)]
@@ -2775,13 +2784,26 @@ mod tests {
         assert_eq!(Yaku::Honitsu(0).han(CLOSED), 3);
         assert_eq!(Yaku::Honitsu(0).han(open), 2);
         assert_eq!(Yaku::Chinitsu(0).han(CLOSED), 6);
-        assert!(points(6) > points(3));
-        assert!(points(3) > points(1));
-        assert_eq!(points(0), 0);
+        assert!(points(CLOSED, 6) > points(CLOSED, 3));
+        assert!(points(CLOSED, 3) > points(CLOSED, 1));
+        assert_eq!(points(CLOSED, 0), 0);
         // Seven pairs is 25 fu.
-        assert_eq!((points_at(25, 3), points_at(25, 4)), (3200, 6400));
+        assert_eq!(
+            (points_at(CLOSED, 25, 3), points_at(CLOSED, 25, 4)),
+            (3200, 6400)
+        );
         assert_eq!(Yaku::Chiitoitsu.han(CLOSED) + Yaku::Chiitoitsu.han(open), 2);
         assert_eq!(Yaku::Kokushi.han(open), 0);
+        // The dealer is paid the dealer's ron, at every han.
+        let dealer = Context {
+            seat: Some(27),
+            ..CLOSED
+        };
+        assert!(dealer.dealer() && !CLOSED.dealer());
+        for han in 1..=13 {
+            assert_eq!(points(dealer, han), Point::calc(true, 30, han).ron);
+            assert_eq!(points(CLOSED, han), Point::calc(false, 30, han).ron);
+        }
     }
 
     #[test]
