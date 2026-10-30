@@ -4,8 +4,9 @@ use crate::{flag_names, format_shanten};
 use clap::builder::RangedU64ValueParser;
 use riichi::algo::discard_ev::{
     Branch, Candidate, LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, OutOfReach, Report, Request,
-    Status, analyze,
+    Status, TooFewDraws, analyze,
 };
+use riichi::algo::situation::Situation;
 use std::fmt::Write;
 
 /// Argument ids of the flags below that mean nothing without
@@ -22,10 +23,11 @@ pub struct Options {
     /// Needs a 14-tile hand, one that has just drawn
     #[arg(long, conflicts_with_all = ["open", "value", "yaku", "mg", "pg"])]
     pub fractal: bool,
-    /// Own draws to search, 1-6. Default: enough for the nearest
-    /// discard to win, plus one to spare when that fits
-    /// --max-work (the header says which). Exact search grows
-    /// rapidly with every draw. --turn does not apply here
+    /// Own draws to search, 1-6, and no more than --turn leaves.
+    /// Default: enough for the nearest discard to win, plus one
+    /// to spare when that fits --max-work and the draws left (the
+    /// header says which). Exact search grows rapidly with every
+    /// draw
     #[arg(
         long,
         value_parser = clap::value_parser!(u8).range(1..=MAX_HORIZON as i64)
@@ -82,7 +84,7 @@ pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> 
     }
     // The facts are checked as every mode checks them, so a
     // refusal reads the same whatever was asked.
-    facts.situation(hand)?;
+    let situation = facts.situation(hand)?;
     let mut request = Request {
         horizon: opts.horizon,
         max_work: opts.max_work,
@@ -94,6 +96,9 @@ pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> 
         request.max_nodes = request.max_nodes.max(1 + 37);
     }
     let report = analyze(&request).map_err(|e| {
+        if let Some(asked) = e.downcast_ref::<TooFewDraws>() {
+            return flag_names(&format!("{asked} on turn {}", facts.turn));
+        }
         let hint = if e.downcast_ref::<OutOfReach>().is_some() {
             "; the plan tree (without --fractal) reads hands this far out"
         } else {
@@ -106,7 +111,7 @@ pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> 
         return Ok(json + "\n");
     }
     let mut out = format!("Analyzing: {hand}\n");
-    out.push_str(&header(&request, facts, &report));
+    out.push_str(&header(&request, facts, &situation, &report));
     if let Some(points) = report.tsumo_points {
         let _ = writeln!(
             out,
@@ -115,23 +120,7 @@ pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> 
         );
     }
     if report.best_win_probability == 0. {
-        let _ = write!(
-            out,
-            "No discard can win within {}",
-            own_draws(report.horizon)
-        );
-        // Each draw removes at most one tile of the distance.
-        let nearest = report.candidates.iter().map(|c| c.shanten).min();
-        if let Some(shanten) = nearest.filter(|&s| s + 1 > report.horizon as i8) {
-            let _ = write!(
-                out,
-                ": the nearest discard leaves the hand {}, at least {} draws from a win \
-                 (leave out --horizon to search that far)",
-                format_shanten((shanten + 1) as u16),
-                shanten + 1
-            );
-        }
-        out.push('\n');
+        out.push_str(&no_win(facts, &situation, &report));
     }
     out.push_str(&row(
         "discard",
@@ -155,7 +144,7 @@ pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> 
 
 /// The context line above the table, in the reading list's
 /// style: what was assumed, then what the analysis is blind to.
-fn header(request: &Request, facts: &Facts, report: &Report) -> String {
+fn header(request: &Request, facts: &Facts, situation: &Situation, report: &Report) -> String {
     let mut context = vec!["closed self-draw".to_owned()];
     context.extend(facts.context());
     context.push(
@@ -181,14 +170,17 @@ fn header(request: &Request, facts: &Facts, report: &Report) -> String {
     );
     if let Some(choice) = &report.horizon_choice {
         let need = choice.nearest_shanten as u8 + 1;
-        let spare = if report.horizon > need {
+        let limit = draws_limit(facts, situation);
+        let spare = if need > limit.available {
+            format!("; {}", limit.header)
+        } else if report.horizon > need {
             ", +1 to spare".to_owned()
         } else if !choice.exceeded.is_empty() {
             format!("; +1 to spare exceeded --max-work {}", request.max_work)
-        } else if usize::from(need) == MAX_HORIZON {
-            ", none to spare: exact search goes no further".to_owned()
+        } else if need == limit.available {
+            format!(", none to spare: {}", limit.header)
         } else {
-            ", none to spare: the pool holds no more".to_owned()
+            ", none to spare: exact search goes no further".to_owned()
         };
         let _ = write!(
             out,
@@ -203,6 +195,86 @@ fn header(request: &Request, facts: &Facts, report: &Report) -> String {
 
 fn draws(n: u8) -> String {
     format!("{n} draw{}", if n == 1 { "" } else { "s" })
+}
+
+/// What holds the hand to fewer draws than it might want: the
+/// turn's draws left, or a pool holding fewer tiles than that.
+struct DrawsLimit {
+    /// The draws the hand has available.
+    available: u8,
+    /// The limit, as the header names it.
+    header: String,
+    /// "No discard can win" and the limit, as the line under the
+    /// header says it.
+    lead: String,
+}
+
+fn draws_limit(facts: &Facts, situation: &Situation) -> DrawsLimit {
+    let (available, left, turn) = (situation.available(), situation.draws_left(), facts.turn);
+    if available == left {
+        let (header, lead) = if left == 0 {
+            (
+                format!("no draws left on turn {turn}"),
+                format!("No discard can win with no draws left on turn {turn}"),
+            )
+        } else {
+            (
+                format!("only {} left on turn {turn}", draws(left)),
+                format!(
+                    "No discard can win in the {} left on turn {turn}",
+                    draws(left)
+                ),
+            )
+        };
+        DrawsLimit {
+            available: left,
+            header,
+            lead,
+        }
+    } else if available == 0 {
+        DrawsLimit {
+            available,
+            header: "the pool is empty".to_owned(),
+            lead: "No discard can win from an empty pool".to_owned(),
+        }
+    } else {
+        let tiles = format!("{available} tile{}", if available == 1 { "" } else { "s" });
+        DrawsLimit {
+            available,
+            header: format!("the pool holds only {tiles}"),
+            lead: format!("No discard can win from the {tiles} the pool holds"),
+        }
+    }
+}
+
+/// The line saying no discard can win, and why when it is
+/// because the hand is further out than the draws searched.
+fn no_win(facts: &Facts, situation: &Situation, report: &Report) -> String {
+    let limit = draws_limit(facts, situation);
+    // Each draw removes at most one tile of the distance.
+    let nearest = report.candidates.iter().map(|c| c.shanten).min();
+    let Some(shanten) = nearest.filter(|&s| s + 1 > report.horizon as i8) else {
+        return format!("No discard can win within {}\n", own_draws(report.horizon));
+    };
+    let need = (shanten + 1) as u8;
+    let lead = if need > limit.available {
+        limit.lead
+    } else {
+        format!("No discard can win within {}", own_draws(report.horizon))
+    };
+    let hint = if need <= limit.available
+        && report.horizon_choice.is_none()
+        && usize::from(need) <= MAX_HORIZON
+    {
+        " (leave out --horizon to search that far)"
+    } else {
+        ""
+    };
+    format!(
+        "{lead}: the nearest discard leaves the hand {}, at least {} from a win{hint}\n",
+        format_shanten(need.into()),
+        draws(need)
+    )
 }
 
 fn own_draws(n: u8) -> String {
@@ -543,6 +615,66 @@ mod tests {
         let e = run("123m123p123s11z45s9m", &opts, &pooled).unwrap_err();
         assert!(e.contains(&format!("--max-work={}", opts.max_work)), "{e}");
         assert!(e.contains("the plan tree (without --fractal)"), "{e}");
+    }
+
+    #[test]
+    fn the_search_stops_at_the_draws_left_and_says_so() {
+        let on = |hand: &str, turn: u8| {
+            let facts = Facts { turn, ..facts() };
+            run(hand, &options(None), &facts).unwrap()
+        };
+        let out = on("234m456p678s22p45s1z", 17);
+        assert!(
+            out.contains(
+                "1 own draw from 122 unseen tiles  [no --horizon given: the nearest \
+                 discard leaves tenpai, 1 draw from a win, none to spare: only 1 draw \
+                 left on turn 17]"
+            ),
+            "{out}"
+        );
+        let out = on("1357m2468p1357s11z", 15);
+        assert!(out.contains("; only 3 draws left on turn 15]"), "{out}");
+        assert!(
+            out.contains(
+                "No discard can win in the 3 draws left on turn 15: the nearest discard \
+                 leaves the hand 3-shanten, at least 4 draws from a win\n"
+            ),
+            "{out}"
+        );
+        let out = on("234456m123p789s11z", 18);
+        assert!(
+            out.contains("Already complete: a tsumo as it stands pays"),
+            "{out}"
+        );
+        assert!(
+            out.contains("No discard can win with no draws left on turn 18: "),
+            "{out}"
+        );
+        // An empty pool is named as one, and is what binds.
+        let facts_empty = Facts {
+            pool: Some(String::new()),
+            ..facts()
+        };
+        let out = run("234m456p678s22p45s1z", &options(None), &facts_empty).unwrap();
+        assert!(
+            out.contains("red fives, an empty pool), best EV first"),
+            "{out}"
+        );
+        assert!(out.contains("; the pool is empty]"), "{out}");
+        assert!(
+            out.contains("No discard can win from an empty pool: "),
+            "{out}"
+        );
+        // Asked for more than are left, the request contradicts itself.
+        let facts = Facts {
+            turn: 17,
+            ..facts()
+        };
+        let e = run("234m456p678s22p45s1z", &options(Some(2)), &facts).unwrap_err();
+        assert_eq!(
+            e,
+            "--horizon asks for 2 own draws but only 1 is left on turn 17"
+        );
     }
 
     #[test]

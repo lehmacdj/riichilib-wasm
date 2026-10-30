@@ -474,7 +474,10 @@ Reading the output:
                  nearest discard needs to win plus one to spare,
                  dropping the spare when it would exceed
                  --max-work (as it does for a few 2-shanten hands
-                 and most worse ones); the header says which.
+                 and most worse ones); the header says which. No
+                 search goes past the draws left on --turn or the
+                 tiles --pool holds: with fewer than any win
+                 needs, every row reads no win, and says why.
                  --branches lists each top discard's first draws:
                  the cut that follows (tsumogiri when it is the
                  draw), the hand it leaves with its uke, and that
@@ -1527,12 +1530,10 @@ fn main() {
     }
 
     if args.fractal.fractal {
-        // The plan tree's flags have nothing to act on here, and
-        // --turn's draws left would compete with --horizon.
+        // The plan tree's flags have nothing to act on here.
         let ignored = given_flags(
             &matches,
             &[
-                "turn",
                 "mode",
                 "flat",
                 "all_views",
@@ -1545,7 +1546,7 @@ fn main() {
         if !ignored.is_empty() {
             eprintln!(
                 "Note: {} ignored: --fractal ranks discards rather than drawing \
-                 the plan tree, and searches --horizon draws rather than --turn's",
+                 the plan tree",
                 ignored.join(", ")
             );
         }

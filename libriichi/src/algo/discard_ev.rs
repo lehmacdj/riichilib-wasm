@@ -32,9 +32,16 @@ pub struct Request {
     pub seat: Option<String>,
     pub round: Option<String>,
     pub red_fives: [u8; 3],
-    /// Own draws to search, 1 to [`MAX_HORIZON`]. Absent: chosen
-    /// from the hand, see [`HorizonChoice`].
+    /// Own draws to search, 1 to [`MAX_HORIZON`] and no more than
+    /// are left. Absent: chosen from the hand, see
+    /// [`HorizonChoice`].
     pub horizon: Option<u8>,
+    /// Own draws left in the hand, which no search goes past.
+    /// Absent: as many as a hand ever has
+    /// ([`MOST_DRAWS_LEFT`](super::situation::MOST_DRAWS_LEFT)),
+    /// more than any search goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draws_left: Option<u8>,
     pub max_work: usize,
     /// Display budget per discard. Does not change analysis or policy.
     pub max_nodes: usize,
@@ -52,6 +59,7 @@ impl Request {
             seat: fields.seat.map(Into::into),
             round: fields.round.map(Into::into),
             red_fives: fields.red_fives,
+            draws_left: fields.draws_left,
             ..Self::default()
         }
     }
@@ -66,7 +74,7 @@ impl Request {
             seat: self.seat.as_deref(),
             round: self.round.as_deref(),
             red_fives: self.red_fives,
-            draws_left: None,
+            draws_left: self.draws_left,
         }
     }
 
@@ -87,6 +95,7 @@ impl Default for Request {
             round: None,
             red_fives: [1; 3],
             horizon: None,
+            draws_left: None,
             max_work: 5_000_000,
             max_nodes: 512,
         }
@@ -116,14 +125,18 @@ pub struct Report {
 }
 
 /// A request without a horizon gets the largest of s+1 and s+2
-/// own draws (at most [`MAX_HORIZON`], and no more than the pool
-/// holds) whose exact search fits max_work, s being the lowest
-/// shanten any discard leaves. s+1 draws are the fewest that can
-/// win; the one after them is a draw of slack, which is what lets
-/// a wide shape outscore a narrow one. The search work is a
-/// deterministic count, so the same request always gets the same
-/// horizon. When even s+1 does not fit, the analysis fails with
-/// [`OutOfReach`].
+/// own draws (at most [`MAX_HORIZON`], and no more than are
+/// available: left in the hand and held by the pool) whose exact
+/// search fits max_work, s being the lowest shanten any discard
+/// leaves. s+1 draws are the fewest that can win; the one after
+/// them is a draw of slack, which is what lets a wide shape
+/// outscore a narrow one. The search work is a deterministic
+/// count, so the same request always gets the same horizon.
+///
+/// When fewer than s+1 draws are available, no discard can win:
+/// the report searches those it has, every row at no win. When
+/// s+1 is past [`MAX_HORIZON`], or does not fit max_work, the
+/// analysis fails with [`OutOfReach`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HorizonChoice {
     /// The lowest shanten any discard leaves; a win needs at
@@ -133,6 +146,30 @@ pub struct HorizonChoice {
     /// or the memory limit, longest first.
     pub exceeded: Vec<u8>,
 }
+
+/// A request whose horizon asks for more own draws than are left.
+#[derive(Debug)]
+pub struct TooFewDraws {
+    pub horizon: u8,
+    pub left: u8,
+}
+
+impl fmt::Display for TooFewDraws {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "horizon asks for {} but only {} left",
+            own_draws(self.horizon),
+            if self.left == 1 {
+                "1 is".to_owned()
+            } else {
+                format!("{} are", self.left)
+            }
+        )
+    }
+}
+
+impl std::error::Error for TooFewDraws {}
 
 /// No horizon that can win is within reach of exact search: the
 /// failure of a request that left its horizon out.
@@ -298,6 +335,10 @@ fn tiles(n: u16) -> String {
     format!("{n} tile{}", if n == 1 { "" } else { "s" })
 }
 
+fn own_draws(n: u8) -> String {
+    format!("{n} own draw{}", if n == 1 { "" } else { "s" })
+}
+
 /// Shanten of a 13-tile hand, and the draws from `pool` that
 /// lower it with their copies.
 fn acceptance(hand: &Counts, pool: &Counts) -> (i8, Vec<LiveTile>) {
@@ -323,7 +364,9 @@ fn ukeire(tiles: &[LiveTile]) -> u16 {
     tiles.iter().map(|t| u16::from(t.copies)).sum()
 }
 
-fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
+/// The request's hand and pool, the draws it has available
+/// ([`Situation::available`]), and the engine to search them.
+fn prepare(request: &Request) -> Result<(Counts, Counts, u8, Engine)> {
     ensure!(
         request
             .horizon
@@ -347,6 +390,10 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     );
     let pool = *situation.unseen();
     if let Some(horizon) = request.horizon {
+        let left = situation.draws_left();
+        if horizon > left {
+            bail!(TooFewDraws { horizon, left });
+        }
         ensure!(
             count(&pool) >= u16::from(horizon),
             "pool holds {}, fewer than the {horizon} draws horizon asks for",
@@ -356,6 +403,7 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     Ok((
         hand,
         pool,
+        situation.available(),
         Engine {
             seat: situation.seat(),
             round: situation.round(),
@@ -564,9 +612,9 @@ fn tree(engine: &mut Engine, state: State, stats: Stats, limit: usize) -> Result
 /// Analyze all unique physical discards. A failed budget yields an error,
 /// never partial values. Display limits only collapse exact subtrees.
 pub fn analyze(request: &Request) -> Result<Report> {
-    let (hand, pool, engine) = prepare(request)?;
+    let (hand, pool, available, engine) = prepare(request)?;
     let Some(horizon) = request.horizon else {
-        return analyze_auto(request, &hand, &pool, &engine);
+        return analyze_auto(request, &hand, &pool, available, &engine);
     };
     search(request, &hand, &pool, engine, horizon).map_err(|e| {
         let Some(limit) = e.downcast_ref::<Limit>() else {
@@ -595,6 +643,7 @@ fn analyze_auto(
     request: &Request,
     hand: &Counts,
     pool: &Counts,
+    available: u8,
     engine: &Engine,
 ) -> Result<Report> {
     let nearest = (0..37)
@@ -613,26 +662,35 @@ fn analyze_auto(
             if need == 1 { "" } else { "s" }
         ))
     };
+    let choice = |exceeded| HorizonChoice {
+        nearest_shanten: nearest,
+        exceeded,
+    };
+    // Fewer draws than any win needs: every row is a miss, and
+    // searching what there is says so at no cost, since no state
+    // of it is near enough to win to be explored.
+    if need > u16::from(available) {
+        let mut report = search(
+            request,
+            hand,
+            pool,
+            engine.clone(),
+            available.min(MAX_HORIZON as u8),
+        )?;
+        report.horizon_choice = Some(choice(vec![]));
+        return Ok(report);
+    }
     if need > MAX_HORIZON as u16 {
         bail!(out_of_reach(format!(
             "exact search goes at most {MAX_HORIZON}"
         )));
     }
-    if count(pool) < need {
-        bail!(out_of_reach(format!(
-            "the pool holds only {}",
-            tiles(count(pool))
-        )));
-    }
-    let longest = (need + 1).min(MAX_HORIZON as u16).min(count(pool)) as u8;
+    let longest = (need + 1).min(MAX_HORIZON as u16).min(available.into()) as u8;
     let mut exceeded = vec![];
     for horizon in (need as u8..=longest).rev() {
         match search(request, hand, pool, engine.clone(), horizon) {
             Ok(mut report) => {
-                report.horizon_choice = Some(HorizonChoice {
-                    nearest_shanten: nearest,
-                    exceeded,
-                });
+                report.horizon_choice = Some(choice(exceeded));
                 return Ok(report);
             }
             Err(e) => match e.downcast_ref::<Limit>() {

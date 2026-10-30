@@ -125,7 +125,7 @@ fn oracle(engine: &Engine, hand: Counts, pool: Counts, remaining: u8) -> f64 {
 #[test]
 fn adaptive_bellman_values_match_independent_history_enumeration() {
     let req = request("123m123p123s11z45s9m", "36s22z", 2);
-    let (hand, pool, engine) = prepare(&req).unwrap();
+    let (hand, pool, _, engine) = prepare(&req).unwrap();
     let report = analyze(&req).unwrap();
     for c in &report.candidates {
         let mut kept = hand;
@@ -149,17 +149,17 @@ fn misses_deplete_the_pool_and_discard_does_not_return_to_it() {
 #[test]
 fn winning_tile_dora_red_fives_and_dealer_scoring() {
     let mut req = request("123m123p123s11z46s9m", "50s", 1);
-    let (_, _, engine) = prepare(&req).unwrap();
+    let (_, _, _, engine) = prepare(&req).unwrap();
     let mut hand = hand_with_aka("123m123p123s11z456s").unwrap();
     let ordinary = engine.score(&hand, 22).unwrap();
     hand[22] -= 1;
     hand[36] += 1;
     assert!(engine.score(&hand, 36).unwrap() > ordinary);
     req.dora_indicators = "4s".into();
-    let (_, _, with_dora) = prepare(&req).unwrap();
+    let (_, _, _, with_dora) = prepare(&req).unwrap();
     assert!(with_dora.score(&hand, 36).unwrap() > engine.score(&hand, 36).unwrap());
     req.seat = Some("E".into());
-    let (_, _, dealer) = prepare(&req).unwrap();
+    let (_, _, _, dealer) = prepare(&req).unwrap();
     assert!(dealer.score(&hand, 36).unwrap() > with_dora.score(&hand, 36).unwrap());
 }
 
@@ -364,8 +364,58 @@ fn a_hand_too_far_to_win_is_refused_before_searching() {
     let e = analyze(&r).unwrap_err();
     assert!(e.downcast_ref::<OutOfReach>().is_some(), "{e}");
     assert!(e.to_string().contains("at least 7 own draws"), "{e}");
-    let e = analyze(&auto("1357m2468p1357s11z", "246m")).unwrap_err();
-    assert!(e.to_string().contains("pool holds only 3 tiles"), "{e}");
+}
+
+#[test]
+fn no_search_goes_past_the_draws_available() {
+    let left = |hand: &str, draws_left: u8| {
+        let mut r = auto(hand, "");
+        r.pool = None;
+        r.draws_left = Some(draws_left);
+        analyze(&r).unwrap()
+    };
+    // Tenpai: one draw to win and one to spare, if they are left.
+    assert_eq!(left("234m456p678s22p45s1z", 6).horizon, 2);
+    assert_eq!(left("234m456p678s22p45s1z", 1).horizon, 1);
+    // Three-shanten with three draws left: no discard can win, and
+    // the report says so rather than searching draws there are not.
+    let r = left("1357m2468p1357s11z", 3);
+    assert_eq!(r.horizon, 3);
+    assert!(r.best_win_probability <= 0.);
+    assert_eq!(r.horizon_choice.unwrap().nearest_shanten, 3);
+    // With none left a complete hand is still complete.
+    let r = left("234456m123p789s11z", 0);
+    assert_eq!(r.horizon, 0);
+    assert!(r.tsumo_points.is_some());
+    assert!(r.candidates.iter().all(|c| c.win_probability <= 0.));
+    // A pool too small is the same limit.
+    let r = analyze(&auto("1357m2468p1357s11z", "246m")).unwrap();
+    assert_eq!(r.horizon, 3);
+    assert!(r.best_win_probability <= 0.);
+    // An explicit horizon past the draws left asks for draws the
+    // hand does not have.
+    let mut r = request("234m456p678s22p45s1z", "", 2);
+    r.pool = None;
+    r.draws_left = Some(1);
+    let e = analyze(&r).unwrap_err().to_string();
+    assert_eq!(e, "horizon asks for 2 own draws but only 1 is left");
+}
+
+#[test]
+fn draws_left_are_echoed_only_when_asked() {
+    let mut r = request("234m456p678s22p45s1z", "", 1);
+    r.pool = None;
+    let json = serde_json::to_string(&analyze(&r).unwrap()).unwrap();
+    assert!(!json.contains("draws_left"), "{json}");
+    r.draws_left = Some(12);
+    let json = serde_json::to_string(&analyze(&r).unwrap()).unwrap();
+    assert!(json.contains(r#""draws_left":12"#), "{json}");
+    let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+    assert_eq!(back.draws_left, Some(12));
+    // A hand has at most turn 1's seventeen.
+    r.draws_left = Some(18);
+    let e = analyze(&r).unwrap_err().to_string();
+    assert_eq!(e, "draws_left must be at most 17, turn 1's");
 }
 
 #[test]
@@ -375,7 +425,7 @@ fn an_unknown_wind_is_nobodys() {
         req.pool = None;
         req.seat = seat.map(Into::into);
         req.round = round.map(Into::into);
-        let (_, _, engine) = prepare(&req).unwrap();
+        let (_, _, _, engine) = prepare(&req).unwrap();
         engine
             .score(&hand_with_aka(hand).unwrap(), winning)
             .unwrap()

@@ -19,23 +19,31 @@ function equal(actual, expected, path = 'report') {
   }
 }
 
+// The CLI always says how many draws are left: 12 is its default
+// turn's, and --turn says the rest.
 const fixtures = [
-  { hand: '123m123p123s11z45s9m', horizon: 2 },
-  { hand: '123m123p123s11z46s9m', horizon: 1,
+  { hand: '123m123p123s11z45s9m', horizon: 2, draws_left: 12 },
+  { hand: '123m123p123s11z46s9m', horizon: 1, draws_left: 12,
     pool: '50s', dora_indicators: '4s', seat: '1z' },
-  { hand: '19m19p19s1234567z5m', horizon: 1, pool: '1m2p' },
-  { hand: '1112223334445z9m', horizon: 1, pool: '5z' },
-  { hand: '147m147p147s1234z5m', horizon: 1, pool: '2z' },
+  { hand: '19m19p19s1234567z5m', horizon: 1, draws_left: 12, pool: '1m2p' },
+  { hand: '1112223334445z9m', horizon: 1, draws_left: 12, pool: '5z' },
+  { hand: '147m147p147s1234z5m', horizon: 1, draws_left: 12, pool: '2z' },
+  { hand: '234m456p678s22p45s1z', draws_left: 1, visible: '6s9s' },
+  { hand: '1357m2468p1357s11z', draws_left: 3 },
 ];
 for (const request of fixtures) {
-  const args = [request.hand, '--fractal', '--json', '--horizon', String(request.horizon)];
-  for (const [key, flag] of [['pool', '--pool'], ['dora_indicators', '--dora'], ['seat', '--seat']]) {
+  const args = [request.hand, '--fractal', '--json', '--turn', String(18 - request.draws_left)];
+  if (request.horizon) args.push('--horizon', String(request.horizon));
+  for (const [key, flag] of [
+    ['pool', '--pool'], ['dora_indicators', '--dora'], ['seat', '--seat'], ['visible', '--visible'],
+  ]) {
     if (request[key]) args.push(flag, request[key]);
   }
   const native = JSON.parse(execFileSync(cli, args, { maxBuffer: 16 * 1024 * 1024 }));
   const wasm = JSON.parse(analyzeDiscardEv(JSON.stringify(request)));
   equal(wasm, native);
-  console.log(`CLI/WASM agree: ${request.hand} (${request.horizon} draws)`);
+  const draws = `${wasm.horizon} draw${wasm.horizon === 1 ? '' : 's'}`;
+  console.log(`CLI/WASM agree: ${request.hand} (${draws})`);
 }
 for (const request of [
   { hand: '8z' },

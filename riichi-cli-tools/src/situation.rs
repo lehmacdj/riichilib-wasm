@@ -14,7 +14,8 @@ pub struct Facts {
     /// so the turn decides whether a slow but wide shape has
     /// time to pay off: early, a lone tile two draws from a
     /// mentsu can outrank a narrow taatsu one draw away; late,
-    /// it cannot
+    /// it cannot. --fractal searches no further than the draws
+    /// left
     #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=18))]
     pub turn: u8,
 
