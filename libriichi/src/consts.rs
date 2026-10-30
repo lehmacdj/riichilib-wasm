@@ -4,7 +4,7 @@ use crate::py_helper::add_submodule;
 #[cfg(feature = "pymod")]
 use pyo3::prelude::*;
 
-#[cfg(any(feature = "pymod", test))]
+#[cfg(feature = "pymod")]
 pub const MAX_VERSION: u32 = 4;
 
 #[cfg(feature = "pymod")]

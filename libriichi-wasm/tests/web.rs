@@ -1,3 +1,6 @@
+// These run under wasm-pack test; on any other target they are dead code.
+#![cfg(target_arch = "wasm32")]
+
 use wasm_bindgen_test::*;
 
 use libriichi_wasm::*;

@@ -890,6 +890,10 @@ pub struct Pricer {
 /// demand are one entry.
 type ShapeKey = (Vec<Yaku>, Vec<[u8; 34]>);
 
+/// Where a reading builds a set's demands: the yaku that only
+/// forbid, and the finished blocks asked of each cell.
+pub type Placement = (Vec<Yaku>, Vec<Vec<[u8; 34]>>);
+
 /// The blocks one group accepts: mentsu, then pairs.
 type GroupBlocks = (Vec<BlockShape>, Vec<BlockShape>);
 
@@ -1014,12 +1018,7 @@ impl Pricer {
     /// as an ittsu's 456m is not its chance of arriving as any
     /// mentsu, and nothing but the placement says which cell
     /// was asked for what.
-    pub fn placement(
-        &mut self,
-        set: &[Yaku],
-        cells: &[Cell],
-        dist: u32,
-    ) -> Option<(Vec<Yaku>, Vec<Vec<[u8; 34]>>)> {
+    pub fn placement(&mut self, set: &[Yaku], cells: &[Cell], dist: u32) -> Option<Placement> {
         let (demanding, rest): (Vec<Yaku>, Vec<Yaku>) =
             set.iter().partition(|y| y.anchor().is_some());
         // Two yaku asking for the same block ask for it once.

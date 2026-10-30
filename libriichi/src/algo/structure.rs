@@ -1598,7 +1598,7 @@ impl Tables {
     /// is component `i`'s odds after `n` draws from its `Qᵢ`
     /// tiles, drawn in a random order.
     fn split(&mut self, ats: &[usize], live: &[u8; 34], unseen: u16, draws: u8) -> f64 {
-        let mut components = DSU::new(ats.len());
+        let mut components = Dsu::new(ats.len());
         for i in 0..ats.len() {
             for j in i + 1..ats.len() {
                 let (a, b) = (&self.cells[ats[i]].pool, &self.cells[ats[j]].pool);
@@ -2446,10 +2446,10 @@ fn backtrack(
     counts[first] += 1;
 }
 
-struct DSU {
+struct Dsu {
     parent: Vec<usize>,
 }
-impl DSU {
+impl Dsu {
     fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
@@ -2785,7 +2785,7 @@ impl InstanceMap {
     /// tiles inside every block of every given interpretation.
     /// Components are sorted by their first instance.
     fn union_components(&self, interps: &[&Vec<Block>]) -> Vec<Vec<usize>> {
-        let mut dsu = DSU::new(self.total());
+        let mut dsu = Dsu::new(self.total());
         for p in interps {
             let mut used = HashMap::new();
             for b in *p {
