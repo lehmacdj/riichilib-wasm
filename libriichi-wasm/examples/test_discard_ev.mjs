@@ -22,7 +22,7 @@ function equal(actual, expected, path = 'report') {
 const fixtures = [
   { hand: '123m123p123s11z45s9m', horizon: 2 },
   { hand: '123m123p123s11z46s9m', horizon: 1,
-    pool: '50s', dora_indicators: '4s', seat: 'E' },
+    pool: '50s', dora_indicators: '4s', seat: '1z' },
   { hand: '19m19p19s1234567z5m', horizon: 1, pool: '1m2p' },
   { hand: '1112223334445z9m', horizon: 1, pool: '5z' },
   { hand: '147m147p147s1234z5m', horizon: 1, pool: '2z' },
