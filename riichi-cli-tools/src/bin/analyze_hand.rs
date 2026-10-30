@@ -6,10 +6,9 @@ use riichi::algo::plan_view::{
     upside_plans,
 };
 use riichi::algo::shanten;
-use riichi::algo::situation::dora_of;
 use riichi::algo::structure::{
     Block, Draws, FULL_HAND, MAX_EXACT_DISTANCE, Node, Plan, ShapeStats, TileGroup, View,
-    ViewStyle, analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal,
+    ViewStyle, analyze_hand_with_live, cell_wait_equivalent, counts_of, hand_goal,
     node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
@@ -17,8 +16,9 @@ use riichi::algo::value::{
     Row, ScoredPlan, SharePrices, Verdict, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
-use riichi::hand::{hand, hand_with_aka};
+use riichi::hand::hand;
 use riichi_cli_tools::format_shanten;
+use riichi_cli_tools::situation::Facts;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 
@@ -124,7 +124,7 @@ Reading the output:
                  from tiles the hand lacks — unless the shape
                  has fewer tiles than its goal has blocks.
                  Lone tiles no plan could tell apart — the same
-                 live copies, distances, acceptance and odds,
+                 unseen copies, distances, acceptance and odds,
                  nothing near them that another cell wants, and
                  under --value the same worth (a dragon is not a
                  guest wind; number tiles never qualify) — are
@@ -373,13 +373,15 @@ Reading the output:
                  own plan tree, and a hand shorter than 13
                  tiles is always ranked that way
   uke=tiles×N    ukeire: tiles that bring the shape closer to a goal
-                 share; N counts live copies (4 minus copies
-                 already in the hand); 'uke=-' means no tile
+                 share; N counts their unseen copies: four, less
+                 those in the hand, the --dora indicators and the
+                 --visible tiles, or as many as --pool holds. Every
+                 mode draws from that wall. 'uke=-' means no tile
                  does, as for a complete shape
   ≈N (--score)   how likely a cell is to reach its share in the
                  draws left, as the width of a one-draw-away wait
-                 with the same odds: a cell needing one of four
-                 live copies reads ≈4.0, so the scale is the
+                 with the same odds: a cell needing a tile with
+                 four unseen copies reads ≈4.0, so the scale is the
                  familiar four-tile kanchan and eight-tile
                  ryanmen. Cells one draw from their share are
                  skipped, since their number only restates their
@@ -420,8 +422,9 @@ Reading the output:
                  tiles out read low. A plan needing more tiles
                  than there are draws left cannot complete and
                  reads '—' (its subtree quotes nothing), and on
-                 turn 18, with no draws left, the header says so
-                 in place of every score. 'split'
+                 turn 18, or with an empty --pool, there being no
+                 draws to make, the header says so in place of
+                 every score. 'split'
                  divides by the group's total instead, so the
                  column shares 100% out across its exact plans;
                  that reads the concentration of the field, but
@@ -512,15 +515,6 @@ struct Args {
     #[arg(long, value_enum, default_value = "plan")]
     mode: Mode,
 
-    /// Current turn (1-18). Plans are ordered by how likely they
-    /// are to complete in the draws you have left (18 - turn),
-    /// so the turn decides whether a slow but wide shape has
-    /// time to pay off: early, a lone tile two draws from a
-    /// mentsu can outrank a narrow taatsu one draw away; late,
-    /// it cannot
-    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=18))]
-    turn: u8,
-
     /// Which completion odds to show, as a comma-separated list
     /// attached with '=' (bare --score means 'plans,cells';
     /// 'none' or --no-score shows nothing). 'plans' is the trailing per-plan
@@ -550,29 +544,12 @@ struct Args {
     #[arg(long)]
     no_score: bool,
 
-    /// Dora indicators, as tiles (e.g. --dora 3m5p). Without
-    /// them the analysis is simply dora-blind: every plan is
-    /// valued as if it held none
-    #[arg(long, value_parser = parse_indicators)]
-    dora: Option<Indicators>,
-
     /// Value the hand as one you intend to open. Costs the
     /// riichi han the closed assumption grants, and scores the
     /// flushes one lower. Does not yet change completion odds —
     /// calls are not modelled
     #[arg(long)]
     open: bool,
-
-    /// Seat wind (E/S/W/N). Without it the wind yaku are simply
-    /// not candidates: the analysis is blind to them rather than
-    /// guessing which wind scores. Under --fractal an unknown
-    /// wind is nobody's: no yakuhai, no pair fu, not the dealer
-    #[arg(long, value_parser = parse_wind)]
-    seat: Option<u8>,
-
-    /// Round wind (E/S/W/N), as --seat
-    #[arg(long, value_parser = parse_wind)]
-    round: Option<u8>,
 
     /// Rank the hand's readings by what they are worth rather
     /// than by speed alone: one list of every way to read the
@@ -616,39 +593,10 @@ struct Args {
     slack: u8,
 
     #[command(flatten)]
+    facts: Facts,
+
+    #[command(flatten)]
     fractal: riichi_cli_tools::discard_ev::Options,
-}
-
-/// `--seat` and `--round`: one wind, as its tile id.
-fn parse_wind(text: &str) -> Result<u8, String> {
-    const EXPECTED: &str = "expected one wind: E, S, W, N or 1z-4z";
-    let counts = hand(text).map_err(|e| format!("{EXPECTED} ({e})"))?;
-    match (27..31).find(|&t| counts[t] > 0) {
-        Some(t) if counts.iter().sum::<u8>() == 1 => Ok(t as u8),
-        _ => Err(EXPECTED.to_owned()),
-    }
-}
-
-/// `--dora`: the indicators as written, and as tiles.
-#[derive(Debug, Clone)]
-struct Indicators {
-    text: String,
-    tiles: Vec<u8>,
-}
-
-fn parse_indicators(text: &str) -> Result<Indicators, String> {
-    let counts = hand(text).map_err(|e| format!("expected tiles, e.g. 3m5p ({e})"))?;
-    let tiles = tiles_of(&counts);
-    if tiles.len() > 5 {
-        return Err(format!(
-            "{} indicators given; there are at most five",
-            tiles.len()
-        ));
-    }
-    Ok(Indicators {
-        text: text.to_owned(),
-        tiles,
-    })
 }
 
 /// One entry of the `--score` list. The entries are
@@ -714,16 +662,16 @@ impl Score {
         score
     }
 
-    /// What is shown on turn `turn`, and the header's note in
-    /// place of it: with no draws left there are no odds to
+    /// What is shown with `draws` draws to make, and the header's
+    /// note in place of it: with none there are no odds to
     /// compare — every reading's are zero — and one note says
-    /// so rather than a column of them, or than the prices
-    /// `value` asked for.
-    fn for_turn(self, turn: u8, value: bool) -> (Self, &'static str) {
-        if draws_left(turn) == 0 && (value || self != Self::default()) {
-            (Self::default(), "  — no draws left: no odds to show")
+    /// why (`no_draws`) rather than a column of them, or than
+    /// the prices `value` asked for.
+    fn for_draws(self, draws: u8, value: bool, no_draws: &str) -> (Self, String) {
+        if draws == 0 && (value || self != Self::default()) {
+            (Self::default(), format!("  — {no_draws}: no odds to show"))
         } else {
-            (self, "")
+            (self, String::new())
         }
     }
 
@@ -785,24 +733,28 @@ impl ColorStyle {
 }
 
 /// The context line above the readings: what was assumed about
-/// the hand, and what the analysis is blind to.
-fn reading_header(args: &Args, style: ColorStyle, floored: bool) -> String {
-    let context = [
-        Some(if args.open { "open" } else { "closed, riichi" }.to_owned()),
-        args.dora.as_ref().map(|d| format!("dora {}", d.text)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(", ");
+/// the hand, and what the analysis is blind to. The wall is named
+/// on the `Tiles:` line, so only what prices a reading is here.
+fn reading_header(args: &Args, goals: &Goals, style: ColorStyle, floored: bool) -> String {
+    let mut context = vec![if args.open { "open" } else { "closed, riichi" }.to_owned()];
+    context.extend(args.facts.context());
+    let note = |text: &str| {
+        if text.is_empty() {
+            String::new()
+        } else {
+            style.neutral(text)
+        }
+    };
     format!(
-        "Readings ({context}), best expected value first{}{}",
-        match (args.dora.is_none(), red_fives(&args.hand) == [0; 3]) {
-            (true, true) => style.neutral("  [no dora given: every reading priced without dora]"),
-            (true, false) => {
-                style.neutral("  [no dora indicators given: priced with held red fives only]")
-            }
-            (false, _) => String::new(),
+        "Readings ({}), best expected value first{}{}{}",
+        context.join(", "),
+        note(&args.facts.blind_winds()),
+        // Value counts only the reds the hand holds, so without
+        // dora those are all it prices.
+        if args.facts.dora.is_none() && goals.red_held != [0; 3] {
+            note("  [no dora indicators given: priced with held red fives only]")
+        } else {
+            note(args.facts.blind_dora())
         },
         if floored {
             style.neutral(
@@ -1347,7 +1299,7 @@ fn render_shape_readings(out: &mut String, goals: &Goals, args: &Args, opts: Ren
     // The header quotes the figure the plan list's readings of
     // the hand add up to, so the two modes quote one header.
     let floored = ranked.goals.iter().any(|g| g.price.floored);
-    let _ = writeln!(out, "{}", reading_header(args, opts.color, floored));
+    let _ = writeln!(out, "{}", reading_header(args, goals, opts.color, floored));
     let Some(plain) = valued.plain() else { return };
     let root = plain.goal.root.as_ref().expect("a scored goal has a tree");
     // A goal whose tiles are nobody's group has no group to
@@ -1400,7 +1352,7 @@ fn render_readings(out: &mut String, goals: &Goals, args: &Args, opts: RenderOpt
     let ranked = valued.ranked(&Policy::default());
     // A floored reading wears a star saying why it sorts last.
     let floored = ranked.goals.iter().any(|g| g.price.floored);
-    let _ = writeln!(out, "{}", reading_header(args, opts.color, floored));
+    let _ = writeln!(out, "{}", reading_header(args, goals, opts.color, floored));
     for (rank, g) in ranked.goals.iter().enumerate() {
         let opts = RenderOpts {
             tree: g.plans.map_or(opts.tree, |entry| entry.tree),
@@ -1597,13 +1549,7 @@ fn main() {
                 ignored.join(", ")
             );
         }
-        match riichi_cli_tools::discard_ev::run(
-            &args.hand,
-            &args.fractal,
-            args.dora.as_ref().map(|d| d.text.as_str()),
-            args.seat,
-            args.round,
-        ) {
+        match riichi_cli_tools::discard_ev::run(&args.hand, &args.fractal, &args.facts) {
             Ok(report) => print!("{report}"),
             Err(error) => fail(&error),
         }
@@ -1612,9 +1558,13 @@ fn main() {
 
     let tehai =
         hand(&args.hand).unwrap_or_else(|e| fail(&format!("invalid hand {:?}: {e}", args.hand)));
-    aka::hold(red_fives(&args.hand), aka::fives(&tehai));
     let count: u8 = tehai.iter().sum();
     let (mg, pg) = hand_goal(&tehai, args.mg, args.pg).unwrap_or_else(|e| fail(&e.to_string()));
+    let situation = args
+        .facts
+        .situation(&args.hand)
+        .unwrap_or_else(|e| fail(&e));
+    aka::hold(situation.red_held(), aka::fives(&tehai));
 
     let style = if args.flat {
         ViewStyle::Flat
@@ -1622,35 +1572,46 @@ fn main() {
         ViewStyle::Refined
     };
     let slack = args.slack;
-    let draws = Draws::for_hand(&tehai, draws_left(args.turn));
+    let draws = situation.draws();
     // Value only means anything for a hand that could win.
     // A fragment has no yaku to reach and no points to name, so
     // it is ranked on speed alone whatever the value flags say.
     // Nor with no draws left: there are no odds to price, and
     // the hand's tree says so.
     let partial = count < FULL_HAND;
-    let priced = args.value && !partial && draws_left(args.turn) > 0;
-    let (score, no_draws) = Score::for_turn(
+    let priced = args.value && !partial && draws.horizon > 0;
+    let (score, no_draws) = Score::for_draws(
         if args.no_score {
             Score::default()
         } else {
             Score::from_kinds(&args.score)
         },
-        args.turn,
+        draws.horizon,
         args.value,
+        args.facts.no_draws(&situation),
     );
+    // A priced hand's tree is its plain goal's, and its tree
+    // options the goals'.
+    let goals = priced.then(|| {
+        Goals::new(
+            &situation,
+            mg,
+            pg,
+            &value_options(&args, style),
+            args.all_views,
+            slack,
+        )
+        .unwrap_or_else(|e| fail(&e.to_string()))
+    });
     let opts = RenderOpts {
-        tree: TreeOpts::new(draws, args.all_views, slack),
+        tree: goals
+            .as_ref()
+            .map_or_else(|| TreeOpts::new(draws, args.all_views, slack), |g| g.tree),
         color: ColorStyle::detect(),
         mode: args.mode,
         score,
         inherited: 1.,
     };
-    // A priced hand's tree is its plain goal's.
-    let goals = priced.then(|| {
-        Goals::new(&tehai, mg, pg, &value_options(&args, style), opts.tree)
-            .unwrap_or_else(|e| fail(&e.to_string()))
-    });
     let plain_tree;
     let root = match &goals {
         Some(goals) => goals
@@ -1667,20 +1628,24 @@ fn main() {
     let _ = writeln!(out, "Analyzing: {}", args.hand);
     let _ = writeln!(
         out,
-        "Tiles: {}  Goal: {} mentsu + {} pair  ({}{}){}",
+        "Tiles: {}  Goal: {} mentsu + {} pair  ({}{}){}{}",
         count,
         mg,
         pg,
         format_shanten(root.stats.distance.into()),
         irregular_note(&tehai, count, (mg, pg), root.stats.distance),
+        args.facts
+            .wall(&situation)
+            .map_or_else(String::new, |wall| format!("  {wall}")),
         no_draws
     );
+    // The dora indicators are out of the wall whatever is asked,
+    // and the line above says so; the rest only price.
     if !priced {
         let ignored: Vec<&str> = [
-            ("--dora", args.dora.is_some()),
             ("--open", args.open),
-            ("--seat", args.seat.is_some()),
-            ("--round", args.round.is_some()),
+            ("--seat", args.facts.seat.is_some()),
+            ("--round", args.facts.round.is_some()),
             ("--yaku", !args.yaku.is_empty()),
         ]
         .into_iter()
@@ -1690,7 +1655,10 @@ fn main() {
             let why = if partial {
                 format!("{count} tiles is short of a full hand, which is what --value prices")
             } else if args.value {
-                "with no draws left there is nothing for --value to price".to_owned()
+                format!(
+                    "with {} there is nothing for --value to price",
+                    args.facts.no_draws(&situation)
+                )
             } else {
                 "pass --value to rank the hand's readings by what they are worth".to_owned()
             };
@@ -1731,37 +1699,18 @@ fn hand_tree(
     slack: u8,
     draws: Draws,
 ) -> TileGroup {
-    let root = analyze_hand_slack(tehai, mg, pg, style, slack);
+    let root = analyze_hand_with_live(tehai, mg, pg, style, slack, &draws.live);
     fold_interchangeable(&root, draws, &plain_role)
 }
 
-/// What `--value` is told about the hand, from the command line.
+/// What `--value` is asked about the hand, from the command line.
 fn value_options(args: &Args, view_style: ViewStyle) -> Options {
     Options {
-        ctx: Context {
-            closed: !args.open,
-            seat: args.seat,
-            round: args.round,
-        },
-        dora: dora_of(
-            &args
-                .dora
-                .as_ref()
-                .map(|d| d.tiles.clone())
-                .unwrap_or_default(),
-        ),
-        red_held: red_fives(&args.hand),
+        closed: !args.open,
         yaku: args.yaku.clone(),
         yaku_slack: args.yaku_slack,
         view_style,
     }
-}
-
-/// The red fives a hand string holds, per suit. The hand has
-/// already parsed by the time this is asked, so a failure here is
-/// impossible and reads as none.
-fn red_fives(text: &str) -> [u8; 3] {
-    hand_with_aka(text).map_or([0; 3], |t| [t[34], t[35], t[36]])
 }
 
 /// Every refusal ends the same way, as clap's own do: `error:`
@@ -2928,7 +2877,7 @@ fn format_block_token(block: &Block, role: Option<(u8, u8)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riichi::algo::structure::DEFAULT_PLAN_HORIZON;
+    use riichi::algo::structure::{DEFAULT_PLAN_HORIZON, draws_left};
     use riichi::algo::value::Split;
 
     /// The reading list a hand renders, as a string.
@@ -2980,11 +2929,12 @@ mod tests {
                 .chain(std::iter::once("--value")),
         );
         let tehai = hand(&args.hand).unwrap();
-        aka::hold(red_fives(&args.hand), aka::fives(&tehai));
-        let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
-        opts.tree.draws = Draws::for_hand(&tehai, draws_left(args.turn));
+        let situation = args.facts.situation(&args.hand).unwrap();
+        aka::hold(situation.red_held(), aka::fives(&tehai));
         let options = value_options(&args, ViewStyle::Refined);
-        let mut goals = Goals::new(&tehai, 4, 1, &options, opts.tree).unwrap();
+        let mut goals = Goals::new(&situation, 4, 1, &options, false, 0).unwrap();
+        let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
+        opts.tree = goals.tree;
         if plain_only {
             goals.goals.retain(|g| g.yaku.is_none());
         }
@@ -4008,6 +3958,128 @@ mod tests {
         render_opts(hand_str, mg, pg, false, Mode::Shape)
     }
 
+    /// The facts a command line gives, beside its hand.
+    fn facts_of(argv: &[&str]) -> Facts {
+        Args::parse_from(
+            ["analyze_hand", "1m"]
+                .into_iter()
+                .chain(argv.iter().copied()),
+        )
+        .facts
+    }
+
+    /// The plan tree of `hand_str` against the wall `argv` gives.
+    fn render_in(hand_str: &str, argv: &[&str]) -> String {
+        let tehai = hand(hand_str).unwrap();
+        let situation = facts_of(argv).situation(hand_str).unwrap();
+        let mut opts = test_opts(&tehai, false, Mode::Plan, 0, Score::default());
+        opts.tree = TreeOpts::new(situation.draws(), false, 0);
+        let root = hand_tree(&tehai, (4, 1), ViewStyle::Refined, 0, opts.tree.draws);
+        let mut out = String::new();
+        render_group(
+            &mut out,
+            &root,
+            0,
+            opts,
+            None,
+            None,
+            None,
+            &NO_OUTSIDE,
+            &Attached::NONE,
+        );
+        out
+    }
+
+    #[test]
+    fn every_mode_draws_from_the_wall_the_facts_leave() {
+        // The 2m indicator is one of the hand's seven waits.
+        let hand_str = "123m456p789s11z34m";
+        assert!(render_in(hand_str, &[]).contains("uke=25m×7"));
+        assert!(render_in(hand_str, &["--dora", "2m"]).contains("uke=25m×6"));
+        assert!(render_in(hand_str, &["--visible", "5m5m"]).contains("uke=25m×5"));
+        assert!(render_in(hand_str, &["--pool", "2m5m1z"]).contains("uke=25m×2"));
+        let out = value_report(&[hand_str, "--dora", "2m"]);
+        assert!(out.contains("uke=25m×6"), "{out}");
+        let facts = facts_of(&["--dora", "2m", "--visible", "6s9s"]);
+        let situation = facts.situation(hand_str).unwrap();
+        assert_eq!(
+            facts.wall(&situation).as_deref(),
+            Some("120 unseen (dora 2m, visible 6s9s)")
+        );
+        assert_eq!(facts_of(&[]).wall(&situation), None);
+    }
+
+    #[test]
+    fn a_refused_fact_reads_the_same_in_every_mode() {
+        let refusal = |argv: &[&str], hand_str: &str| {
+            let facts = facts_of(argv);
+            let tree = facts.situation(hand_str).unwrap_err();
+            // The discard search checks a hand one tile longer.
+            let fractal = riichi_cli_tools::discard_ev::run(
+                &format!("{hand_str}9p"),
+                &riichi_cli_tools::discard_ev::Options {
+                    fractal: true,
+                    horizon: Some(1),
+                    branches: None,
+                    json: false,
+                    max_work: 1_000_000,
+                    max_nodes: 1,
+                },
+                &facts,
+            )
+            .unwrap_err();
+            assert_eq!(tree, fractal);
+            tree
+        };
+        assert_eq!(
+            refusal(&["--visible", "1111m"], "123m456p789s11z45m"),
+            "too many 1m: hand 1 + --visible 4 = 5, but only 4 exist"
+        );
+        // An indicator is a seen tile.
+        assert_eq!(
+            refusal(&["--dora", "1m"], "1111m23p456s789s1z"),
+            "too many 1m: hand 4 + --dora 1 = 5, but only 4 exist"
+        );
+        // Four plain fives, with a red one in play: the red five
+        // written as a plain one.
+        assert_eq!(
+            refusal(&[], "5555m23p456s789s1z"),
+            "too many 5m: hand 4, but only 3 plain 5m exist beside 1 red; write the \
+             red one as 0m, or pass --no-red-fives"
+        );
+        assert!(
+            facts_of(&["--no-red-fives"])
+                .situation("5555m23p456s789s1z")
+                .is_ok()
+        );
+        assert_eq!(
+            refusal(&["--no-red-fives", "--visible", "0p"], "123m456p789s11z45m"),
+            "too many 0p (red 5p): --visible 1, but --no-red-fives says there are none"
+        );
+        assert!(refusal(&["--pool", "1x"], "123m456p789s11z45m").starts_with("invalid --pool: "));
+        // The hint is for the slip it fixes, and only that: not when
+        // there is no red five to write, nor five plain fives, nor
+        // when the red one is already written.
+        assert_eq!(
+            refusal(&["--no-red-fives", "--visible", "5m"], "5555m23p456s789s1z"),
+            "too many 5m: hand 4 + --visible 1 = 5, but only 4 exist"
+        );
+        assert_eq!(
+            refusal(&["--visible", "55m"], "555m23p456s789s11z"),
+            "too many 5m: hand 3 + --visible 2 = 5, but only 3 plain 5m exist beside 1 red"
+        );
+        assert_eq!(
+            refusal(&["--visible", "5m0m"], "555m23p456s789s11z"),
+            "too many 5m: hand 3 + --visible 1 = 4, but only 3 plain 5m exist beside 1 red"
+        );
+        // One red five per suit is in play, so two are refused, and
+        // the flag that cannot help is not named.
+        assert_eq!(
+            refusal(&[], "123m456p789s11z00m"),
+            "too many 0m (red 5m): hand 2, but only 1 red 5m is in play"
+        );
+    }
+
     #[test]
     fn out_of_range_flags_are_refused_rather_than_capped() {
         for argv in [
@@ -4082,11 +4154,16 @@ mod tests {
             Some("--horizon needs --fractal")
         );
         assert_eq!(
-            stray(&["--open", "--json", "--no-red-fives"]).as_deref(),
-            Some("--json, --no-red-fives need --fractal")
+            stray(&["--open", "--json", "--max-work", "9"]).as_deref(),
+            Some("--json, --max-work need --fractal")
         );
         assert_eq!(stray(&["--fractal", "--json"]), None);
         assert_eq!(stray(&["--value"]), None);
+        // The facts of the table are every mode's.
+        assert_eq!(
+            stray(&["--visible", "1z", "--pool", "2z", "--no-red-fives"]),
+            None
+        );
     }
 
     #[test]
@@ -4295,16 +4372,34 @@ mod tests {
         assert!(!out.contains('%'), "{out}");
         // None left: one note instead of every score.
         let plans = Score::from_kinds(&[ScoreKind::Plans]);
-        assert_eq!(plans.for_turn(17, false), (plans, ""));
-        let (shown, note) = plans.for_turn(18, false);
+        let why = "no draws left";
+        assert_eq!(
+            plans.for_draws(draws_left(17), false, why),
+            (plans, String::new())
+        );
+        let (shown, note) = plans.for_draws(draws_left(18), false, why);
         assert_eq!(shown, Score::default());
-        assert!(note.contains("no draws left"));
-        assert_eq!(Score::default().for_turn(18, false), (Score::default(), ""));
+        assert_eq!(note, "  — no draws left: no odds to show");
+        assert_eq!(
+            Score::default().for_draws(draws_left(18), false, why),
+            (Score::default(), String::new())
+        );
         // Nor any prices: --value says so too, rather than
         // pricing a draw that is not there.
-        assert_eq!(Score::default().for_turn(17, true), (Score::default(), ""));
-        let (_, note) = Score::default().for_turn(18, true);
+        assert_eq!(
+            Score::default().for_draws(draws_left(17), true, why),
+            (Score::default(), String::new())
+        );
+        let (_, note) = Score::default().for_draws(draws_left(18), true, why);
         assert!(note.contains("no draws left"));
+        // An empty pool is another reason to have none.
+        let facts = facts_of(&["--pool", ""]);
+        let situation = facts.situation("123m456p789s11z34m").unwrap();
+        assert_eq!(facts.no_draws(&situation), "the pool is empty");
+        assert_eq!(
+            facts.wall(&situation).as_deref(),
+            Some("0 unseen (an empty pool)")
+        );
     }
 
     #[test]

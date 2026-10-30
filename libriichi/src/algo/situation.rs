@@ -1,5 +1,5 @@
-//! What is known about a hand: the hand itself, the winds, and
-//! which tiles are out of the wall.
+//! What is known about a hand: the hand itself, the winds, which
+//! tiles are out of the wall, and how many draws are left.
 //!
 //! Every analysis reads the same facts — the shape tree, the
 //! value of its readings and the exact discard search alike — so
@@ -8,9 +8,16 @@
 //! red fives apart for the discard search, dora as the tiles they
 //! make dora, the reds the hand holds for pricing.
 
+use super::structure::Draws;
+use super::yaku::Context;
 use crate::hand::hand_with_aka;
 use crate::tile::Tile;
 use anyhow::{Context as _, Result, bail, ensure};
+use std::fmt;
+
+/// Draws a hand has at most: turn 1's, all but the first of its
+/// eighteen. What a situation that does not say is taken to have.
+pub const MOST_DRAWS_LEFT: u8 = 17;
 
 /// Tile counts with the red fives apart: 0-33 as everywhere, then
 /// the red 5m, 5p and 5s.
@@ -30,6 +37,8 @@ pub struct Fields<'a> {
     pub round: Option<&'a str>,
     /// Red fives in play, per suit (m, p, s).
     pub red_fives: [u8; 3],
+    /// Own draws left in the hand. Absent: [`MOST_DRAWS_LEFT`].
+    pub draws_left: Option<u8>,
 }
 
 impl Fields<'_> {
@@ -52,6 +61,7 @@ impl Fields<'_> {
             red_fives: self.red_fives,
             seat,
             round,
+            draws_left: self.draws_left.unwrap_or(MOST_DRAWS_LEFT),
         })
     }
 }
@@ -70,6 +80,8 @@ pub struct Known {
     /// Seat and round winds, as tile ids.
     pub seat: Option<u8>,
     pub round: Option<u8>,
+    /// Own draws left in the hand.
+    pub draws_left: u8,
 }
 
 /// What is known about a hand, checked: no tile is accounted for
@@ -86,6 +98,7 @@ pub struct Situation {
     /// nobody's: it scores no yakuhai and no pair fu.
     seat: Option<u8>,
     round: Option<u8>,
+    draws_left: u8,
 }
 
 impl Situation {
@@ -98,6 +111,10 @@ impl Situation {
         ensure!(
             count(&known.indicators) <= 5,
             "at most five dora indicators are allowed"
+        );
+        ensure!(
+            known.draws_left <= MOST_DRAWS_LEFT,
+            "draws_left must be at most {MOST_DRAWS_LEFT}, turn 1's"
         );
         let mut stock = [4; 37];
         for (suit, five) in [4, 13, 22].into_iter().enumerate() {
@@ -138,6 +155,7 @@ impl Situation {
                 .collect(),
             seat: known.seat,
             round: known.round,
+            draws_left: known.draws_left,
         })
     }
 
@@ -175,7 +193,75 @@ impl Situation {
     pub const fn red_held(&self) -> [u8; 3] {
         [self.hand[34], self.hand[35], self.hand[36]]
     }
+
+    /// Own draws left in the hand.
+    pub const fn draws_left(&self) -> u8 {
+        self.draws_left
+    }
+
+    /// Own draws the hand can still make: those left, or the
+    /// unseen pool if it holds fewer. Every analysis reads its
+    /// horizon from this one number.
+    pub fn available(&self) -> u8 {
+        count(&self.unseen).min(self.draws_left.into()) as u8
+    }
+
+    /// The draws the hand's odds are asked over: every unseen
+    /// tile live, a red five counted as a five, over the draws
+    /// [`available`](Self::available).
+    pub fn draws(&self) -> Draws {
+        let live = plain(&self.unseen);
+        let tiles = count(&self.hand);
+        let discard_first = tiles % 3 == 2;
+        Draws {
+            live,
+            unseen: count(&self.unseen),
+            horizon: self.available(),
+            discard_first,
+            held: (if discard_first { tiles - 1 } else { tiles }) as u8,
+        }
+    }
+
+    /// The yaku context of this situation, for a hand that will
+    /// stay closed or not.
+    pub const fn context(&self, closed: bool) -> Context {
+        Context {
+            closed,
+            seat: self.seat,
+            round: self.round,
+        }
+    }
 }
+
+/// More copies of a tile accounted for than exist: the hand, the
+/// visible tiles and the indicators together, or a red five beyond
+/// the inventory. It reads `too many {name}: {sources}, but
+/// {limit}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooMany {
+    /// The tile, red fives apart.
+    pub tile: usize,
+    /// Copies of it accounted for.
+    pub known: u16,
+    /// The tile as the message names it.
+    pub name: String,
+    /// Where the copies are, `hand 4 + visible 1 = 5`.
+    pub sources: String,
+    /// How many exist, `only 4 exist`.
+    pub limit: String,
+}
+
+impl fmt::Display for TooMany {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "too many {}: {}, but {}",
+            self.name, self.sources, self.limit
+        )
+    }
+}
+
+impl std::error::Error for TooMany {}
 
 /// Copies of each tile that `indicators` (tile ids, red fives
 /// apart or not) make dora: each points at the tile after it,
@@ -276,7 +362,13 @@ fn known_copies(
     } else {
         (tile_name(id), "only 4 exist".to_owned())
     };
-    bail!("too many {name}: {}{total}, but {limit}", held.join(" + "))
+    bail!(TooMany {
+        tile: id,
+        known,
+        name,
+        sources: format!("{}{total}", held.join(" + ")),
+        limit,
+    })
 }
 
 #[cfg(test)]
@@ -358,6 +450,52 @@ mod tests {
             }),
             "each suit can have at most four red fives"
         );
+    }
+
+    #[test]
+    fn with_nothing_known_the_draws_are_the_hands_own() {
+        use crate::algo::structure::Draws;
+        for hand in ["123m456p789s11z45m", "234m456p678s22p45s1z", "46m"] {
+            let s = Fields {
+                draws_left: Some(12),
+                ..fields(hand)
+            }
+            .parse()
+            .unwrap();
+            assert_eq!(
+                s.draws(),
+                Draws::for_hand(&crate::hand::hand(hand).unwrap(), 12),
+                "{hand}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hand_cannot_draw_more_than_the_pool_holds() {
+        // A fourteen-tile hand throws before it draws, whatever the
+        // pool: it holds thirteen between draws.
+        let s = Fields {
+            pool: Some("36s9p"),
+            draws_left: Some(12),
+            ..fields("234m567p11s45s668p1z")
+        }
+        .parse()
+        .unwrap();
+        let draws = s.draws();
+        assert_eq!((draws.horizon, draws.unseen), (3, 3));
+        assert!(draws.discard_first);
+        assert_eq!(draws.held, 13);
+        assert_eq!(s.available(), 3);
+        let s = Fields {
+            visible: "36s",
+            draws_left: Some(2),
+            ..fields("234m567p11s45s668p1z")
+        }
+        .parse()
+        .unwrap();
+        assert_eq!(s.draws().horizon, 2);
+        assert_eq!(s.draws().live[20], 3, "3s: one of four visible");
+        assert_eq!(s.draws().unseen, 136 - 14 - 2);
     }
 
     #[test]

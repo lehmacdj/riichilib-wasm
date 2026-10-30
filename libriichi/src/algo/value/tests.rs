@@ -5,7 +5,7 @@ use super::price::combined_price;
 use super::readings::family_order;
 use super::*;
 use crate::algo::plan_view::{FlatCell, TreeOpts, flatten_plan_cells, member_choices};
-use crate::algo::situation::{dora_in, dora_of};
+use crate::algo::situation::{Known, Situation, dora_in};
 use crate::algo::structure::{
     DEFAULT_PLAN_HORIZON, Draws, Node, ViewStyle, analyze_hand_slack, tiles_of,
 };
@@ -55,25 +55,31 @@ fn goals_over(
     horizon: u8,
     fold: bool,
 ) -> Goals {
-    let tehai = hand(hand_str).unwrap();
-    let tree = TreeOpts::new(Draws::for_hand(&tehai, horizon), false, 0);
     let options = Options {
-        ctx,
-        dora: dora_of(&if dora.is_empty() {
-            Vec::new()
-        } else {
-            tiles(dora)
-        }),
-        red_held: {
-            let aka = crate::hand::hand_with_aka(hand_str).unwrap();
-            [aka[34], aka[35], aka[36]]
-        },
+        closed: ctx.closed,
         yaku: yaku.iter().map(|&y| y.to_owned()).collect(),
         yaku_slack: 4,
         view_style: ViewStyle::Refined,
     };
-    let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-    Goals::with_root(&tehai, root, 4, 1, &options, tree, fold).unwrap()
+    let situation = situation_in(hand_str, dora, ctx, horizon);
+    Goals::folded(&situation, 4, 1, &options, false, 0, fold).unwrap()
+}
+
+/// The situation of `hand_str` with dora indicators `dora`, the
+/// winds of `ctx` and `horizon` draws left, red fives in play.
+fn situation_in(hand_str: &str, dora: &str, ctx: Context, horizon: u8) -> Situation {
+    let counts = |s: &str| crate::hand::hand_with_aka(s).unwrap();
+    Situation::new(&Known {
+        hand: counts(hand_str),
+        visible: [0; 37],
+        indicators: counts(dora),
+        pool: None,
+        red_fives: [1; 3],
+        seat: ctx.seat,
+        round: ctx.round,
+        draws_left: horizon,
+    })
+    .unwrap()
 }
 
 fn tiles(s: &str) -> Vec<u8> {
@@ -771,9 +777,8 @@ fn a_reading_that_cuts_a_five_cuts_the_plain_one_first() {
 fn goals_refuse_a_hand_they_cannot_price() {
     use crate::algo::structure::HandError;
     let build = |hand_str: &str, mg: u8, pg: u8| {
-        let tehai = hand(hand_str).unwrap();
-        let tree = TreeOpts::new(Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON), false, 0);
-        Goals::new(&tehai, mg, pg, &Options::default(), tree).map(|_| ())
+        let situation = situation_in(hand_str, "", Context::default(), DEFAULT_PLAN_HORIZON);
+        Goals::new(&situation, mg, pg, &Options::default(), false, 0).map(|_| ())
     };
     assert_eq!(build("123m456p789s1122z", 4, 1), Ok(()));
     assert_eq!(
@@ -1151,10 +1156,13 @@ fn a_class_row_is_priced_as_the_rows_it_folds() {
     // the first member's yakuhai alone: one reading lands one of
     // three dragon triplets, not all three. Priced as the rows
     // it folds, its outcomes are their odds-weighted mix.
+    // The third is a class of two dora winds. Their indicators lie
+    // outside it: an indicator is out of the wall, so a member it
+    // struck would hold one copy fewer and fold with nothing.
     let cases = [
         ("123m456p78s11s567z", "", None, None),
         ("123m123456p2356z", "", Some(28), Some(27)),
-        ("123m456p78s11s134z", "23z", None, None),
+        ("123m456p78s11s124z", "13z", None, None),
         ("13555m789p2s2457z", "", Some(28), Some(27)),
     ];
     for (hand_str, dora, seat, round) in cases {
@@ -1219,14 +1227,16 @@ fn a_folded_class_reads_at_least_its_best_member() {
     // Folded, these were 97, 144, 65 and 244: the first member's
     // yakuhai alone, or every member's dora. With room for every
     // tile they were 115, 163, 89 and 142; held to thirteen, each
-    // class's other members are spares the hand pays for.
+    // class's other members are spares the hand pays for. The last
+    // read 107 while its indicators were still in the wall; struck,
+    // 3z holds a copy fewer than 4z, and 102.
     let seated = closed_in(Some(28), Some(27), true);
     let closed = closed_in(None, None, true);
     let cases = [
         ("123m456p78s11s567z", "", closed, 94.),
         ("123m456p789s11s56z", "", closed, 146.),
         ("123m123456p2356z", "", seated, 56.),
-        ("123m456p78s11s134z", "23z", closed, 107.),
+        ("123m456p78s11s134z", "23z", closed, 102.),
     ];
     for (hand_str, dora, ctx, near) in cases {
         // A class keeps all its members until the hand needs the
@@ -1654,4 +1664,85 @@ fn under_a_row_that_cannot_complete_a_subtree_reads_its_own_cells() {
         checked += 1;
     }
     assert!(checked > 0);
+}
+
+/// The situation `fields` describe.
+fn situation_of(fields: crate::algo::situation::Fields<'_>) -> Situation {
+    fields.parse().unwrap()
+}
+
+#[test]
+fn one_draw_from_one_wall_reads_the_same_odds_as_the_exact_search() {
+    // Tenpai after the cut, with one draw left: the chance is the
+    // live waits over the unseen tiles, which both analyses must
+    // read off the same wall — dora indicator and visible tiles
+    // struck. 369s: 3s less its indicator, 6s less one held and
+    // one shown, 9s less one shown: 8 of 119.
+    use crate::algo::discard_ev::{Request, analyze};
+    let fields = crate::algo::situation::Fields {
+        hand: "234m456p678s22p45s1z",
+        visible: "6s9s",
+        dora_indicators: "3s",
+        red_fives: [1; 3],
+        draws_left: Some(1),
+        ..Default::default()
+    };
+    let situation = situation_of(fields);
+    let options = Options {
+        closed: true,
+        ..Options::default()
+    };
+    let goals = Goals::new(&situation, 4, 1, &options, false, 0).unwrap();
+    let value = goals.plain().odds.unwrap();
+    let report = analyze(&Request {
+        horizon: Some(1),
+        ..Request::of(&fields)
+    })
+    .unwrap();
+    assert!((value - 8. / 119.).abs() < 1e-12, "{value}");
+    assert!(
+        (report.best_win_probability - value).abs() < 1e-12,
+        "{} vs {value}",
+        report.best_win_probability
+    );
+}
+
+#[test]
+fn a_yaku_whose_tiles_are_all_seen_cannot_be_asked_for() {
+    let situation = |visible| {
+        situation_of(crate::algo::situation::Fields {
+            hand: "123m456p78s11s567z",
+            visible,
+            red_fives: [1; 3],
+            draws_left: Some(12),
+            ..Default::default()
+        })
+    };
+    let options = Options {
+        closed: true,
+        yaku: vec!["yakuhai(C)".to_owned()],
+        yaku_slack: 4,
+        ..Options::default()
+    };
+    Goals::new(&situation(""), 4, 1, &options, false, 0).unwrap();
+    assert_eq!(
+        Goals::new(&situation("777z"), 4, 1, &options, false, 0).unwrap_err(),
+        GoalsError::Yaku(YakuArgError::Unreachable("yakuhai(C)".to_owned()))
+    );
+}
+
+#[test]
+fn a_pool_smaller_than_the_draws_left_is_drawn_whole() {
+    let situation = situation_of(crate::algo::situation::Fields {
+        hand: "234m567p11s45s668p",
+        pool: Some("36s9p1z"),
+        red_fives: [1; 3],
+        draws_left: Some(12),
+        ..Default::default()
+    });
+    assert_eq!(situation.draws().horizon, 4);
+    let goals = Goals::new(&situation, 4, 1, &Options::default(), false, 0).unwrap();
+    let odds = goals.plain().odds.unwrap();
+    // All four drawn: 9p finishes 78p, and 3s or 6s the 45s.
+    assert!((odds - 1.).abs() < 1e-12, "{odds}");
 }

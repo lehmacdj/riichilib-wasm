@@ -1,4 +1,5 @@
 pub mod discard_ev;
+pub mod situation;
 
 /// A whole hand's distance in the standard riichi terms: shanten
 /// is the tiles still needed minus one, so one tile away is

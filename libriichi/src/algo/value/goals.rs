@@ -6,10 +6,10 @@ use super::plans::{InHand, Outside};
 use super::price::{Pricing, count_aka};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
-use crate::algo::situation::dora_in;
+use crate::algo::situation::{Situation, dora_in};
 use crate::algo::structure::{
     Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
-    analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
+    analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
 use crate::algo::yaku::{ConstrainedShape, Context, Found, PlannedBlock, Reduction, Yaku, points};
 use std::cmp::Ordering;
@@ -246,18 +246,13 @@ impl From<YakuArgError> for GoalsError {
     }
 }
 
-/// What the analysis is told about the hand beyond its tiles,
-/// and what it is asked.
-#[derive(Debug, Clone)]
+/// What the value of a hand is asked: everything beyond the
+/// facts of its [`Situation`].
+#[derive(Debug, Clone, Default)]
 pub struct Options {
-    pub ctx: Context,
-    /// Copies of each tile that are dora, one per indicator
-    /// pointing at it ([`dora_of`](crate::algo::situation::dora_of)).
-    pub dora: [u8; 34],
-    /// Red fives the hand holds, per suit (m, p, s). The tiles
-    /// themselves are counted as plain fives: a red five is a
-    /// five for every purpose but its han.
-    pub red_held: [u8; 3],
+    /// Whether the hand will stay closed. An open hand gives up
+    /// the riichi han and scores the flushes one lower.
+    pub closed: bool,
     /// Yaku to analyse whatever they cost, by the names
     /// [`Yaku::parse`] reads. One name can stand for several
     /// yaku (bare `iipeiko` is every run); it is refused only
@@ -270,19 +265,6 @@ pub struct Options {
     pub view_style: ViewStyle,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            ctx: Context::default(),
-            dora: [0; 34],
-            red_held: [0; 3],
-            yaku: Vec::new(),
-            yaku_slack: 0,
-            view_style: ViewStyle::default(),
-        }
-    }
-}
-
 /// Every goal worth pricing for one hand, and what they are
 /// priced against.
 #[derive(Debug, Clone)]
@@ -293,10 +275,12 @@ pub struct Goals {
     pub ctx: Context,
     /// Copies of each tile that are dora.
     pub dora: [u8; 34],
-    /// Red fives the hand holds, per suit.
+    /// Red fives the hand holds, per suit. The tiles themselves
+    /// are counted as plain fives: a red five is a five for every
+    /// purpose but its han.
     pub red_held: [u8; 3],
-    /// The tree options the goals were built under, with the
-    /// hand's own live counts.
+    /// The tree options the goals were built under: the
+    /// situation's draws, before any goal restricts them.
     pub tree: TreeOpts,
 }
 
@@ -310,26 +294,50 @@ impl Goals {
     /// goals, unless others are named; the reading list then
     /// chooses one of them.
     ///
-    /// The plain goal's tree is the hand's, factored by
-    /// `options.view_style` with `tree.slack` of upside. In it,
-    /// as in every yaku goal's tree, the lone tiles that are
-    /// worth the same are folded into one cell each (see
-    /// [`fold_interchangeable`]), each tree against what its
-    /// goal can draw.
+    /// Every tree reads the situation's draws ([`Situation::draws`]),
+    /// showing every view when `all_views` and with `slack` tiles
+    /// of upside. The plain goal's tree is the hand's, factored by
+    /// `options.view_style`. In it, as in every yaku goal's tree,
+    /// the lone tiles that are worth the same are folded into one
+    /// cell each (see [`fold_interchangeable`]), each tree against
+    /// what its goal can draw.
     pub fn new(
-        tehai: &[u8; 34],
+        situation: &Situation,
         mg: u8,
         pg: u8,
         options: &Options,
-        tree: TreeOpts,
+        all_views: bool,
+        slack: u8,
     ) -> Result<Self, GoalsError> {
-        hand_goal(tehai, Some(mg), Some(pg))?;
+        Self::folded(situation, mg, pg, options, all_views, slack, true)
+    }
+
+    /// As [`Goals::new`], with the trees folded only when `fold`.
+    pub(super) fn folded(
+        situation: &Situation,
+        mg: u8,
+        pg: u8,
+        options: &Options,
+        all_views: bool,
+        slack: u8,
+        fold: bool,
+    ) -> Result<Self, GoalsError> {
+        let tehai = situation.tehai();
+        hand_goal(&tehai, Some(mg), Some(pg))?;
         let count: u8 = tehai.iter().sum();
         if count < FULL_HAND {
             return Err(GoalsError::Partial(count));
         }
-        let root = analyze_hand_slack(tehai, mg, pg, options.view_style, tree.slack);
-        Ok(Self::with_root(tehai, root, mg, pg, options, tree, true)?)
+        let tree = TreeOpts::new(situation.draws(), all_views, slack);
+        let root =
+            analyze_hand_with_live(&tehai, mg, pg, options.view_style, slack, &tree.draws.live);
+        Ok(Self {
+            goals: value_goals(situation, root, mg, pg, options, tree, fold)?,
+            ctx: situation.context(options.closed),
+            dora: situation.dora(),
+            red_held: situation.red_held(),
+            tree,
+        })
     }
 
     /// The plain goal: the hand as it stands.
@@ -338,28 +346,6 @@ impl Goals {
             .iter()
             .find(|g| g.yaku.is_none())
             .expect("every hand has a plain goal")
-    }
-
-    /// As [`Goals::new`], with the plain goal read from `plain`,
-    /// the hand's tree under `tree`, and the trees folded only
-    /// when `fold`.
-    pub(super) fn with_root(
-        tehai: &[u8; 34],
-        plain: TileGroup,
-        mg: u8,
-        pg: u8,
-        options: &Options,
-        tree: TreeOpts,
-        fold: bool,
-    ) -> Result<Self, YakuArgError> {
-        let goals = value_goals(tehai, plain, mg, pg, options, tree, fold)?;
-        Ok(Self {
-            goals,
-            ctx: options.ctx,
-            dora: options.dora,
-            red_held: options.red_held,
-            tree,
-        })
     }
 
     /// What `goal`'s readings are priced against.
@@ -381,8 +367,10 @@ fn held_odds(reduction: &Reduction, draws: Draws) -> f64 {
         .joint(&[(reduction.tiles, (reduction.mg, reduction.pg))])
 }
 
+/// The goals of the situation's hand, its plain goal read from
+/// `plain`, every tree under `t`.
 fn value_goals(
-    tehai: &[u8; 34],
+    situation: &Situation,
     plain: TileGroup,
     mg: u8,
     pg: u8,
@@ -390,9 +378,10 @@ fn value_goals(
     t: TreeOpts,
     fold: bool,
 ) -> Result<Vec<Goal>, YakuArgError> {
-    let ctx = options.ctx;
+    let ctx = situation.context(options.closed);
     let closed = ctx.closed;
-    let dora = &options.dora;
+    let tehai = &situation.tehai();
+    let dora = &situation.dora();
     let forced = forced_yaku(&options.yaku, ctx, tehai, &t.draws.live, mg, pg)?;
     let role = value_role(ctx, dora);
     let fold = |root: TileGroup, draws: Draws| {
@@ -409,7 +398,7 @@ fn value_goals(
     // never worth nothing. An open one cannot: with no yaku
     // there is no legal win, however fast the shape. Dora do
     // not rescue it — they are not a yaku.
-    let red = options.red_held;
+    let red = situation.red_held();
     let base_han = u8::from(closed) + dora_in(tehai, dora) + count_aka(tehai, red);
     let plain_odds = goal_odds(&mut PlainShape, tehai, (mg, pg), t.draws);
     let mut goals = vec![Goal {

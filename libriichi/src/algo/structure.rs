@@ -2087,7 +2087,13 @@ pub struct Draws {
 
 impl Draws {
     /// The draws of a hand holding `tehai`, with every copy it
-    /// does not hold still live.
+    /// does not hold still live: what a [`Situation`] that knows
+    /// nothing else gives. An analysis of a real hand reads its
+    /// draws from its `Situation` ([`Situation::draws`]), which
+    /// knows what else is out of the wall.
+    ///
+    /// [`Situation`]: super::situation::Situation
+    /// [`Situation::draws`]: super::situation::Situation::draws
     pub fn for_hand(tehai: &[u8; 34], horizon: u8) -> Self {
         let mut live = [0_u8; 34];
         for (l, &c) in live.iter_mut().zip(tehai.iter()) {

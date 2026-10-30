@@ -41,8 +41,23 @@ pub struct Request {
 }
 
 impl Request {
-    /// The situation the request describes, checked.
-    pub fn situation(&self) -> Result<Situation> {
+    /// A request for the situation `fields` describe, with the
+    /// default search knobs.
+    pub fn of(fields: &Fields<'_>) -> Self {
+        Self {
+            hand: fields.hand.into(),
+            visible: fields.visible.into(),
+            dora_indicators: fields.dora_indicators.into(),
+            pool: fields.pool.map(Into::into),
+            seat: fields.seat.map(Into::into),
+            round: fields.round.map(Into::into),
+            red_fives: fields.red_fives,
+            ..Self::default()
+        }
+    }
+
+    /// The situation the request describes, as text.
+    pub fn fields(&self) -> Fields<'_> {
         Fields {
             hand: &self.hand,
             visible: &self.visible,
@@ -51,8 +66,13 @@ impl Request {
             seat: self.seat.as_deref(),
             round: self.round.as_deref(),
             red_fives: self.red_fives,
+            draws_left: None,
         }
-        .parse()
+    }
+
+    /// The situation the request describes, checked.
+    pub fn situation(&self) -> Result<Situation> {
+        self.fields().parse()
     }
 }
 

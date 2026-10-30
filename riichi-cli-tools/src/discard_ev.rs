@@ -1,27 +1,18 @@
 //! CLI adapter only; analysis and report construction live in libriichi.
+use crate::situation::Facts;
 use crate::{flag_names, format_shanten};
 use clap::builder::RangedU64ValueParser;
 use riichi::algo::discard_ev::{
     Branch, Candidate, LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, OutOfReach, Report, Request,
-    Status, analyze, tile_name,
+    Status, analyze,
 };
-use riichi::hand::hand_with_aka;
 use std::fmt::Write;
 
 /// Argument ids of the flags below that mean nothing without
 /// --fractal. Checked by hand: clap's `requires` stops applying
 /// once an argument --fractal conflicts with (e.g. --value) is
 /// present.
-pub const FRACTAL_ONLY: [&str; 8] = [
-    "horizon",
-    "branches",
-    "visible",
-    "pool",
-    "json",
-    "max_work",
-    "max_nodes",
-    "no_red_fives",
-];
+pub const FRACTAL_ONLY: [&str; 5] = ["horizon", "branches", "json", "max_work", "max_nodes"];
 
 #[derive(clap::Args, Debug)]
 #[command(next_help_heading = "Discard EV (--fractal)")]
@@ -54,12 +45,6 @@ pub struct Options {
         conflicts_with = "json"
     )]
     pub branches: Option<usize>,
-    /// Other known tiles, excluding hand and dora indicators.
-    #[arg(long)]
-    pub visible: Option<String>,
-    /// Exact unseen pool, already excluding all known tiles.
-    #[arg(long)]
-    pub pool: Option<String>,
     /// Print the --fractal report as versioned JSON, including
     /// each discard's branch geometry, instead of the table
     #[arg(long)]
@@ -83,57 +68,31 @@ pub struct Options {
         value_parser = RangedU64ValueParser::<usize>::new().range(1..=MAX_NODES as u64)
     )]
     pub max_nodes: usize,
-    /// Use four ordinary fives per suit instead of three ordinary + one red.
-    #[arg(long)]
-    pub no_red_fives: bool,
 }
 
-/// Seat and round are wind tile ids (27-30); `dora` has already
-/// been checked as tiles.
-pub fn run(
-    hand: &str,
-    opts: &Options,
-    dora: Option<&str>,
-    seat: Option<u8>,
-    round: Option<u8>,
-) -> Result<String, String> {
-    let tiles = hand_with_aka(hand).map_err(|e| format!("invalid hand {hand:?}: {e}"))?;
+/// The discard table of `hand`, which has already parsed as tiles,
+/// in the situation `facts` describe.
+pub fn run(hand: &str, opts: &Options, facts: &Facts) -> Result<String, String> {
+    let tiles = riichi::hand::hand(hand).map_err(|e| format!("invalid hand {hand:?}: {e}"))?;
     let count: u32 = tiles.iter().map(|&n| u32::from(n)).sum();
     if count != 14 {
         return Err(format!(
             "got {count} tiles; --fractal needs 14 (a hand that has just drawn)"
         ));
     }
-    if opts.no_red_fives && tiles[34..].iter().any(|&n| n > 0) {
-        return Err(
-            "the hand holds a red five (0m/0p/0s) but --no-red-fives says there \
-             are none: write it as a plain 5 or drop --no-red-fives"
-                .to_owned(),
-        );
-    }
+    // The facts are checked as every mode checks them, so a
+    // refusal reads the same whatever was asked.
+    facts.situation(hand)?;
     let mut request = Request {
-        hand: hand.into(),
-        ..Request::default()
+        horizon: opts.horizon,
+        max_work: opts.max_work,
+        max_nodes: opts.max_nodes,
+        ..Request::of(&facts.fields(hand))
     };
-    if let Some(v) = &opts.visible {
-        request.visible.clone_from(v);
-    }
-    request.pool.clone_from(&opts.pool);
-    request.horizon = opts.horizon;
-    request.max_work = opts.max_work;
-    request.max_nodes = opts.max_nodes;
     if opts.branches.is_some() {
         // The first draws are the root's children: never group them.
         request.max_nodes = request.max_nodes.max(1 + 37);
     }
-    if opts.no_red_fives {
-        request.red_fives = [0; 3];
-    }
-    if let Some(v) = dora {
-        request.dora_indicators = v.into();
-    }
-    request.seat = seat.map(|v| tile_name(v.into()));
-    request.round = round.map(|v| tile_name(v.into()));
     let report = analyze(&request).map_err(|e| {
         let hint = if e.downcast_ref::<OutOfReach>().is_some() {
             "; the plan tree (without --fractal) reads hands this far out"
@@ -147,7 +106,7 @@ pub fn run(
         return Ok(json + "\n");
     }
     let mut out = format!("Analyzing: {hand}\n");
-    out.push_str(&header(&request, opts, &report));
+    out.push_str(&header(&request, facts, &report));
     if let Some(points) = report.tsumo_points {
         let _ = writeln!(
             out,
@@ -196,48 +155,24 @@ pub fn run(
 
 /// The context line above the table, in the reading list's
 /// style: what was assumed, then what the analysis is blind to.
-fn header(request: &Request, opts: &Options, report: &Report) -> String {
-    let winds = [("seat", &request.seat), ("round", &request.round)];
+fn header(request: &Request, facts: &Facts, report: &Report) -> String {
     let mut context = vec!["closed self-draw".to_owned()];
-    for (name, wind) in winds {
-        if let Some(wind) = wind {
-            context.push(format!("{name} {}", wind_letter(wind)));
-        }
-    }
-    if !request.dora_indicators.is_empty() {
-        context.push(format!("dora {}", request.dora_indicators));
-    }
+    context.extend(facts.context());
     context.push(
-        if opts.no_red_fives {
+        if facts.no_red_fives {
             "no red fives"
         } else {
             "red fives"
         }
         .to_owned(),
     );
-    if !request.visible.is_empty() {
-        context.push(format!("visible {}", request.visible));
-    }
-    if let Some(pool) = &request.pool {
-        context.push(format!("pool {pool}"));
-    }
-    let mut out = format!("Discards ({}), best EV first", context.join(", "));
-    let blind: Vec<&str> = winds
-        .into_iter()
-        .filter_map(|(name, wind)| wind.is_none().then_some(name))
-        .collect();
-    if !blind.is_empty() {
-        let _ = write!(
-            out,
-            "  [no --{} given: {} wind{} ignored]",
-            blind.join("/--"),
-            blind.join(" and "),
-            if blind.len() > 1 { "s" } else { "" }
-        );
-    }
-    if request.dora_indicators.is_empty() {
-        out.push_str("  [no dora given: priced without dora]");
-    }
+    context.extend(facts.seen());
+    let mut out = format!(
+        "Discards ({}), best EV first{}{}",
+        context.join(", "),
+        facts.blind_winds(),
+        facts.blind_dora()
+    );
     let _ = write!(
         out,
         "\n{} from {} unseen tiles",
@@ -512,17 +447,6 @@ fn format_draws(tiles: &[LiveTile]) -> String {
     }
 }
 
-/// A request's wind (`S` or `2z`) as the letter a player says.
-fn wind_letter(wind: &str) -> &str {
-    match wind {
-        "1z" => "E",
-        "2z" => "S",
-        "3z" => "W",
-        "4z" => "N",
-        other => other,
-    }
-}
-
 /// Live tiles as the tree writes acceptance, `369s×11`. A red
 /// five is a five here: drawing it advances the hand the same.
 fn format_live(tiles: &[LiveTile], count: u16) -> String {
@@ -560,23 +484,33 @@ mod tests {
             fractal: true,
             horizon,
             branches: None,
-            visible: None,
-            pool: None,
             json: false,
             max_work: MAX_WORK,
             max_nodes: 1,
+        }
+    }
+
+    /// Nothing known but the hand, on turn 6.
+    fn facts() -> Facts {
+        Facts {
+            turn: 6,
+            dora: None,
+            seat: None,
+            round: None,
+            visible: None,
+            pool: None,
             no_red_fives: false,
         }
     }
 
     fn table(hand: &str) -> String {
-        run(hand, &options(Some(1)), None, None, None).unwrap()
+        run(hand, &options(Some(1)), &facts()).unwrap()
     }
 
     #[test]
     fn a_missing_horizon_is_chosen_and_said() {
         let opts = options(None);
-        let out = run("234m456p678s22p45s1z", &opts, None, None, None).unwrap();
+        let out = run("234m456p678s22p45s1z", &opts, &facts()).unwrap();
         assert!(
             out.contains(
                 "2 own draws from 122 unseen tiles  [no --horizon given: the nearest \
@@ -585,15 +519,18 @@ mod tests {
             "{out}"
         );
         let mut opts = options(None);
-        opts.pool = Some("36s22z".into());
+        let pooled = Facts {
+            pool: Some("36s22z".into()),
+            ..facts()
+        };
         let request = Request {
             hand: "123m123p123s11z45s9m".into(),
-            pool: opts.pool.clone(),
+            pool: pooled.pool.clone(),
             horizon: Some(1),
             ..Request::default()
         };
         opts.max_work = analyze(&request).unwrap().work;
-        let out = run("123m123p123s11z45s9m", &opts, None, None, None).unwrap();
+        let out = run("123m123p123s11z45s9m", &opts, &pooled).unwrap();
         assert!(
             out.contains(
                 "1 own draw from 4 unseen tiles  [no --horizon given: the nearest \
@@ -603,7 +540,7 @@ mod tests {
             "{out}"
         );
         opts.max_work -= 1;
-        let e = run("123m123p123s11z45s9m", &opts, None, None, None).unwrap_err();
+        let e = run("123m123p123s11z45s9m", &opts, &pooled).unwrap_err();
         assert!(e.contains(&format!("--max-work={}", opts.max_work)), "{e}");
         assert!(e.contains("the plan tree (without --fractal)"), "{e}");
     }
@@ -612,7 +549,7 @@ mod tests {
     fn branches_list_each_first_draw_once_by_outcome() {
         let mut opts = options(Some(2));
         opts.branches = Some(1);
-        let out = run("234m456p678s22p45s1z", &opts, None, None, None).unwrap();
+        let out = run("234m456p678s22p45s1z", &opts, &facts()).unwrap();
         let listing = &out[out.find("First draws after the top discard").unwrap()..];
         let lines: Vec<&str> = listing
             .lines()
@@ -672,7 +609,14 @@ mod tests {
     #[test]
     fn an_unknown_wind_is_ignored_and_said() {
         let hand = "111z234m567p88s34s9m";
-        let run = |seat, round| run(hand, &options(Some(1)), None, seat, round).unwrap();
+        let run = |seat, round| {
+            let facts = Facts {
+                seat,
+                round,
+                ..facts()
+            };
+            run(hand, &options(Some(1)), &facts).unwrap()
+        };
         let tenpai = |out: &str| {
             out.lines()
                 .find(|l| l.contains("9m  tenpai"))
