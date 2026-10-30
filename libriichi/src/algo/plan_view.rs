@@ -17,7 +17,7 @@ use super::structure::{
     Block, Draws, Node, Plan, PlanScorer, TileGroup, View, counts_of, enumerate_plans_multi,
     shape_distance, shape_stats_with_live,
 };
-use super::yaku::{Cell, Context, Yaku, count_dora};
+use super::yaku::{Cell, Context, Yaku};
 use std::collections::BTreeMap;
 
 /// What a node of a view is for, as its view's exact plans agree
@@ -469,15 +469,14 @@ pub const fn plain_role(_tile: u8) -> u32 {
 /// and which runs sanshoku, ittsu and iipeiko can use. An
 /// honour's is the han it would score as a triplet (a dragon, the
 /// seat or round wind, or a guest wind worth nothing — the same
-/// split pinfu's pair makes) and the dora it is.
-pub fn value_role(ctx: Context, dora_indicators: &[u8]) -> impl Fn(u8) -> u32 + '_ {
+/// split pinfu's pair makes) and the dora it is, `dora` being the
+/// copies of each tile that are dora.
+pub fn value_role(ctx: Context, dora: &[u8; 34]) -> impl Fn(u8) -> u32 + '_ {
     move |t| {
         if t < 27 {
             return 1000 + u32::from(t);
         }
-        let mut counts = [0_u8; 34];
-        counts[t as usize] = 1;
-        u32::from(Yaku::Yakuhai(t).han(ctx)) * 16 + u32::from(count_dora(&counts, dora_indicators))
+        u32::from(Yaku::Yakuhai(t).han(ctx)) * 16 + u32::from(dora[t as usize])
     }
 }
 
@@ -761,6 +760,7 @@ pub fn upside_plans(per_view: &[Vec<Plan>]) -> Vec<(usize, &Plan)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algo::situation::dora_of;
     use crate::algo::structure::{
         DEFAULT_PLAN_HORIZON, ShapeStats, ViewStyle, analyze_hand_slack, enumerate_plans_multi,
     };
@@ -1066,7 +1066,7 @@ mod tests {
             seat: Some(tu8!(E)),
             round: Some(tu8!(E)),
         };
-        let role = value_role(ctx, &[]);
+        let role = value_role(ctx, &[0; 34]);
         let (_, classes) = fold("13m24p579s1234567z", &role);
         // East is a double wind, worth two han as a triplet; the
         // dragons are worth one and the guest winds none.
@@ -1075,7 +1075,8 @@ mod tests {
             vec![tu8![S, W, N].to_vec(), tu8![P, F, C].to_vec()]
         );
         // A dora is worth more than its neighbours.
-        let role = value_role(ctx, &[tu8!(P)]);
+        let dora = dora_of(&[tu8!(P)]);
+        let role = value_role(ctx, &dora);
         let (_, classes) = fold("13m24p579s1234567z", &role);
         assert_eq!(classes, vec![tu8![S, W, N].to_vec(), tu8![P, C].to_vec()]);
         // Priced, a number tile's suit and number matter, so no

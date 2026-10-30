@@ -1,5 +1,5 @@
 //! CLI adapter only; analysis and report construction live in libriichi.
-use crate::format_shanten;
+use crate::{flag_names, format_shanten};
 use clap::builder::RangedU64ValueParser;
 use riichi::algo::discard_ev::{
     Branch, Candidate, LiveTile, MAX_HORIZON, MAX_NODES, MAX_WORK, OutOfReach, Report, Request,
@@ -551,36 +551,6 @@ fn format_live(tiles: &[LiveTile], count: u16) -> String {
     format!("{out}×{count}")
 }
 
-/// The engine names request fields, which is what a JSON caller
-/// sends; a CLI user typed flags, so say those instead.
-fn flag_names(message: &str) -> String {
-    const FLAGS: [(&str, &str); 5] = [
-        ("max_work", "--max-work"),
-        ("horizon", "--horizon"),
-        ("dora_indicators", "--dora"),
-        ("visible", "--visible"),
-        ("pool", "--pool"),
-    ];
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    let mut out = String::new();
-    let mut rest = message;
-    while let Some(start) = rest.find(|c: char| word(c)) {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find(|c: char| !word(c)).unwrap_or(rest.len());
-        let token = &rest[..end];
-        out.push_str(
-            FLAGS
-                .iter()
-                .find(|(field, _)| *field == token)
-                .map_or(token, |(_, flag)| flag),
-        );
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,14 +703,5 @@ mod tests {
             "{south}"
         );
         assert_eq!(tenpai(&south), tenpai(&blind));
-    }
-
-    #[test]
-    fn engine_errors_name_flags_not_fields() {
-        assert_eq!(
-            flag_names("exceeded max_work=5; lower horizon, dora_indicators 2"),
-            "exceeded --max-work=5; lower --horizon, --dora 2"
-        );
-        assert_eq!(flag_names("unseen visible_tiles"), "unseen visible_tiles");
     }
 }

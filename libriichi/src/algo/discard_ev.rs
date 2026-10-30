@@ -3,7 +3,7 @@
 
 use super::agari::{Agari, AgariCalculator, NO_WIND};
 use super::shanten;
-use crate::hand::hand_with_aka;
+use super::situation::{Counts, Fields, Situation, count, plain};
 use crate::tile::Tile;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub const MAX_HORIZON: usize = 6;
 pub const MAX_WORK: usize = 10_000_000;
 /// Largest display budget per discard a request may ask for.
 pub const MAX_NODES: usize = 4096;
-type Counts = [u8; 37];
+pub use super::situation::tile_name;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -38,6 +38,22 @@ pub struct Request {
     pub max_work: usize,
     /// Display budget per discard. Does not change analysis or policy.
     pub max_nodes: usize,
+}
+
+impl Request {
+    /// The situation the request describes, checked.
+    pub fn situation(&self) -> Result<Situation> {
+        Fields {
+            hand: &self.hand,
+            visible: &self.visible,
+            dora_indicators: &self.dora_indicators,
+            pool: self.pool.as_deref(),
+            seat: self.seat.as_deref(),
+            round: self.round.as_deref(),
+            red_fives: self.red_fives,
+        }
+        .parse()
+    }
 }
 
 impl Default for Request {
@@ -249,34 +265,13 @@ struct Choice {
 
 #[derive(Clone)]
 struct Engine {
-    /// Wind tile ids, or [`NO_WIND`].
-    seat: u8,
-    round: u8,
+    /// Wind tile ids. Absent, that wind is nobody's.
+    seat: Option<u8>,
+    round: Option<u8>,
     dora: [u8; 34],
     budget: usize,
     work: usize,
     cache: HashMap<State, Stats>,
-}
-
-pub fn tile_name(id: usize) -> String {
-    if id >= 34 {
-        format!("0{}", ["m", "p", "s"][id - 34])
-    } else {
-        format!("{}{}", id % 9 + 1, ["m", "p", "s", "z"][id / 9])
-    }
-}
-
-fn plain(tiles: &Counts) -> [u8; 34] {
-    let mut result = [0; 34];
-    result.copy_from_slice(&tiles[..34]);
-    for (suit, five) in [4, 13, 22].into_iter().enumerate() {
-        result[five] += tiles[34 + suit];
-    }
-    result
-}
-
-fn count(tiles: &Counts) -> u16 {
-    tiles.iter().map(|&n| u16::from(n)).sum()
 }
 
 fn tiles(n: u16) -> String {
@@ -308,66 +303,6 @@ fn ukeire(tiles: &[LiveTile]) -> u16 {
     tiles.iter().map(|t| u16::from(t.copies)).sum()
 }
 
-fn wind(text: &str) -> Result<u8> {
-    let tiles = hand_with_aka(text).context("wind must be E, S, W, N or 1z-4z")?;
-    ensure!(
-        count(&tiles) == 1,
-        "wind must contain exactly one wind tile"
-    );
-    let id = tiles.iter().position(|&n| n == 1).unwrap();
-    ensure!((27..31).contains(&id), "seat and round must be wind tiles");
-    Ok(id as u8)
-}
-
-/// Copies of one tile the request already accounts for, or an
-/// error naming where they all are when that is more than exist.
-fn known_copies(
-    id: usize,
-    hand: &Counts,
-    visible: &Counts,
-    indicators: &Counts,
-    stock: &Counts,
-) -> Result<u8> {
-    let sources = [
-        ("hand", hand[id]),
-        ("visible", visible[id]),
-        ("dora_indicators", indicators[id]),
-    ];
-    let known: u16 = sources.iter().map(|&(_, n)| u16::from(n)).sum();
-    if known <= u16::from(stock[id]) {
-        return Ok(known as u8);
-    }
-    let held: Vec<String> = sources
-        .iter()
-        .filter(|&&(_, n)| n > 0)
-        .map(|(source, n)| format!("{source} {n}"))
-        .collect();
-    let total = if held.len() > 1 {
-        format!(" = {known}")
-    } else {
-        String::new()
-    };
-    let (name, limit) = if id >= 34 {
-        (
-            format!("{} (red 5{})", tile_name(id), ["m", "p", "s"][id - 34]),
-            format!("the red-five inventory (red_fives) has {}", stock[id]),
-        )
-    } else if stock[id] < 4 {
-        (
-            tile_name(id),
-            format!(
-                "only {} plain {} exist beside {} red",
-                stock[id],
-                tile_name(id),
-                4 - stock[id]
-            ),
-        )
-    } else {
-        (tile_name(id), "only 4 exist".to_owned())
-    };
-    bail!("too many {name}: {}{total}, but {limit}", held.join(" + "))
-}
-
 fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
     ensure!(
         request
@@ -383,48 +318,14 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
         (1..=MAX_NODES).contains(&request.max_nodes),
         "max_nodes must be between 1 and {MAX_NODES} per discard"
     );
-    ensure!(
-        request.red_fives.iter().all(|&n| n <= 4),
-        "each suit can have at most four red fives"
-    );
-    let hand = hand_with_aka(&request.hand).context("invalid hand")?;
+    let situation = request.situation()?;
+    let hand = *situation.hand();
     ensure!(
         count(&hand) == 14,
         "discard analysis needs a closed 14-tile hand, one that has just drawn; got {} tiles",
         count(&hand)
     );
-    let visible = hand_with_aka(&request.visible).context("invalid visible tiles")?;
-    let indicators = hand_with_aka(&request.dora_indicators).context("invalid dora_indicators")?;
-    ensure!(
-        count(&indicators) <= 5,
-        "at most five dora indicators are allowed"
-    );
-    let mut stock = [4; 37];
-    for (suit, five) in [4, 13, 22].into_iter().enumerate() {
-        stock[five] -= request.red_fives[suit];
-        stock[34 + suit] = request.red_fives[suit];
-    }
-    let mut available = [0; 37];
-    for id in 0..37 {
-        let known = known_copies(id, &hand, &visible, &indicators, &stock)?;
-        available[id] = stock[id] - known;
-    }
-    let pool = if let Some(text) = &request.pool {
-        let pool = hand_with_aka(text).context("invalid pool")?;
-        for id in 0..37 {
-            ensure!(
-                pool[id] <= available[id],
-                "pool has {} {} but only {} remain unseen beside the hand, visible \
-                 tiles and dora_indicators",
-                pool[id],
-                tile_name(id),
-                available[id]
-            );
-        }
-        pool
-    } else {
-        available
-    };
+    let pool = *situation.unseen();
     if let Some(horizon) = request.horizon {
         ensure!(
             count(&pool) >= u16::from(horizon),
@@ -432,17 +333,13 @@ fn prepare(request: &Request) -> Result<(Counts, Counts, Engine)> {
             tiles(count(&pool)),
         );
     }
-    let mut dora = [0; 34];
-    for (id, n) in indicators.into_iter().enumerate() {
-        dora[Tile::try_from(id).unwrap().next().as_usize()] += n;
-    }
     Ok((
         hand,
         pool,
         Engine {
-            seat: request.seat.as_deref().map_or(Ok(NO_WIND), wind)?,
-            round: request.round.as_deref().map_or(Ok(NO_WIND), wind)?,
-            dora,
+            seat: situation.seat(),
+            round: situation.round(),
+            dora: situation.dora(),
             budget: request.max_work,
             work: 0,
             cache: HashMap::new(),
@@ -463,8 +360,8 @@ impl Engine {
             pons: &[],
             minkans: &[],
             ankans: &[],
-            bakaze: self.round,
-            jikaze: self.seat,
+            bakaze: self.round.unwrap_or(NO_WIND),
+            jikaze: self.seat.unwrap_or(NO_WIND),
             winning_tile: Tile::try_from(winning).unwrap().deaka().as_u8(),
             is_ron: false,
         };
@@ -472,7 +369,7 @@ impl Engine {
             + hand[34..].iter().sum::<u8>();
         // Closed tsumo supplies a yaku even when there is no other yaku.
         let agari: Agari = calculator.agari(1, doras)?;
-        let dealer = self.seat == 27;
+        let dealer = self.seat == Some(27);
         Some(f64::from(agari.point(dealer).tsumo_total(dealer)))
     }
 
@@ -821,7 +718,7 @@ fn search(
         .iter()
         .map(|c| c.win_probability)
         .fold(0., f64::max);
-    let multiplier = if engine.seat == 27 { 1.5 } else { 1. };
+    let multiplier = if engine.seat == Some(27) { 1.5 } else { 1. };
     Ok(Report {
         schema_version: 3,
         model: "exact_closed_self_draw".into(),

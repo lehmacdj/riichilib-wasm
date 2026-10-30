@@ -1,13 +1,13 @@
 //! What a reading of a hand pays, and how its completions
 //! divide between the yaku they land.
 
+use crate::algo::situation::dora_in;
 use crate::algo::structure::{
     Draws, MAX_EXACT_DISTANCE, PlainShape, PlanScorer, ShapeId, ShapedCell, shape_distance,
-    tiles_of,
 };
 use crate::algo::yaku::{
-    Cell, ConstrainedShape, Context, Pricer, Yaku, concealed_triplets, count_dora, credit_outcome,
-    points_at, two_sided_win,
+    Cell, ConstrainedShape, Context, Pricer, Yaku, concealed_triplets, credit_outcome, points_at,
+    two_sided_win,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -21,22 +21,16 @@ use std::fmt;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Pricing {
     pub ctx: Context,
-    /// Dora indicators, as copies of each tile type.
+    /// Copies of each tile that are dora.
     pub dora: [u8; 34],
     /// Red fives the hand holds, per suit; see [`count_aka`].
-    pub red: [u8; 3],
+    pub red_held: [u8; 3],
     /// The odds the plans being priced divide: at the root the
     /// goal's own odds of arriving within the horizon, computed
     /// as one whole-hand recursion, and below a row that row's
     /// share of them. A plan's odds are its share of this rather
     /// than a number in their own right; see [`Price`].
     pub odds_to_divide: f64,
-}
-
-impl Pricing {
-    fn indicators(&self) -> Vec<u8> {
-        tiles_of(&self.dora)
-    }
 }
 
 /// What one reading of the hand is worth.
@@ -167,14 +161,12 @@ type ShapeCache = HashMap<ShapeKey, Option<ConstrainedShape>>;
 type ShapeKey = (Vec<Yaku>, Vec<[u8; 34]>);
 
 /// The working state that pricing a hand's readings shares
-/// between them: what credits a reading, the shapes its outcome
-/// split asks about, and the dora it is counted against. The
-/// caches inside are what keep the split affordable — the same
-/// yaku sets recur across every row.
+/// between them: what credits a reading, and the shapes its
+/// outcome split asks about. The caches inside are what keep the
+/// split affordable — the same yaku sets recur across every row.
 pub(super) struct Valuer {
     pub(super) pricer: Pricer,
     shapes: ShapeCache,
-    indicators: Vec<u8>,
 }
 
 impl Valuer {
@@ -182,7 +174,6 @@ impl Valuer {
         Self {
             pricer: Pricer::new(pricing.ctx, live),
             shapes: ShapeCache::new(),
-            indicators: pricing.indicators(),
         }
     }
 }
@@ -368,8 +359,8 @@ pub(super) fn outcomes_of(
     valuer: &mut Valuer,
 ) -> (Vec<Outcome>, Split) {
     let ctx = pricing.ctx;
-    let dora = count_dora(kept, &valuer.indicators);
-    let aka = count_aka(kept, pricing.red);
+    let dora = dora_in(kept, &pricing.dora);
+    let aka = count_aka(kept, pricing.red_held);
     let concealed = concealed_triplets(cells);
     let pay =
         |set: &[Yaku], share: f64| outcome(credit_outcome(set, concealed), share, ctx, dora, aka);

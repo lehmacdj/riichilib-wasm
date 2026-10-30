@@ -43,7 +43,6 @@
 use super::forms::{Form, FormShape};
 use super::point::Point;
 use super::structure::{GoalShape, PlanScorer, ShapeId, ShapedCell};
-use crate::tile::Tile;
 use std::collections::HashMap;
 
 /// What the analyzer has been told about the hand's situation.
@@ -2493,17 +2492,6 @@ pub fn points_at(fu: u8, han: u8) -> i32 {
     Point::calc(false, fu, han.min(13)).ron
 }
 
-/// Dora held among `counts`, given the revealed indicator tile
-/// ids. Each indicator points at the tile *after* it, wrapping
-/// within its own suit or honor group.
-pub fn count_dora(counts: &[u8; 34], indicators: &[u8]) -> u8 {
-    indicators
-        .iter()
-        .filter_map(|&ind| Tile::try_from(ind).ok())
-        .map(|ind| counts[ind.next().deaka().as_usize()])
-        .sum()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3540,15 +3528,6 @@ mod tests {
             }
         }
         assert_eq!(Yaku::Chanta.distance(CLOSED, &tiles, &live, 4, 1), None);
-    }
-
-    #[test]
-    fn dora_counts_the_tile_after_the_indicator() {
-        let tiles = hand("222m").unwrap();
-        assert_eq!(count_dora(&tiles, &[0]), 3, "1m indicates 2m");
-        assert_eq!(count_dora(&tiles, &[1]), 0, "2m indicates 3m");
-        // 9m wraps to 1m, so it indicates nothing here.
-        assert_eq!(count_dora(&tiles, &[8]), 0);
     }
 
     #[test]

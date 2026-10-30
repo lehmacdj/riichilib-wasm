@@ -6,13 +6,12 @@ use super::plans::{InHand, Outside};
 use super::price::{Pricing, count_aka};
 use crate::algo::forms::FormReading;
 use crate::algo::plan_view::{TreeOpts, fold_interchangeable, value_role};
+use crate::algo::situation::dora_in;
 use crate::algo::structure::{
     Draws, FULL_HAND, GoalShape, HandError, MAX_EXACT_DISTANCE, PlainShape, TileGroup, ViewStyle,
     analyze_hand_slack, analyze_hand_with_live, hand_goal, shape_completion, tiles_of,
 };
-use crate::algo::yaku::{
-    ConstrainedShape, Context, Found, PlannedBlock, Reduction, Yaku, count_dora, points,
-};
+use crate::algo::yaku::{ConstrainedShape, Context, Found, PlannedBlock, Reduction, Yaku, points};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -59,7 +58,7 @@ pub struct Goal {
     /// whole-hand recursion, or `None` for a block-constrained
     /// yaku with no shape to measure it by.
     pub odds: Option<f64>,
-    /// Named in [`Situation::yaku`], so offered whatever it
+    /// Named in [`Options::yaku`], so offered whatever it
     /// costs.
     pub forced: bool,
     /// For kokushi and chiitoitsu, the one reading the goal is:
@@ -112,7 +111,7 @@ fn cut_tiles(tehai: &[u8; 34], kept: &[u8; 34], held: &[PlannedBlock]) -> Vec<u8
     tiles_of(&left)
 }
 
-/// The yaku [`Situation::yaku`] asks for, checked.
+/// The yaku [`Options::yaku`] asks for, checked.
 ///
 /// One argument can name many: bare `iipeiko` is every run,
 /// bare `honitsu` every suit. So a member that scores nothing
@@ -160,7 +159,7 @@ fn forced_yaku(
     Ok(forced)
 }
 
-/// Why a name in [`Situation::yaku`] was refused.
+/// Why a name in [`Options::yaku`] was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YakuArgError {
     /// No yaku goes by this name.
@@ -218,7 +217,7 @@ pub enum GoalsError {
     /// The hand holds this many tiles, short of [`FULL_HAND`]: a
     /// fragment holds no yaku, so it has no value to price.
     Partial(u8),
-    /// A name in [`Situation::yaku`] was refused.
+    /// A name in [`Options::yaku`] was refused.
     Yaku(YakuArgError),
 }
 
@@ -247,16 +246,18 @@ impl From<YakuArgError> for GoalsError {
     }
 }
 
-/// What the analysis is told about the hand beyond its tiles.
-#[derive(Debug, Clone, Default)]
-pub struct Situation {
+/// What the analysis is told about the hand beyond its tiles,
+/// and what it is asked.
+#[derive(Debug, Clone)]
+pub struct Options {
     pub ctx: Context,
-    /// Dora indicators, as tile ids.
-    pub dora_indicators: Vec<u8>,
+    /// Copies of each tile that are dora, one per indicator
+    /// pointing at it ([`dora_of`](crate::algo::situation::dora_of)).
+    pub dora: [u8; 34],
     /// Red fives the hand holds, per suit (m, p, s). The tiles
     /// themselves are counted as plain fives: a red five is a
     /// five for every purpose but its han.
-    pub red_fives: [u8; 3],
+    pub red_held: [u8; 3],
     /// Yaku to analyse whatever they cost, by the names
     /// [`Yaku::parse`] reads. One name can stand for several
     /// yaku (bare `iipeiko` is every run); it is refused only
@@ -269,6 +270,19 @@ pub struct Situation {
     pub view_style: ViewStyle,
 }
 
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            ctx: Context::default(),
+            dora: [0; 34],
+            red_held: [0; 3],
+            yaku: Vec::new(),
+            yaku_slack: 0,
+            view_style: ViewStyle::default(),
+        }
+    }
+}
+
 /// Every goal worth pricing for one hand, and what they are
 /// priced against.
 #[derive(Debug, Clone)]
@@ -277,10 +291,10 @@ pub struct Goals {
     /// nearest first.
     pub goals: Vec<Goal>,
     pub ctx: Context,
-    /// Dora indicators, as copies of each tile type.
+    /// Copies of each tile that are dora.
     pub dora: [u8; 34],
     /// Red fives the hand holds, per suit.
-    pub red: [u8; 3],
+    pub red_held: [u8; 3],
     /// The tree options the goals were built under, with the
     /// hand's own live counts.
     pub tree: TreeOpts,
@@ -289,15 +303,15 @@ pub struct Goals {
 impl Goals {
     /// Every goal worth pricing for a full hand aiming at `mg`
     /// mentsu and `pg` pairs: the plain one, plus each yaku whose
-    /// restricted hand is within `situation.yaku_slack` tiles of
-    /// the plain distance, plus any named in `situation.yaku`
+    /// restricted hand is within `options.yaku_slack` tiles of
+    /// the plain distance, plus any named in `options.yaku`
     /// however far off they are. Of a family of yaku (the seven
     /// sanshoku) only the members at its closest distance are
     /// goals, unless others are named; the reading list then
     /// chooses one of them.
     ///
     /// The plain goal's tree is the hand's, factored by
-    /// `situation.view_style` with `tree.slack` of upside. In it,
+    /// `options.view_style` with `tree.slack` of upside. In it,
     /// as in every yaku goal's tree, the lone tiles that are
     /// worth the same are folded into one cell each (see
     /// [`fold_interchangeable`]), each tree against what its
@@ -306,7 +320,7 @@ impl Goals {
         tehai: &[u8; 34],
         mg: u8,
         pg: u8,
-        situation: &Situation,
+        options: &Options,
         tree: TreeOpts,
     ) -> Result<Self, GoalsError> {
         hand_goal(tehai, Some(mg), Some(pg))?;
@@ -314,8 +328,8 @@ impl Goals {
         if count < FULL_HAND {
             return Err(GoalsError::Partial(count));
         }
-        let root = analyze_hand_slack(tehai, mg, pg, situation.view_style, tree.slack);
-        Ok(Self::with_root(tehai, root, mg, pg, situation, tree, true)?)
+        let root = analyze_hand_slack(tehai, mg, pg, options.view_style, tree.slack);
+        Ok(Self::with_root(tehai, root, mg, pg, options, tree, true)?)
     }
 
     /// The plain goal: the hand as it stands.
@@ -334,20 +348,16 @@ impl Goals {
         plain: TileGroup,
         mg: u8,
         pg: u8,
-        situation: &Situation,
+        options: &Options,
         tree: TreeOpts,
         fold: bool,
     ) -> Result<Self, YakuArgError> {
-        let goals = value_goals(tehai, plain, mg, pg, situation, tree, fold)?;
-        let mut dora = [0_u8; 34];
-        for &tile in &situation.dora_indicators {
-            dora[tile as usize] += 1;
-        }
+        let goals = value_goals(tehai, plain, mg, pg, options, tree, fold)?;
         Ok(Self {
             goals,
-            ctx: situation.ctx,
-            dora,
-            red: situation.red_fives,
+            ctx: options.ctx,
+            dora: options.dora,
+            red_held: options.red_held,
             tree,
         })
     }
@@ -357,7 +367,7 @@ impl Goals {
         Pricing {
             ctx: self.ctx,
             dora: self.dora,
-            red: self.red,
+            red_held: self.red_held,
             odds_to_divide: goal.odds.unwrap_or(0.),
         }
     }
@@ -376,15 +386,15 @@ fn value_goals(
     plain: TileGroup,
     mg: u8,
     pg: u8,
-    situation: &Situation,
+    options: &Options,
     t: TreeOpts,
     fold: bool,
 ) -> Result<Vec<Goal>, YakuArgError> {
-    let ctx = situation.ctx;
+    let ctx = options.ctx;
     let closed = ctx.closed;
-    let dora_indicators = &situation.dora_indicators;
-    let forced = forced_yaku(&situation.yaku, ctx, tehai, &t.draws.live, mg, pg)?;
-    let role = value_role(ctx, dora_indicators);
+    let dora = &options.dora;
+    let forced = forced_yaku(&options.yaku, ctx, tehai, &t.draws.live, mg, pg)?;
+    let role = value_role(ctx, dora);
     let fold = |root: TileGroup, draws: Draws| {
         if fold {
             fold_interchangeable(&root, draws, &role)
@@ -399,8 +409,8 @@ fn value_goals(
     // never worth nothing. An open one cannot: with no yaku
     // there is no legal win, however fast the shape. Dora do
     // not rescue it — they are not a yaku.
-    let red = situation.red_fives;
-    let base_han = u8::from(closed) + count_dora(tehai, dora_indicators) + count_aka(tehai, red);
+    let red = options.red_held;
+    let base_han = u8::from(closed) + dora_in(tehai, dora) + count_aka(tehai, red);
     let plain_odds = goal_odds(&mut PlainShape, tehai, (mg, pg), t.draws);
     let mut goals = vec![Goal {
         odds: Some(plain_odds),
@@ -416,7 +426,7 @@ fn value_goals(
         form: None,
     }];
 
-    // Anything named in the situation joins the candidates
+    // Anything named in the options joins the candidates
     // however far off it is; `forced_yaku` has already refused
     // the ones this context cannot score or reach.
     let mut candidates = Yaku::candidates(ctx);
@@ -477,19 +487,11 @@ fn value_goals(
         let Some(distance) = distance else {
             continue;
         };
-        if !forced && distance > plain_distance.saturating_add(situation.yaku_slack) {
+        if !forced && distance > plain_distance.saturating_add(options.yaku_slack) {
             continue;
         }
         if let Some(form) = yaku.form() {
-            goals.extend(form_goal(
-                yaku,
-                form,
-                tehai,
-                dora_indicators,
-                red,
-                forced,
-                t.draws,
-            ));
+            goals.extend(form_goal(yaku, form, tehai, dora, red, forced, t.draws));
             continue;
         }
         // A shape-constrained yaku has an exact distance and
@@ -497,10 +499,8 @@ fn value_goals(
         // plan blocks it forbids, so it is priced and ranked
         // with nothing shown below the table.
         let Some(reduction) = yaku.reduce(ctx, tehai, &t.draws.live, mg, pg) else {
-            let han = yaku.han(ctx)
-                + u8::from(closed)
-                + count_dora(tehai, dora_indicators)
-                + count_aka(tehai, red);
+            let han =
+                yaku.han(ctx) + u8::from(closed) + dora_in(tehai, dora) + count_aka(tehai, red);
             let mut shape = ConstrainedShape::new(yaku, ctx, &t.draws.live);
             let odds = shape
                 .as_mut()
@@ -529,7 +529,7 @@ fn value_goals(
                 &reduction.tiles,
                 reduction.mg,
                 reduction.pg,
-                situation.view_style,
+                options.view_style,
                 t.slack,
                 &reduction.live,
             ),
@@ -540,7 +540,7 @@ fn value_goals(
         let held: u8 = reduction
             .committed
             .iter()
-            .map(|block| count_dora(&block.want, dora_indicators))
+            .map(|block| dora_in(&block.want, dora))
             .sum();
         // Red fives only where held: a five still to be drawn is
         // a plain one as far as a floor is concerned.
@@ -552,7 +552,7 @@ fn value_goals(
         }
         let han = yaku.han(ctx)
             + u8::from(closed)
-            + count_dora(&reduction.tiles, dora_indicators)
+            + dora_in(&reduction.tiles, dora)
             + held
             + count_aka(&red_kept, red);
         // The blocks held back still have to arrive, from the

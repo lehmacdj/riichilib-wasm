@@ -5,6 +5,7 @@ use super::price::combined_price;
 use super::readings::family_order;
 use super::*;
 use crate::algo::plan_view::{FlatCell, TreeOpts, flatten_plan_cells, member_choices};
+use crate::algo::situation::{dora_in, dora_of};
 use crate::algo::structure::{
     DEFAULT_PLAN_HORIZON, Draws, Node, ViewStyle, analyze_hand_slack, tiles_of,
 };
@@ -56,14 +57,14 @@ fn goals_over(
 ) -> Goals {
     let tehai = hand(hand_str).unwrap();
     let tree = TreeOpts::new(Draws::for_hand(&tehai, horizon), false, 0);
-    let situation = Situation {
+    let options = Options {
         ctx,
-        dora_indicators: if dora.is_empty() {
+        dora: dora_of(&if dora.is_empty() {
             Vec::new()
         } else {
             tiles(dora)
-        },
-        red_fives: {
+        }),
+        red_held: {
             let aka = crate::hand::hand_with_aka(hand_str).unwrap();
             [aka[34], aka[35], aka[36]]
         },
@@ -72,7 +73,7 @@ fn goals_over(
         view_style: ViewStyle::Refined,
     };
     let root = analyze_hand_slack(&tehai, 4, 1, ViewStyle::Refined, 0);
-    Goals::with_root(&tehai, root, 4, 1, &situation, tree, fold).unwrap()
+    Goals::with_root(&tehai, root, 4, 1, &options, tree, fold).unwrap()
 }
 
 fn tiles(s: &str) -> Vec<u8> {
@@ -772,7 +773,7 @@ fn goals_refuse_a_hand_they_cannot_price() {
     let build = |hand_str: &str, mg: u8, pg: u8| {
         let tehai = hand(hand_str).unwrap();
         let tree = TreeOpts::new(Draws::for_hand(&tehai, DEFAULT_PLAN_HORIZON), false, 0);
-        Goals::new(&tehai, mg, pg, &Situation::default(), tree).map(|_| ())
+        Goals::new(&tehai, mg, pg, &Options::default(), tree).map(|_| ())
     };
     assert_eq!(build("123m456p789s1122z", 4, 1), Ok(()));
     assert_eq!(
@@ -1420,7 +1421,7 @@ fn a_class_row_credits_what_one_member_choice_keeps() {
                         *k += h;
                     }
                 }
-                let dora = crate::algo::yaku::count_dora(&kept, &[indicator]);
+                let dora = dora_in(&kept, &crate::algo::situation::dora_of(&[indicator]));
                 for o in &price.outcomes {
                     if o.yaku.iter().any(|y| y.yakuman()) {
                         continue;

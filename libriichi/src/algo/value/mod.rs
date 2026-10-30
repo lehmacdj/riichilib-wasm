@@ -16,7 +16,7 @@ mod readings;
 mod shares;
 
 pub use arrangements::BlockReading;
-pub use goals::{Goal, Goals, GoalsError, Situation, YakuArgError};
+pub use goals::{Goal, Goals, GoalsError, Options, YakuArgError};
 pub use plans::{Outside, PriceCtx, Row, ScoredPlan, Subtree, scored_plans};
 pub use price::{Outcome, Price, Split, count_aka};
 pub use readings::{GoalPlans, Policy, Ranked, RankedGoal, Reading, Truncated, Valued, Verdict};

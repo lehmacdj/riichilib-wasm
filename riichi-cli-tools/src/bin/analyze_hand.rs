@@ -6,14 +6,15 @@ use riichi::algo::plan_view::{
     upside_plans,
 };
 use riichi::algo::shanten;
+use riichi::algo::situation::dora_of;
 use riichi::algo::structure::{
     Block, Draws, FULL_HAND, MAX_EXACT_DISTANCE, Node, Plan, ShapeStats, TileGroup, View,
     ViewStyle, analyze_hand_slack, cell_wait_equivalent, counts_of, draws_left, hand_goal,
     node_wait_equivalent, shape_distance, shape_stats_with_live, tiles_of,
 };
 use riichi::algo::value::{
-    Goal, Goals, Outcome, Outside, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading, Row,
-    ScoredPlan, SharePrices, Situation, Verdict, scored_plans, share_prices,
+    Goal, Goals, Options, Outcome, Outside, Policy, Price, PriceCtx, Ranked, RankedGoal, Reading,
+    Row, ScoredPlan, SharePrices, Verdict, scored_plans, share_prices,
 };
 use riichi::algo::yaku::{Context, PlannedBlock, Yaku};
 use riichi::hand::{hand, hand_with_aka};
@@ -1647,7 +1648,7 @@ fn main() {
     };
     // A priced hand's tree is its plain goal's.
     let goals = priced.then(|| {
-        Goals::new(&tehai, mg, pg, &situation(&args, style), opts.tree)
+        Goals::new(&tehai, mg, pg, &value_options(&args, style), opts.tree)
             .unwrap_or_else(|e| fail(&e.to_string()))
     });
     let plain_tree;
@@ -1735,19 +1736,21 @@ fn hand_tree(
 }
 
 /// What `--value` is told about the hand, from the command line.
-fn situation(args: &Args, view_style: ViewStyle) -> Situation {
-    Situation {
+fn value_options(args: &Args, view_style: ViewStyle) -> Options {
+    Options {
         ctx: Context {
             closed: !args.open,
             seat: args.seat,
             round: args.round,
         },
-        dora_indicators: args
-            .dora
-            .as_ref()
-            .map(|d| d.tiles.clone())
-            .unwrap_or_default(),
-        red_fives: red_fives(&args.hand),
+        dora: dora_of(
+            &args
+                .dora
+                .as_ref()
+                .map(|d| d.tiles.clone())
+                .unwrap_or_default(),
+        ),
+        red_held: red_fives(&args.hand),
         yaku: args.yaku.clone(),
         yaku_slack: args.yaku_slack,
         view_style,
@@ -2980,8 +2983,8 @@ mod tests {
         aka::hold(red_fives(&args.hand), aka::fives(&tehai));
         let mut opts = test_opts(&tehai, false, mode, 0, Score::default());
         opts.tree.draws = Draws::for_hand(&tehai, draws_left(args.turn));
-        let situation = situation(&args, ViewStyle::Refined);
-        let mut goals = Goals::new(&tehai, 4, 1, &situation, opts.tree).unwrap();
+        let options = value_options(&args, ViewStyle::Refined);
+        let mut goals = Goals::new(&tehai, 4, 1, &options, opts.tree).unwrap();
         if plain_only {
             goals.goals.retain(|g| g.yaku.is_none());
         }

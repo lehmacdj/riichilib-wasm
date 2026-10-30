@@ -7,8 +7,9 @@
 use super::goals::Goal;
 use super::price::{Price, Pricing, Split, chain_split, count_aka, outcome};
 use crate::algo::forms::{Form, FormReading, FormShape};
-use crate::algo::structure::{Draws, shape_completion, tiles_of};
-use crate::algo::yaku::{Yaku, count_dora, credit_outcome, points, points_at};
+use crate::algo::situation::dora_in;
+use crate::algo::structure::{Draws, shape_completion};
+use crate::algo::yaku::{Yaku, credit_outcome, points, points_at};
 
 /// The goal of reading `tehai` as `yaku`'s form, or `None` when it
 /// is out of reach.
@@ -16,7 +17,7 @@ pub(super) fn form_goal(
     yaku: Yaku,
     form: Form,
     tehai: &[u8; 34],
-    dora_indicators: &[u8],
+    dora: &[u8; 34],
     red: [u8; 3],
     forced: bool,
     draws: Draws,
@@ -26,10 +27,7 @@ pub(super) fn form_goal(
     let kept = reading.kept();
     let points = match form {
         Form::Kokushi => points(13),
-        Form::Chiitoitsu => points_at(
-            25,
-            3 + count_dora(&kept, dora_indicators) + count_aka(&kept, red),
-        ),
+        Form::Chiitoitsu => points_at(25, 3 + dora_in(&kept, dora) + count_aka(&kept, red)),
     };
     Some(Goal {
         yaku: Some(yaku),
@@ -77,8 +75,8 @@ pub(super) fn form_price(
 ) -> Price {
     let ctx = pricing.ctx;
     let kept = reading.kept();
-    let dora = count_dora(&kept, &tiles_of(&pricing.dora));
-    let aka = count_aka(&kept, pricing.red);
+    let dora = dora_in(&kept, &pricing.dora);
+    let aka = count_aka(&kept, pricing.red_held);
     let odds = pricing.odds_to_divide;
     let outcomes: Vec<_> = match reading.form {
         Form::Kokushi => vec![outcome(vec![Yaku::Kokushi], 1., ctx, 0, 0)],
